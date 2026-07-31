@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::util::hostname;
 use pgdog_config::OtelTemporality;
 
-use super::open_metric::{MeasurementType, Metric};
+use super::open_metric::{MeasurementType, Metric, OpenMetricType};
 
 static RESOURCE_ATTRIBUTES: Lazy<Vec<KeyValue>> = Lazy::new(resource_attributes);
 
@@ -228,7 +228,7 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
         .iter()
         .map(|metric| {
             let name = format!("{}.{}", namespace, metric.name());
-            let is_counter = metric.metric_type() == "counter";
+            let is_counter = matches!(metric.metric_type(), OpenMetricType::Counter);
             let is_delta_counter = is_counter && temporality == OtelTemporality::Delta;
             let is_cumulative_counter = is_counter && temporality == OtelTemporality::Cumulative;
 
@@ -373,7 +373,7 @@ mod test {
             }],
             help: "Total queries".into(),
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: Some(OpenMetricType::Counter),
         });
 
         let request = build_request(&[&metric], &now_nanos());
@@ -394,7 +394,7 @@ mod test {
             }],
             help: "Counter".into(),
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: Some(OpenMetricType::Counter),
         })
     }
 
@@ -543,7 +543,7 @@ mod test {
             }],
             help: "Transaction time".into(),
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: Some(OpenMetricType::Counter),
         });
 
         let request = build_request(&[&metric], &now_nanos());
