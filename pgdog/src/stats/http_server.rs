@@ -11,8 +11,8 @@ use tokio::select;
 use tracing::{info, warn};
 
 use super::{
-    Clients, ClientsLocked, Listeners, LookupMetrics, MirrorStatsMetrics, Pools, QueryCache,
-    TokenCache, TwoPc,
+    Clients, ClientsLocked, Listeners, Logins, LookupMetrics, MirrorStatsMetrics, Pools,
+    QueryCache, TokenCache, TwoPc,
 };
 use crate::tasks;
 use crate::util::server::accept;
@@ -49,6 +49,12 @@ async fn metrics(_: Request<hyper::body::Incoming>) -> Result<Response<Full<Byte
         .collect();
     let token_cache = token_cache.join("\n");
     let two_pc = TwoPc::load();
+    let logins: Vec<_> = Logins::load()
+        .into_iter()
+        .chain(std::iter::once(Logins::histogram()))
+        .map(|m| m.to_string())
+        .collect();
+    let logins = logins.join("\n");
     let metrics_data = clients.to_string()
         + "\n"
         + &clients_locked.to_string()
@@ -64,6 +70,8 @@ async fn metrics(_: Request<hyper::body::Incoming>) -> Result<Response<Full<Byte
         + &query_cache
         + "\n"
         + &token_cache
+        + "\n"
+        + &logins
         + "\n"
         + &two_pc.to_string();
     let response = Response::builder()

@@ -12,6 +12,7 @@ pub(crate) enum MetricType {
     #[default]
     Gauge,
     Counter,
+    Histogram,
 }
 
 impl std::fmt::Display for MetricType {
@@ -19,6 +20,7 @@ impl std::fmt::Display for MetricType {
         match self {
             Self::Gauge => write!(f, "gauge"),
             Self::Counter => write!(f, "counter"),
+            Self::Histogram => write!(f, "histogram"),
         }
     }
 }
@@ -27,6 +29,7 @@ impl std::fmt::Display for MetricType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MetricUnit {
     Seconds,
+    Milliseconds,
     #[allow(dead_code)] // used in tests
     Connections,
 }
@@ -35,6 +38,7 @@ impl std::fmt::Display for MetricUnit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Seconds => write!(f, "seconds"),
+            Self::Milliseconds => write!(f, "milliseconds"),
             Self::Connections => write!(f, "connections"),
         }
     }
@@ -57,6 +61,21 @@ pub(crate) trait OpenMetric: Send + Sync {
 
     fn help(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Render measurement lines. The default renders one line per
+    /// measurement; multi-series families (histograms) override this to
+    /// control the sample names (`_bucket`, `_sum`, `_count`).
+    fn render_measurements(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+        prefix: &str,
+        name: &str,
+    ) -> std::fmt::Result {
+        for measurement in self.measurements() {
+            writeln!(f, "{}{}", prefix, measurement.render(name))?;
+        }
+        Ok(())
     }
 }
 
@@ -243,10 +262,7 @@ impl std::fmt::Display for Metric {
             writeln!(f, "# HELP {}{} {}", prefix, name, help)?;
         }
 
-        for measurement in self.measurements() {
-            writeln!(f, "{}{}", prefix, measurement.render(name))?;
-        }
-        Ok(())
+        self.render_measurements(f, prefix, name)
     }
 }
 
