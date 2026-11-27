@@ -10,6 +10,7 @@ use std::{
 };
 
 use rand::seq::SliceRandom;
+use smallvec::SmallVec;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -36,6 +37,9 @@ pub(crate) use target_health::*;
 
 #[cfg(test)]
 mod test;
+
+/// Read targets selected for one request.
+type Targets<'a> = SmallVec<[&'a Target; 32]>;
 
 /// Read target state that decides if the primary can serve a read.
 trait Candidate {
@@ -423,12 +427,9 @@ impl LoadBalancer {
         self.wait_primary().await?.get(request).await
     }
 
-    /// Check out a read connection using the configured load balancing strategy.
-    async fn get_internal(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
-        use LoadBalancingStrategy::*;
-        use smallvec::SmallVec;
-
-        let mut candidates: SmallVec<[&Target; 32]> = self
+    /// Choose the read candidates for a request, before ban checks and strategy ordering.
+    fn select(&self, request: &LbRequest<'_>) -> Result<Targets<'_>, Error> {
+        let mut candidates: Targets = self
             .targets
             .iter()
             .filter(|target| !target.pool.config().resharding_only) // Don't let reads on resharding-only replicas.
@@ -468,11 +469,20 @@ impl LoadBalancer {
             });
         }
 
+        Ok(candidates)
+    }
+
+    /// Check out a read connection using the configured load balancing strategy.
+    async fn get_internal(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
+        use LoadBalancingStrategy::*;
+
+        let candidates = self.select(request)?;
+
         // Let labeled requests use banned targets when no unbanned replica remains.
         let ignore_ban = request.label.is_some() && !has_unbanned_replica(&candidates);
 
         // Exclude banned targets from balancing unless they are needed as a fallback.
-        let mut healthy: SmallVec<[&Target; 32]> = candidates
+        let mut healthy: Targets = candidates
             .iter()
             .copied()
             .filter(|target| !target.ban.banned() || ignore_ban)

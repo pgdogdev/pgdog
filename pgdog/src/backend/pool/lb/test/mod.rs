@@ -18,6 +18,7 @@ mod label;
 mod least_active_connections;
 mod primary_reads;
 mod role_detection;
+mod select;
 
 fn create_test_pool_config(host: &str, port: u16) -> PoolConfig {
     create_test_pool_config_with_db_num(host, port, Default::default())
