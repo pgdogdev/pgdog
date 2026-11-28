@@ -642,6 +642,133 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
         ctx
     }
 
+    /// Route an `OR` expression to a single shard when every branch either:
+    /// - constrains a sharded table to the exact same `Shard::Direct(s)`, or
+    /// - touches exclusively non-sharded (omnisharded) tables (e.g. an `IN (SELECT ...)`
+    ///   subquery on an omnisharded table) while the enclosing query's own `FROM`
+    ///   relations are also non-sharded, so `Shard::Direct(s)` already holds a complete
+    ///   copy of every omnisharded row (#2099).
+    fn search_or_expr(
+        &mut self,
+        expr: &'a nodes::BoolExpr,
+        ctx: &SearchContext<'a>,
+    ) -> Result<Option<Shard>, Error> {
+        let args = expr.args();
+        if args.is_empty() {
+            return Ok(None);
+        }
+
+        let saved_explain_len = self.explain.as_ref().map(Vec::len);
+        let saved_lookups_len = self.pending_lookups.len();
+        let rollback = |this: &mut Self| {
+            if let (Some(explain), Some(len)) = (this.explain.as_mut(), saved_explain_len) {
+                explain.truncate(len);
+            }
+            this.pending_lookups.truncate(saved_lookups_len);
+        };
+
+        let enclosing_has_sharded_table = self.any_table_sharded(&ctx.tables);
+        let cte_names = self.walk().cte_names.clone();
+
+        let mut common_shard: Option<Shard> = None;
+        let mut saw_omnisharded_branch = false;
+
+        for arg in args {
+            match self.search_node(arg, ctx).break_value().transpose()? {
+                Some(Shard::Direct(s)) => match &common_shard {
+                    None => common_shard = Some(Shard::Direct(s)),
+                    Some(Shard::Direct(prev)) if *prev == s => {}
+                    _ => {
+                        rollback(self);
+                        return Ok(None);
+                    }
+                },
+                Some(_) => {
+                    rollback(self);
+                    return Ok(None);
+                }
+                None => {
+                    if self.ignore_subqueries
+                        || enclosing_has_sharded_table
+                        || !self.or_branch_reads_only_omnisharded_subqueries(arg, &cte_names)
+                    {
+                        rollback(self);
+                        return Ok(None);
+                    }
+                    saw_omnisharded_branch = true;
+                }
+            }
+        }
+
+        // Preserve existing `WHERE id = 1 OR id = 1` / `OR` behavior on sharded tables
+        // unless at least one omnisharded subquery branch is combined with a single
+        // direct-to-shard branch, or all branches constrain to the same direct shard
+        // on an omnisharded outer query.
+        if common_shard.is_none() || (!saw_omnisharded_branch && enclosing_has_sharded_table) {
+            rollback(self);
+            return Ok(None);
+        }
+
+        Ok(common_shard)
+    }
+
+    fn any_table_sharded(&self, tables: &[Table<'a>]) -> bool {
+        if let Some(lookup) = &self.schema_lookup {
+            tables.iter().any(|t| {
+                self.schema.tables.is_table_sharded(
+                    *t,
+                    lookup.db_schema,
+                    lookup.user,
+                    lookup.search_path,
+                )
+            })
+        } else {
+            let omnishards = self.schema.tables.omnishards();
+            tables.iter().any(|t| {
+                if omnishards.contains_key(t.name) {
+                    return false;
+                }
+                self.schema.tables.tables().iter().any(|cfg| {
+                    cfg.name.is_none()
+                        || (cfg.name_matches(t.name)
+                            && cfg.schema.as_deref().is_none_or(|s| t.schema == Some(s)))
+                })
+            })
+        }
+    }
+
+    /// Returns true if `arg` contains at least one subquery (`SelectStmt`), does not
+    /// mutate, and every relation referenced inside `arg` is non-sharded (omnisharded).
+    fn or_branch_reads_only_omnisharded_subqueries(
+        &self,
+        arg: Node<'a>,
+        outer_cte_names: &HashSet<&'a str>,
+    ) -> bool {
+        let mut sub_walk = Walk {
+            cte_names: outer_cte_names.clone(),
+            ..Walk::default()
+        };
+        let mut saw_subselect = false;
+        walk::walk_manual::<()>(arg, |node| match node {
+            Node::SelectStmt(_) => {
+                saw_subselect = true;
+                self.walk_stmt(node, &mut sub_walk);
+                Recurse::no()
+            }
+            _ => Recurse::yes(),
+        });
+        if !saw_subselect || sub_walk.mutates || sub_walk.cross_shard {
+            return false;
+        }
+        if !sub_walk.cte_names.is_empty() {
+            let cte_names = &sub_walk.cte_names;
+            sub_walk
+                .tables
+                .retain(|table| table.schema.is_some() || !cte_names.contains(table.name));
+        }
+        !self.any_table_sharded(&sub_walk.tables)
+    }
+
     fn converge(shards: &[Shard]) -> Option<Shard> {
         let shards: HashSet<Shard> = shards.iter().cloned().collect();
         match shards.len() {
@@ -988,11 +1115,14 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
                 }
             }
 
-            Node::BoolExpr(expr) => {
-                // Only AND expressions can determine a shard.
-                // OR expressions could route to multiple shards.
-                Recurse::recurse_if(expr.boolop == BoolExprType::AND_EXPR)
-            }
+            Node::BoolExpr(expr) => match expr.boolop {
+                BoolExprType::AND_EXPR => Recurse::yes(),
+                BoolExprType::OR_EXPR => match self.search_or_expr(expr, ctx).break_err()? {
+                    Some(shard) => ControlFlow::Break(Ok(shard)),
+                    None => Recurse::no(),
+                },
+                _ => Recurse::no(),
+            },
 
             _ => Recurse::yes(),
         });
@@ -3280,5 +3410,113 @@ mod test {
 
         assert!(run_test_column_only(table, None).unwrap().is_some());
         assert_eq!(run_test_column_only(derived_table, None).unwrap(), None);
+    }
+
+    #[test]
+    fn test_or_sharded_and_omnisharded_subqueries_routes_to_single_shard() {
+        // Issue #2099: omnisharded outer table `teams` with an OR of a sharded
+        // subquery (`members`, sharded on `tenant_id`) and an omnisharded
+        // subquery (`invites`, no `tenant_id`).
+        let sharding_schema = ShardingSchema {
+            shards: 3,
+            tables: ShardedTables::new(
+                vec![ShardedTable {
+                    column: "tenant_id".into(),
+                    ..Default::default()
+                }],
+                vec![],
+                false,
+                SystemCatalogsBehavior::default(),
+            ),
+            ..Default::default()
+        };
+
+        let make_rel = |table: &str, cols: &[&str]| {
+            let mut map = IndexMap::new();
+            for (idx, col) in cols.iter().enumerate() {
+                map.insert(
+                    (*col).to_string(),
+                    SchemaColumn {
+                        table_name: table.into(),
+                        column_name: (*col).into(),
+                        ordinal_position: (idx + 1) as i32,
+                        is_primary_key: idx == 0,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            Relation::test_table("public", table, map)
+        };
+
+        let mut relations = HashMap::new();
+        relations.insert(
+            ("public".into(), "teams".into()),
+            make_rel("teams", &["id", "name"]),
+        );
+        relations.insert(
+            ("public".into(), "invites".into()),
+            make_rel(
+                "invites",
+                &["id", "team_id", "invitee_tenant", "invitee_id"],
+            ),
+        );
+        relations.insert(
+            ("public".into(), "members".into()),
+            make_rel("members", &["tenant_id", "id", "team_id", "user_id"]),
+        );
+        let db_schema = Schema::from_parts(vec!["public".into()], relations);
+
+        let route = |sql: &str| -> Option<Shard> {
+            let raw = pg_raw_parse::parse(sql).unwrap();
+            let stmt = raw.stmts().next().unwrap();
+            let mut parser = StatementParser::new(stmt, None, &sharding_schema).with_schema_lookup(
+                SchemaLookupContext {
+                    db_schema: &db_schema,
+                    user: "test",
+                    search_path: None,
+                },
+            );
+            parser.shard().unwrap()
+        };
+
+        let expected = route("SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7");
+        assert!(matches!(expected, Some(Shard::Direct(_))));
+
+        // Sharded subquery first, omnisharded subquery second -> routes to expected shard
+        let both_1 = route(
+            "SELECT id FROM teams              WHERE id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7)                 OR id IN (SELECT team_id FROM invites WHERE invitee_tenant = 1 AND invitee_id = 7)              ORDER BY id",
+        );
+        assert_eq!(both_1, expected);
+
+        // Omnisharded subquery first, sharded subquery second -> same shard
+        let both_2 = route(
+            "SELECT id FROM teams              WHERE id IN (SELECT team_id FROM invites WHERE invitee_tenant = 1 AND invitee_id = 7)                 OR id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7)              ORDER BY id",
+        );
+        assert_eq!(both_2, expected);
+
+        // Two sharded subqueries pinned to the SAME tenant_id -> same shard
+        let same_tenant = route(
+            "SELECT id FROM teams              WHERE id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7)                 OR id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 8)",
+        );
+        assert_eq!(same_tenant, expected);
+
+        // Two sharded subqueries pinned to DIFFERENT shards -> None (falls back to broadcast)
+        let diff_tenant = route(
+            "SELECT id FROM teams              WHERE id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7)                 OR id IN (SELECT team_id FROM members WHERE tenant_id = 2 AND user_id = 7)",
+        );
+        assert_eq!(diff_tenant, None);
+
+        // Outer table is sharded (`members`) with an unpinned omnisharded OR branch -> must NOT pin to shard of tenant_id = 1!
+        let sharded_outer = route(
+            "SELECT id FROM members              WHERE tenant_id = 1                 OR team_id IN (SELECT team_id FROM invites WHERE invitee_id = 7)",
+        );
+        assert_eq!(sharded_outer, None);
+
+        // Sharded subquery without sharding key in one OR branch -> must NOT pin!
+        let unpinned_sharded_branch = route(
+            "SELECT id FROM teams              WHERE id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7)                 OR id IN (SELECT team_id FROM members WHERE user_id = 7)",
+        );
+        assert_eq!(unpinned_sharded_branch, None);
     }
 }

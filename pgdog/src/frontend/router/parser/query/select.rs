@@ -17,11 +17,17 @@ impl QueryParser {
         stmt: &nodes::SelectStmt,
         context: &mut QueryParserContext,
     ) -> Result<Command, Error> {
+        let schema_lookup = SchemaLookupContext {
+            db_schema: context.router_context.schema,
+            user: context.router_context.cluster.user(),
+            search_path: context.router_context.parameter_hints.search_path,
+        };
         let mut parser = StatementParser::new(
             stmt.into(),
             context.router_context.bind,
             context.sharding_schema,
         )
+        .with_schema_lookup(schema_lookup)
         .with_explain(self.recorder_mut().is_some());
 
         if parser.is_cross_shard() {
