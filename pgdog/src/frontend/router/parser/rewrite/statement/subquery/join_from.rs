@@ -47,6 +47,7 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
         Some(Subquery::JoinFrom(JoinFetch {
             location: right_side.table.location,
             name: right_side.name.to_string(),
+            columns: columns_needed_from_table(self.outer_stmt, join, right_side.name),
         }))
     }
 
@@ -116,6 +117,59 @@ fn parse_right_side<'a>(join: &'a JoinExpr) -> Option<JoinRightSide<'a>> {
     }
 }
 
+/// Returns columns that `stmt` needs from `name` table in `join` (in the order of `stmt`)
+/// E.g., for y in SELECT x.id, y.id FROM users x JOIN users y ON x.status = y.status, we return [id, status] (we then fetch SELECT y.id, y.status FROM users y)
+///
+/// Returns None if
+/// - `stmt` could refer to columns belonging to y without 'y.' in front (e.g., status, y.*, whole row y, USING (status) or an alias from JOIN)
+/// - another table in `stmt` is also called y, since y.status could then maybe be a column belonging to that table
+/// - `stmt` doesn't need any columns belonging to y (e.g., .. CROSS JOIN users y), since the number of rows of y is the length of the unnest(..) arrays (one per column)
+fn columns_needed_from_table(stmt: Node<'_>, join: &JoinExpr, name: &str) -> Option<Vec<String>> {
+    if join.is_natural || !join.using_clause().is_empty() || join.alias().is_some() {
+        return None;
+    }
+
+    let mut columns: Vec<String> = Vec::new();
+    let mut can_tell_columns = true;
+    let mut tables_with_that_name = 0;
+
+    walk::walk(stmt, |node| match node {
+        Node::ColumnRef(column) => match column.fields().into_iter().collect_vec().as_slice() {
+            [Node::String(table), Node::String(column)] => {
+                if table.sval() == Some(name)
+                    && let Some(column) = column.sval()
+                    && !columns.iter().any(|seen| seen == column)
+                {
+                    columns.push(column.to_string());
+                }
+            }
+
+            // x.* only refers to the columns belonging to x
+            [Node::String(table), Node::A_Star(_)] if table.sval() != Some(name) => {}
+
+            _ => can_tell_columns = false,
+        },
+
+        // Tables without an alias (e.g., orders in .. JOIN orders ON ..) have same name as table
+        Node::RangeVar(table) if table.alias().is_none() && table.relname() == Some(name) => {
+            tables_with_that_name += 1;
+        }
+
+        // aliases of tables, derived tables, functions and JOINs
+        Node::Alias(alias) if alias.aliasname() == Some(name) => {
+            tables_with_that_name += 1;
+        }
+
+        _ => {}
+    });
+
+    if !can_tell_columns || tables_with_that_name != 1 || columns.is_empty() {
+        return None;
+    }
+
+    Some(columns)
+}
+
 /// Returns the table that starts at `location` in the SQL of `stmt`, e.g., orders y for the location 27 in SELECT * FROM users x JOIN orders y ON ..
 pub(crate) fn table_at_location(stmt: Node<'_>, location: i32) -> Option<&RangeVar> {
     walk::walk_manual(stmt, |node| match node {
@@ -135,6 +189,86 @@ mod tests {
     fn is_rewritten(sql: &str) -> bool {
         let raw = pg_raw_parse::parse(sql).unwrap();
         parse_join(raw.stmts().next().unwrap()).is_some()
+    }
+
+    // Returns the columns belonging to y that we fetch for `sql` (None for all columns)
+    fn columns_needed(sql: &str) -> Option<Vec<String>> {
+        let raw = pg_raw_parse::parse(sql).unwrap();
+        let stmt = raw.stmts().next().unwrap();
+        let (_, join, right_side) = parse_join(stmt).unwrap();
+        columns_needed_from_table(stmt, join, right_side.name)
+    }
+
+    // This tests that we fetch the columns belonging to y that the statement needs (in the order of the statement)
+    #[test]
+    fn test_columns_needed_from_table() {
+        assert_eq!(
+            columns_needed(
+                "SELECT x.id, y.id FROM a x JOIN b y ON x.c = y.c WHERE y.d > 1 ORDER BY y.e"
+            ),
+            Some(vec![
+                "id".to_string(),
+                "c".to_string(),
+                "d".to_string(),
+                "e".to_string()
+            ])
+        );
+
+        // x.* only refers to the columns belonging to x
+        assert_eq!(
+            columns_needed("SELECT x.*, y.d FROM a x JOIN b y ON x.c = y.c"),
+            Some(vec!["d".to_string(), "c".to_string()])
+        );
+
+        // Without an alias, the statement refers to the columns belonging to b as b.d and b.c
+        assert_eq!(
+            columns_needed("SELECT b.d FROM a x JOIN b ON x.c = b.c"),
+            Some(vec!["d".to_string(), "c".to_string()])
+        );
+    }
+
+    // This tests that we fetch all columns belonging to y (SELECT * FROM b y) if the statement could refer to columns belonging to y without 'y.' in front
+    #[test]
+    fn test_columns_needed_from_table_fetches_all_columns() {
+        // d could be a column belonging to y (d doesn't have a table name)
+        assert_eq!(
+            columns_needed("SELECT d FROM a x JOIN b y ON x.c = y.c"),
+            None
+        );
+
+        // y.* and the whole row y need all columns belonging to y
+        assert_eq!(
+            columns_needed("SELECT y.* FROM a x JOIN b y ON x.c = y.c"),
+            None
+        );
+        assert_eq!(
+            columns_needed("SELECT row_to_json(y) FROM a x JOIN b y ON x.c = y.c"),
+            None
+        );
+
+        // USING (c) and NATURAL JOIN compare columns without table name present
+        assert_eq!(
+            columns_needed("SELECT y.d FROM a x JOIN b y USING (c)"),
+            None
+        );
+        assert_eq!(columns_needed("SELECT y.d FROM a x NATURAL JOIN b y"), None);
+
+        // j.d can be a column belonging to y
+        assert_eq!(
+            columns_needed("SELECT j.d FROM (a x JOIN b y ON x.c = y.c) j"),
+            None
+        );
+
+        // In the subquery, y.d is a column belonging to c (c y has the name y too)
+        assert_eq!(
+            columns_needed(
+                "SELECT y.d FROM a x JOIN b y ON x.c = y.c WHERE EXISTS (SELECT y.d FROM c y)"
+            ),
+            None
+        );
+
+        // The statement doesn't need any columns belonging to y, but we need at least one column to send the rows belonging to y
+        assert_eq!(columns_needed("SELECT x.c FROM a x CROSS JOIN b y"), None);
     }
 
     // This tests that `parse_join` accepts SELECT * FROM a x JOIN b y ON x.c = y.c

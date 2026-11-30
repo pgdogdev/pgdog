@@ -324,9 +324,9 @@ ORDER BY o.id;
 -- used by: Mastodon, which joins notifications to the accounts that sent the notifications on accounts.id = notifications.from_account_id
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/notification.rb#L108
 -- route select: 0,1
--- sql: SELECT * FROM subusers u
+-- sql: SELECT u.username, u.id FROM subusers u
 -- route select: 0,1
--- sql: SELECT o.id, o.user_id, u.username FROM suborders o JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5, u.c6, ($7::pg_catalog._varchar)[u.c7 + 1:u.c7 + u.c8], ($10::pg_catalog._int8)[u.c9 + 1:u.c9 + u.c10] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text, $3::pg_catalog._text, $4::pg_catalog._jsonb, $5::pg_catalog._date, $6::pg_catalog._inet, $8::pg_catalog._int4, $9::pg_catalog._int4, $11::pg_catalog._int4, $12::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)) u(id, username, status, profile, signed_up, last_ip, tags, media_ids) ON o.id = u.id ORDER BY o.id
+-- sql: SELECT o.id, o.user_id, u.username FROM suborders o JOIN (SELECT u.c1, u.c2 FROM unnest($1::pg_catalog._text, $2::pg_catalog._int8) u(c1, c2)) u(username, id) ON o.id = u.id ORDER BY o.id
 SELECT o.id, o.user_id, u.username FROM suborders o
 JOIN subusers u ON o.id = u.id
 ORDER BY o.id;
@@ -336,9 +336,9 @@ ORDER BY o.id;
 -- used by: Mastodon, which joins follows to the followed accounts on follows.target_account_id = target_accounts.id to suggest accounts to follow
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/account_suggestions/friends_of_friends_source.rb#L14
 -- route select: 0,1
--- sql: SELECT * FROM subusers y
+-- sql: SELECT y.id, y.status FROM subusers y
 -- route select: 0,1
--- sql: SELECT x.id, y.id, x.id AS __pgdog_order_col0, y.id AS __pgdog_order_col1 FROM subusers x JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5, u.c6, ($7::pg_catalog._varchar)[u.c7 + 1:u.c7 + u.c8], ($10::pg_catalog._int8)[u.c9 + 1:u.c9 + u.c10] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text, $3::pg_catalog._text, $4::pg_catalog._jsonb, $5::pg_catalog._date, $6::pg_catalog._inet, $8::pg_catalog._int4, $9::pg_catalog._int4, $11::pg_catalog._int4, $12::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)) y(id, username, status, profile, signed_up, last_ip, tags, media_ids) ON x.status = y.status ORDER BY x.id, y.id
+-- sql: SELECT x.id, y.id, x.id AS __pgdog_order_col0, y.id AS __pgdog_order_col1 FROM subusers x JOIN (SELECT u.c1, u.c2 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text) u(c1, c2)) y(id, status) ON x.status = y.status ORDER BY x.id, y.id
 SELECT x.id, y.id FROM subusers x
 JOIN subusers y ON x.status = y.status
 ORDER BY x.id, y.id;
@@ -348,9 +348,9 @@ ORDER BY x.id, y.id;
 -- used by: Mastodon, which LEFT JOINs accounts to follows on follows.target_account_id = accounts.id to show admins the most followed accounts of a server
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/lib/admin/metrics/dimension/instance_accounts_dimension.rb#L27-L33
 -- route select: 0,1
--- sql: SELECT * FROM subusers y
+-- sql: SELECT y.id, y.status FROM subusers y
 -- route select: 0,1
--- sql: SELECT x.id, y.id, x.id AS __pgdog_order_col0, y.id AS __pgdog_order_col1 FROM subusers x LEFT JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5, u.c6, ($7::pg_catalog._varchar)[u.c7 + 1:u.c7 + u.c8], ($10::pg_catalog._int8)[u.c9 + 1:u.c9 + u.c10] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text, $3::pg_catalog._text, $4::pg_catalog._jsonb, $5::pg_catalog._date, $6::pg_catalog._inet, $8::pg_catalog._int4, $9::pg_catalog._int4, $11::pg_catalog._int4, $12::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)) y(id, username, status, profile, signed_up, last_ip, tags, media_ids) ON x.status = y.status ORDER BY x.id, y.id
+-- sql: SELECT x.id, y.id, x.id AS __pgdog_order_col0, y.id AS __pgdog_order_col1 FROM subusers x LEFT JOIN (SELECT u.c1, u.c2 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text) u(c1, c2)) y(id, status) ON x.status = y.status ORDER BY x.id, y.id
 SELECT x.id, y.id FROM subusers x
 LEFT JOIN subusers y ON x.status = y.status
 ORDER BY x.id, y.id;
@@ -359,9 +359,9 @@ ORDER BY x.id, y.id;
 -- what: .. FROM subusers x CROSS JOIN subusers y
 -- used by: not Mastodon or Rails, but CROSS JOIN was free to add, since Postgres parses CROSS JOIN as an inner JOIN without an ON clause
 -- route select: 0,1
--- sql: SELECT * FROM subusers y
+-- sql: SELECT y.id FROM subusers y
 -- route select: 0,1
--- sql: SELECT x.id, y.id FROM subusers x CROSS JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5, u.c6, ($7::pg_catalog._varchar)[u.c7 + 1:u.c7 + u.c8], ($10::pg_catalog._int8)[u.c9 + 1:u.c9 + u.c10] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text, $3::pg_catalog._text, $4::pg_catalog._jsonb, $5::pg_catalog._date, $6::pg_catalog._inet, $8::pg_catalog._int4, $9::pg_catalog._int4, $11::pg_catalog._int4, $12::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)) y(id, username, status, profile, signed_up, last_ip, tags, media_ids) ORDER BY 1, 2
+-- sql: SELECT x.id, y.id FROM subusers x CROSS JOIN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) y(id) ORDER BY 1, 2
 SELECT x.id, y.id FROM subusers x
 CROSS JOIN subusers y
 ORDER BY 1, 2;
@@ -378,6 +378,25 @@ NATURAL JOIN subusers u
 ORDER BY 1;
 
 -- case
+-- what: JOIN on o.id = u.id with username (without a table name) in SELECT
+--       username could be a column belonging to either table
+-- route select: 0,1
+-- sql: SELECT * FROM subusers u
+-- route select: 0,1
+SELECT o.id, username FROM suborders o
+JOIN subusers u ON o.id = u.id
+ORDER BY o.id;
+
+-- case
+-- what: JOIN on o.id = u.id with u.* in SELECT
+-- route select: 0,1
+-- sql: SELECT * FROM subusers u
+-- route select: 0,1
+SELECT o.id, u.* FROM suborders o
+JOIN subusers u ON o.id = u.id
+ORDER BY o.id;
+
+-- case
 -- what: .. FROM suborders o JOIN substates s ON s.state = o.state (substates isn't sharded)
 -- used by: Mastodon, which joins statuses to oauth_applications to find the apps that users post with the most
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/lib/annual_report/most_used_apps.rb#L20
@@ -392,9 +411,9 @@ ORDER BY o.id;
 -- used by: Mastodon, which leaves out the notifications from suspended accounts with Notification.without_suspended, i.e., joins(:from_account), which Rails writes without an alias
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/notification.rb#L108
 -- route select: 0,1
--- sql: SELECT * FROM subusers
+-- sql: SELECT subusers.username, subusers.id FROM subusers
 -- route select: 0,1
--- sql: SELECT suborders.id, subusers.username FROM suborders JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5, u.c6, ($7::pg_catalog._varchar)[u.c7 + 1:u.c7 + u.c8], ($10::pg_catalog._int8)[u.c9 + 1:u.c9 + u.c10] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text, $3::pg_catalog._text, $4::pg_catalog._jsonb, $5::pg_catalog._date, $6::pg_catalog._inet, $8::pg_catalog._int4, $9::pg_catalog._int4, $11::pg_catalog._int4, $12::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)) subusers(id, username, status, profile, signed_up, last_ip, tags, media_ids) ON subusers.id = suborders.id ORDER BY suborders.id
+-- sql: SELECT suborders.id, subusers.username FROM suborders JOIN (SELECT u.c1, u.c2 FROM unnest($1::pg_catalog._text, $2::pg_catalog._int8) u(c1, c2)) subusers(username, id) ON subusers.id = suborders.id ORDER BY suborders.id
 SELECT "suborders"."id", "subusers"."username" FROM "suborders"
 INNER JOIN "subusers" ON "subusers"."id" = "suborders"."id"
 ORDER BY "suborders"."id";
@@ -403,9 +422,9 @@ ORDER BY "suborders"."id";
 -- what: .. FROM suborders JOIN subusers ON .. WHERE subusers.id = 3
 --       We use the name subusers as the alias of the fetched rows, so subusers.id = 3 refers to the fetched rows, not to the table subusers
 -- route select: 0,1
--- sql: SELECT * FROM subusers
+-- sql: SELECT subusers.id FROM subusers
 -- route select: 0,1
--- sql: SELECT suborders.id, subusers.id FROM suborders JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5, u.c6, ($7::pg_catalog._varchar)[u.c7 + 1:u.c7 + u.c8], ($10::pg_catalog._int8)[u.c9 + 1:u.c9 + u.c10] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text, $3::pg_catalog._text, $4::pg_catalog._jsonb, $5::pg_catalog._date, $6::pg_catalog._inet, $8::pg_catalog._int4, $9::pg_catalog._int4, $11::pg_catalog._int4, $12::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)) subusers(id, username, status, profile, signed_up, last_ip, tags, media_ids) ON subusers.id = suborders.id WHERE subusers.id = 3
+-- sql: SELECT suborders.id, subusers.id FROM suborders JOIN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) subusers(id) ON subusers.id = suborders.id WHERE subusers.id = 3
 SELECT "suborders"."id", "subusers"."id" FROM "suborders"
 INNER JOIN "subusers" ON "subusers"."id" = "suborders"."id"
 WHERE "subusers"."id" = 3;
@@ -415,9 +434,9 @@ WHERE "subusers"."id" = 3;
 -- used by: Mastodon, which LEFT JOINs statuses to mentions with account.statuses.left_outer_joins(:mentions) to list the posts of other accounts without boosts (exclude_reblogs=true)
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/lib/account_statuses_filter.rb#L49
 -- route select: 0,1
--- sql: SELECT * FROM suborders
+-- sql: SELECT suborders.id FROM suborders
 -- route select: 0,1
--- sql: SELECT subusers.id, suborders.id FROM subusers LEFT JOIN (SELECT u.c1, u.c2, u.c3, u.c4 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8, $3::pg_catalog._text, $4::pg_catalog._timestamptz) u(c1, c2, c3, c4)) suborders(id, user_id, state, created_at) ON suborders.id = subusers.id ORDER BY 1, 2
+-- sql: SELECT subusers.id, suborders.id FROM subusers LEFT JOIN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) suborders(id) ON suborders.id = subusers.id ORDER BY 1, 2
 SELECT "subusers"."id", "suborders"."id" FROM "subusers"
 LEFT OUTER JOIN "suborders" ON "suborders"."id" = "subusers"."id"
 ORDER BY 1, 2;
@@ -429,9 +448,9 @@ ORDER BY 1, 2;
 -- route select: 0,1
 -- sql: SELECT subusers.id FROM subusers WHERE subusers.status = 'VIP'
 -- route select: 0,1
--- sql: SELECT * FROM subusers
+-- sql: SELECT subusers.id FROM subusers
 -- route select: 0,1
--- sql: SELECT suborders.id FROM suborders JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5, u.c6, ($8::pg_catalog._varchar)[u.c7 + 1:u.c7 + u.c8], ($11::pg_catalog._int8)[u.c9 + 1:u.c9 + u.c10] FROM unnest($2::pg_catalog._int8, $3::pg_catalog._text, $4::pg_catalog._text, $5::pg_catalog._jsonb, $6::pg_catalog._date, $7::pg_catalog._inet, $9::pg_catalog._int4, $10::pg_catalog._int4, $12::pg_catalog._int4, $13::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)) subusers(id, username, status, profile, signed_up, last_ip, tags, media_ids) ON subusers.id = suborders.id WHERE suborders.id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) ORDER BY 1
+-- sql: SELECT suborders.id FROM suborders JOIN (SELECT u.c1 FROM unnest($2::pg_catalog._int8) u(c1)) subusers(id) ON subusers.id = suborders.id WHERE suborders.id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) ORDER BY 1
 SELECT "suborders"."id" FROM "suborders"
 INNER JOIN "subusers" ON "subusers"."id" = "suborders"."id"
 WHERE "suborders"."id" IN (SELECT "subusers"."id" FROM "subusers" WHERE "subusers"."status" = 'VIP')
@@ -442,9 +461,9 @@ ORDER BY 1;
 -- used by: Mastodon, which lists the notifications of the current account with current_account.notifications.without_suspended (WHERE notifications.account_id = ..)
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/controllers/api/v1/notifications_controller.rb#L59
 -- route select: 0,1
--- sql: SELECT * FROM subusers u
+-- sql: SELECT u.id FROM subusers u
 -- route select: 0
--- sql: SELECT o.id, u.id FROM suborders o JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5, u.c6, ($7::pg_catalog._varchar)[u.c7 + 1:u.c7 + u.c8], ($10::pg_catalog._int8)[u.c9 + 1:u.c9 + u.c10] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text, $3::pg_catalog._text, $4::pg_catalog._jsonb, $5::pg_catalog._date, $6::pg_catalog._inet, $8::pg_catalog._int4, $9::pg_catalog._int4, $11::pg_catalog._int4, $12::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)) u(id, username, status, profile, signed_up, last_ip, tags, media_ids) ON u.id = o.id WHERE o.user_id = 2 ORDER BY 1, 2
+-- sql: SELECT o.id, u.id FROM suborders o JOIN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) u(id) ON u.id = o.id WHERE o.user_id = 2 ORDER BY 1, 2
 SELECT o.id, u.id FROM suborders o
 JOIN subusers u ON u.id = o.id
 WHERE o.user_id = 2
@@ -454,9 +473,9 @@ ORDER BY 1, 2;
 -- what: .. FROM subusers x LEFT JOIN subpackages y ON x.id = y.order_id (subpackages doesn't have any rows)
 --       We send empty unnest(..) arrays in place of subpackages y
 -- route select: 0,1
--- sql: SELECT * FROM subpackages y
+-- sql: SELECT y.id, y.order_id FROM subpackages y
 -- route select: 0,1
--- sql: SELECT x.id, y.id FROM subusers x LEFT JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8, $3::pg_catalog._int8, $4::pg_catalog._timestamptz, $5::pg_catalog._timestamptz) u(c1, c2, c3, c4, c5)) y(id, user_id, order_id, shipped_at, estimated_arrival_time) ON x.id = y.order_id ORDER BY 1, 2
+-- sql: SELECT x.id, y.id FROM subusers x LEFT JOIN (SELECT u.c1, u.c2 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8) u(c1, c2)) y(id, order_id) ON x.id = y.order_id ORDER BY 1, 2
 SELECT x.id, y.id FROM subusers x
 LEFT JOIN subpackages y ON x.id = y.order_id
 ORDER BY 1, 2;
@@ -464,9 +483,9 @@ ORDER BY 1, 2;
 -- case
 -- what: JOIN on x.status = y.status with parameters in ON and WHERE
 -- route select: 0,1
--- sql: SELECT * FROM subusers y
+-- sql: SELECT y.id, y.status, y.username FROM subusers y
 -- route select: 0
--- sql: SELECT x.id, y.id FROM subusers x JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5, u.c6, ($9::pg_catalog._varchar)[u.c7 + 1:u.c7 + u.c8], ($12::pg_catalog._int8)[u.c9 + 1:u.c9 + u.c10] FROM unnest($3::pg_catalog._int8, $4::pg_catalog._text, $5::pg_catalog._text, $6::pg_catalog._jsonb, $7::pg_catalog._date, $8::pg_catalog._inet, $10::pg_catalog._int4, $11::pg_catalog._int4, $13::pg_catalog._int4, $14::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)) y(id, username, status, profile, signed_up, last_ip, tags, media_ids) ON x.status = y.status AND y.username <> $2 WHERE x.id = $1 ORDER BY 1, 2
+-- sql: SELECT x.id, y.id FROM subusers x JOIN (SELECT u.c1, u.c2, u.c3 FROM unnest($3::pg_catalog._int8, $4::pg_catalog._text, $5::pg_catalog._text) u(c1, c2, c3)) y(id, status, username) ON x.status = y.status AND y.username <> $2 WHERE x.id = $1 ORDER BY 1, 2
 -- $1 = 1
 -- $2 = nobody
 SELECT x.id, y.id FROM subusers x
@@ -477,9 +496,9 @@ ORDER BY 1, 2;
 -- case
 -- what: .. WHERE id <= $1 AND id IN (SELECT .. FROM suborders o JOIN subusers u ON .. WHERE o.id >= $2)
 -- route select: 0,1
--- sql: SELECT * FROM subusers u
+-- sql: SELECT u.id FROM subusers u
 -- route select: 0,1
--- sql: SELECT u.id FROM suborders o JOIN (SELECT u.c1, u.c2, u.c3, u.c4, u.c5, u.c6, ($8::pg_catalog._varchar)[u.c7 + 1:u.c7 + u.c8], ($11::pg_catalog._int8)[u.c9 + 1:u.c9 + u.c10] FROM unnest($2::pg_catalog._int8, $3::pg_catalog._text, $4::pg_catalog._text, $5::pg_catalog._jsonb, $6::pg_catalog._date, $7::pg_catalog._inet, $9::pg_catalog._int4, $10::pg_catalog._int4, $12::pg_catalog._int4, $13::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)) u(id, username, status, profile, signed_up, last_ip, tags, media_ids) ON o.id = u.id WHERE o.id >= $1
+-- sql: SELECT u.id FROM suborders o JOIN (SELECT u.c1 FROM unnest($2::pg_catalog._int8) u(c1)) u(id) ON o.id = u.id WHERE o.id >= $1
 -- route select: 0,1
 -- sql: SELECT id FROM subusers WHERE id <= $1 AND id IN (SELECT u.c1 FROM unnest($2::pg_catalog._int8) u(c1)) ORDER BY id
 -- $1 = 3

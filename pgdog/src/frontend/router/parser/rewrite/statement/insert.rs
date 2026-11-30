@@ -50,6 +50,9 @@ pub(crate) struct JoinFetch {
     /// The alias of the table (y in the example above), or the name of the table if the table doesn't have an alias
     /// When we rewrite the statement, we use this name as the alias of the fetched rows
     pub(crate) name: String,
+    /// Columns that the statement references from the table, e.g., [status] for SELECT x.id FROM users x JOIN orders y ON x.status = y.status
+    /// We only fetch these columns (unless None, in which case, we fetch all columns)
+    pub(crate) columns: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]

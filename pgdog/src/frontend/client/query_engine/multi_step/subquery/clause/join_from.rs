@@ -64,21 +64,41 @@ impl<'a> SubqueryMulti<'a> {
         statement
     }
 
-    /// Returns SELECT * FROM `table`, which we send to all shards to fetch the rows of `table`
-    /// E.g., for orders y in .. JOIN orders y ON .., we return SELECT * FROM orders y
+    /// Returns SELECT <the columns in `join_fetch.columns`> FROM `table` which send to all shards to fetch the rows belonging to `table`
+    /// E.g., for SELECT x.id FROM users x JOIN orders y ON x.status = y.status, we return SELECT y.status FROM orders y
+    /// If `join_fetch.columns` is None, we return SELECT * FROM orders y
     ///
-    /// TODO(jkaczman): We should only fetch the columns and rows of `table` that the statement reads
-    /// E.g., for SELECT x.id FROM users x JOIN orders y ON x.status = y.status WHERE y.total > 100, we only need the status of the orders with a total over 100
-    /// Currently, SELECT * fetches all columns and all rows of `table`, which is expensive for large tables
+    /// TODO(jkaczman): We should only fetch the rows of `table` that the statement needs
+    /// E.g., for .. JOIN orders y ON x.status = y.status WHERE y.total > 100, we only need the orders with a total over 100
+    /// Currently, we fetch all rows of `table`, which is expensive for large tables
     pub(crate) fn new_select_from_table<'mem>(
         mem: MemoryToken<'mem>,
         table: &RangeVar,
+        join_fetch: &JoinFetch,
     ) -> Unique<'mem, &'mem SelectStmt> {
-        let target_list = {
-            let star = mem
-                .make_column_ref(mem.make_list(&[mem.make_node::<A_Star>().uncast()]))
-                .uncast();
-            mem.make_list(&[mem.make_res_target(None, mem.empty(), star)])
+        let target_list = match &join_fetch.columns {
+            Some(columns) => {
+                let targets: Vec<_> = columns
+                    .iter()
+                    .map(|column| {
+                        let column = mem
+                            .make_column_ref(mem.make_list(&[
+                                mem.make_string(Some(&join_fetch.name)).uncast(),
+                                mem.make_string(Some(column)).uncast(),
+                            ]))
+                            .uncast();
+                        mem.make_res_target(None, mem.empty(), column)
+                    })
+                    .collect();
+                mem.make_list(&targets)
+            }
+
+            None => {
+                let star = mem
+                    .make_column_ref(mem.make_list(&[mem.make_node::<A_Star>().uncast()]))
+                    .uncast();
+                mem.make_list(&[mem.make_res_target(None, mem.empty(), star)])
+            }
         };
 
         let from_clause = mem.make_list(&[mem.make_unique(table).uncast()]);
