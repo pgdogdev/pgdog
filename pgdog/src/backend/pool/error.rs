@@ -45,6 +45,9 @@ pub(crate) enum Error {
     #[error("no replica with provided label")]
     NoReplicaWithLabel,
 
+    #[error("no replica has reached the requested LSN")]
+    NoReplicaAtLsn,
+
     #[error("pub/sub disabled")]
     PubSubDisabled,
 

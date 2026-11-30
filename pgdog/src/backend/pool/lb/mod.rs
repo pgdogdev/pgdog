@@ -17,7 +17,7 @@ use tracing::warn;
 
 use crate::{config::config, net::messages::FrontendPid};
 use crate::{
-    config::{LoadBalancingStrategy, ReadWriteSplit, Role},
+    config::{LoadBalancerConfig, LoadBalancingStrategy, LsnFallback, ReadWriteSplit, Role},
     net::Parameters,
 };
 
@@ -169,6 +169,8 @@ pub(crate) struct LoadBalancer {
     pub(super) elected_primary: Arc<watch::Sender<Option<Pool>>>,
     /// Read/write split.
     pub(super) rw_split: ReadWriteSplit,
+    /// Load balancer settings from `[load_balancer]`, user override applied.
+    pub(super) config: LoadBalancerConfig,
 }
 
 impl LoadBalancer {
@@ -180,17 +182,18 @@ impl LoadBalancer {
         rw_split: ReadWriteSplit,
         oids: Arc<Oids>,
     ) -> LoadBalancer {
-        let checkout_timeout = primary
+        let first_config = primary
             .as_ref()
-            .map(|pool| pool.config().checkout_timeout)
-            .unwrap_or(
-                addrs
-                    .first()
-                    .map(|addr| addr.config.checkout_timeout)
-                    .unwrap_or(Duration::from_millis(
-                        config().config.general.checkout_timeout,
-                    )),
-            );
+            .map(|pool| *pool.config())
+            .or_else(|| addrs.first().map(|addr| addr.config));
+        let checkout_timeout = first_config
+            .map(|config| config.checkout_timeout)
+            .unwrap_or(Duration::from_millis(
+                config().config.general.checkout_timeout,
+            ));
+        let lb_config = first_config
+            .map(|config| config.load_balancer)
+            .unwrap_or_default();
 
         let mut targets: Vec<_> = addrs
             .iter()
@@ -219,6 +222,7 @@ impl LoadBalancer {
             maintenance: CancellationToken::new(),
             elected_primary: Arc::new(watch::Sender::new(None)),
             rw_split,
+            config: lb_config,
         }
     }
 
@@ -435,13 +439,6 @@ impl LoadBalancer {
             .filter(|target| !target.pool.config().resharding_only) // Don't let reads on resharding-only replicas.
             .collect();
 
-        // Remove any replicas that are behind the requested LSN.
-        if let Some(lsn) = request.lsn {
-            candidates.retain(|target| {
-                target.role() == Role::Primary || target.pool.lsn_stats().lsn.lsn >= lsn
-            });
-        }
-
         if let Some(label) = request.label {
             candidates.retain(|target| {
                 target
@@ -453,6 +450,31 @@ impl LoadBalancer {
             });
         } else {
             candidates.retain(|target| !target.pool.addr().label_required);
+        }
+
+        // Remove any replicas that are behind the requested LSN.
+        if let Some(lsn) = request.lsn {
+            // The primary is a fallback only if read_write_split would not include it anyway.
+            let strict = self.config.lsn_fallback() == LsnFallback::Error
+                && candidates
+                    .iter()
+                    .any(|target| target.role() == Role::Replica)
+                && !(candidates
+                    .iter()
+                    .any(|target| target.role() == Role::Primary)
+                    && primary_reads(self.rw_split, request.read_only, &candidates));
+
+            candidates.retain(|target| {
+                target.role() == Role::Primary || target.pool.lsn_stats().lsn.lsn >= lsn
+            });
+
+            if strict
+                && !candidates
+                    .iter()
+                    .any(|target| target.role() == Role::Replica)
+            {
+                return Err(Error::NoReplicaAtLsn);
+            }
         }
 
         let primary_reads = primary_reads(self.rw_split, request.read_only, &candidates);

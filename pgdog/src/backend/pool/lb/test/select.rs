@@ -1017,6 +1017,67 @@ const CASES: &[Case] = &[
         ],
         expected: BySplit::all(candidates(&["p"])),
     },
+    // lsn_fallback = "error".
+    Case {
+        name: "primary only",
+        request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
+        targets: &[P],
+        expected: BySplit::all(candidates(&["p"])),
+    },
+    Case {
+        name: "two replicas, both behind, no primary",
+        request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
+        targets: &[R1.behind_lsn(), R2.behind_lsn()],
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
+    },
+    Case {
+        name: "two replicas and primary, one behind",
+        request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
+        targets: &[R1.behind_lsn(), R2, P],
+        expected: BySplit {
+            include_primary: candidates(&["r2", "p"]),
+            include_primary_if_replica_lag: candidates(&["r2"]),
+            include_primary_if_replica_banned: candidates(&["r2"]),
+            exclude_primary: candidates(&["r2"]),
+            prefer_primary: candidates(&["r2"]),
+        },
+    },
+    Case {
+        name: "two replicas and primary, both behind",
+        request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
+        targets: &[R1.behind_lsn(), R2.behind_lsn(), P],
+        expected: BySplit {
+            include_primary: candidates(&["p"]),
+            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
+            exclude_primary: error(Error::NoReplicaAtLsn),
+            prefer_primary: error(Error::NoReplicaAtLsn),
+        },
+    },
+    Case {
+        name: "two replicas and primary, both behind",
+        request: READ_ONLY_WITH_LSN.with_config(LSN_FALLBACK_ERROR),
+        targets: &[R1.behind_lsn(), R2.behind_lsn(), P],
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
+    },
+    Case {
+        name: "two replicas and primary, both banned and behind",
+        request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
+        targets: &[R1.banned().behind_lsn(), R2.banned().behind_lsn(), P],
+        expected: BySplit {
+            include_primary: candidates(&["p"]),
+            include_primary_if_replica_lag: candidates(&["p"]),
+            include_primary_if_replica_banned: candidates(&["p"]),
+            exclude_primary: error(Error::NoReplicaAtLsn),
+            prefer_primary: candidates(&["p"]),
+        },
+    },
+    Case {
+        name: "labeled: r1 behind, nothing else labeled",
+        request: WITH_LSN_AND_LABEL.with_config(LSN_FALLBACK_ERROR),
+        targets: &[R1.labeled().behind_lsn(), R2, P],
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
+    },
 ];
 
 #[derive(Clone, Copy)]
@@ -1095,17 +1156,29 @@ const LABEL: &str = "reporting";
 const OTHER_LABEL: &str = "analytics";
 const REQUEST_LSN: u64 = 200;
 
+const LSN_FALLBACK_ERROR: LoadBalancerConfig = LoadBalancerConfig {
+    lsn_fallback: Some(LsnFallback::Error),
+};
+
 #[derive(Clone, Copy)]
 struct Request {
     read_only: bool,
     lsn: bool,
     label: bool,
+    config: LoadBalancerConfig,
+}
+
+impl Request {
+    const fn with_config(self, config: LoadBalancerConfig) -> Self {
+        Self { config, ..self }
+    }
 }
 
 const READ: Request = Request {
     read_only: false,
     lsn: false,
     label: false,
+    config: LoadBalancerConfig { lsn_fallback: None },
 };
 const READ_ONLY: Request = Request {
     read_only: true,
@@ -1274,6 +1347,7 @@ fn test_select_cases() {
             let lb = LoadBalancer {
                 targets: case.targets.iter().map(target).collect(),
                 rw_split,
+                config: case.request.config,
                 ..Default::default()
             };
 
@@ -1285,11 +1359,12 @@ fn test_select_cases() {
 
             if actual != expected {
                 failures.push(format!(
-                    "{} (read_only = {}, lsn = {}, label = {}), {}: expected {:?}, got {:?}",
+                    "{} (read_only = {}, lsn = {}, label = {}, {:?}), {}: expected {:?}, got {:?}",
                     case.name,
                     case.request.read_only,
                     case.request.lsn,
                     case.request.label,
+                    case.request.config,
                     rw_split,
                     expected,
                     actual
