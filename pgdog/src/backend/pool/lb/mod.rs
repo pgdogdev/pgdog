@@ -41,36 +41,37 @@ mod test;
 /// Read targets selected for one request.
 type Targets<'a> = SmallVec<[&'a Target; 32]>;
 
-/// Read target state that decides if the primary can serve a read.
-trait Candidate {
-    fn role(&self) -> Role;
-    fn banned(&self) -> bool;
-}
-
-impl Candidate for &Target {
-    fn role(&self) -> Role {
-        Target::role(self)
-    }
-
-    fn banned(&self) -> bool {
-        self.ban.banned()
-    }
-}
-
-fn has_unbanned_replica(candidates: &[impl Candidate]) -> bool {
+fn has_replica(candidates: &[&Target]) -> bool {
     candidates
         .iter()
-        .any(|target| target.role() == Role::Replica && !target.banned())
+        .any(|target| target.role() == Role::Replica)
+}
+
+fn has_unbanned_replica(candidates: &[&Target]) -> bool {
+    candidates
+        .iter()
+        .any(|target| target.role() == Role::Replica && !target.ban.banned())
 }
 
 /// Decide if the primary stays in `candidates` for a read.
 ///
-/// `candidates` must already exclude resharding-only targets and replicas
-/// behind the requested LSN.
+/// `candidates` must already exclude resharding-only targets, targets without
+/// the requested label, and replicas behind the requested LSN.
 ///
 #[doc = include_str!("primary_reads.md")]
-fn primary_reads(rw_split: ReadWriteSplit, read_only: bool, candidates: &[impl Candidate]) -> bool {
+fn primary_reads(
+    rw_split: ReadWriteSplit,
+    read_only: bool,
+    candidates: &[&Target],
+    strict_lsn: bool,
+) -> bool {
     use ReadWriteSplit::*;
+
+    // No replica reached the LSN and the fallback is disabled:
+    // only a primary that takes normal reads may serve.
+    if strict_lsn {
+        return rw_split == IncludePrimary && !read_only;
+    }
 
     let has_unbanned_replica = || has_unbanned_replica(candidates);
 
@@ -79,19 +80,18 @@ fn primary_reads(rw_split: ReadWriteSplit, read_only: bool, candidates: &[impl C
         IncludePrimary => !(read_only && has_unbanned_replica()),
         // Include primary only if all replicas have been eliminated by the replica
         // lag filter or are banned.
+        #[allow(deprecated)]
         IncludePrimaryIfReplicaLag => !has_unbanned_replica(),
         IncludePrimaryIfReplicaBanned => {
             !(read_only && has_unbanned_replica())
                 && (candidates
                     .iter()
-                    .any(|target| target.role() == Role::Replica && target.banned())
+                    .any(|target| target.role() == Role::Replica && target.ban.banned())
                     || candidates.len() == 1) // The second condition is for when there is only the primary (just one target, doesn't matter what role it is).
         }
         // Read from primary only if there is no replicas at all.
         // If replicas are banned that will lead to [`Error::AllReplicasDown`]
-        ExcludePrimary => !candidates
-            .iter()
-            .any(|target| target.role() == Role::Replica),
+        ExcludePrimary => !has_replica(candidates),
         // We read from the primary anyway if we have no available replicas.
         // PreferPrimary makes all queries writes. If a query lands here,
         // it's because of pgdog.role=replica.
@@ -453,38 +453,27 @@ impl LoadBalancer {
         }
 
         // Remove any replicas that are behind the requested LSN.
+        let mut behind_lsn = false;
         if let Some(lsn) = request.lsn {
-            // The primary is a fallback only if read_write_split would not include it anyway.
-            let strict = self.config.lsn_fallback() == LsnFallback::Error
-                && candidates
-                    .iter()
-                    .any(|target| target.role() == Role::Replica)
-                && !(candidates
-                    .iter()
-                    .any(|target| target.role() == Role::Primary)
-                    && primary_reads(self.rw_split, request.read_only, &candidates));
-
+            let replicas_before = has_replica(&candidates);
             candidates.retain(|target| {
                 target.role() == Role::Primary || target.pool.lsn_stats().lsn.lsn >= lsn
             });
-
-            if strict
-                && !candidates
-                    .iter()
-                    .any(|target| target.role() == Role::Replica)
-            {
-                return Err(Error::NoReplicaAtLsn);
-            }
+            behind_lsn = replicas_before && !has_replica(&candidates);
         }
 
-        let primary_reads = primary_reads(self.rw_split, request.read_only, &candidates);
+        let strict_lsn = behind_lsn && self.config.lsn_fallback() == LsnFallback::Error;
+        let primary_reads =
+            primary_reads(self.rw_split, request.read_only, &candidates, strict_lsn);
 
         if !primary_reads {
             candidates.retain(|target| target.role() == Role::Replica);
         }
 
         if candidates.is_empty() {
-            return Err(if request.label.is_some() {
+            return Err(if behind_lsn {
+                Error::NoReplicaAtLsn
+            } else if request.label.is_some() {
                 Error::NoReplicaWithLabel
             } else {
                 Error::AllReplicasDown

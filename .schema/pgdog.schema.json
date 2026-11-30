@@ -1608,7 +1608,7 @@
           "const": "primary"
         },
         {
-          "description": "Fail the read.",
+          "description": "Fail the read, unless other settings enable primary for reads.",
           "type": "string",
           "const": "error"
         }
@@ -2022,7 +2022,8 @@
         {
           "description": "Include primary if all replicas are lagging.",
           "type": "string",
-          "const": "include_primary_if_replica_lag"
+          "const": "include_primary_if_replica_lag",
+          "deprecated": true
         }
       ]
     },

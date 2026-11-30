@@ -724,6 +724,13 @@ impl Config {
             self.general.query_parser = QueryParserLevel::On;
         }
 
+        #[allow(deprecated)]
+        if self.general.read_write_split == ReadWriteSplit::IncludePrimaryIfReplicaLag {
+            warn!(
+                r#""read_write_split" = "include_primary_if_replica_lag" is deprecated, use "load_balancer.lsn_fallback" to choose what happens when no replica has reached the requested LSN"#
+            );
+        }
+
         if !self.sharded_mappings.is_empty() {
             warn!(
                 "`[[sharded_mappings]]` config is deprecated, use `[[sharded_tables.mapping]]` instead"

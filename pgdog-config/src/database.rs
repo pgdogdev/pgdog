@@ -95,9 +95,11 @@ pub enum ReadWriteSplit {
     /// `/* pgdog_role: replica */` comment); those opt-in reads go to the replicas.
     PreferPrimary,
     /// Include primary if all replicas are lagging.
+    #[deprecated = "use `lsn_fallback` in `[load_balancer]` instead"]
     IncludePrimaryIfReplicaLag,
 }
 
+#[allow(deprecated)]
 impl FromStr for ReadWriteSplit {
     type Err = String;
 
@@ -113,6 +115,7 @@ impl FromStr for ReadWriteSplit {
     }
 }
 
+#[allow(deprecated)]
 impl Display for ReadWriteSplit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let display = match self {

@@ -313,13 +313,13 @@ const CASES: &[Case] = &[
         name: "one replica behind, no primary",
         request: WITH_LSN,
         targets: &[R1.behind_lsn()],
-        expected: BySplit::all(error(Error::AllReplicasDown)),
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
     },
     Case {
         name: "one replica behind, no primary",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.behind_lsn()],
-        expected: BySplit::all(error(Error::AllReplicasDown)),
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
     },
     Case {
         name: "two replicas, one behind, no primary",
@@ -337,13 +337,13 @@ const CASES: &[Case] = &[
         name: "two replicas, both behind, no primary",
         request: WITH_LSN,
         targets: &[R1.behind_lsn(), R2.behind_lsn()],
-        expected: BySplit::all(error(Error::AllReplicasDown)),
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
     },
     Case {
         name: "two replicas, both behind, no primary",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.behind_lsn(), R2.behind_lsn()],
-        expected: BySplit::all(error(Error::AllReplicasDown)),
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
     },
     Case {
         name: "one replica behind and primary",
@@ -870,26 +870,25 @@ const CASES: &[Case] = &[
         name: "labeled: r1 banned and behind, nothing else labeled",
         request: WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().banned().behind_lsn(), R2, P],
-        expected: BySplit::all(error(Error::NoReplicaWithLabel)),
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
     },
     Case {
         name: "labeled: r1 banned and behind, nothing else labeled",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().banned().behind_lsn(), R2, P],
-        expected: BySplit::all(error(Error::NoReplicaWithLabel)),
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
     },
-    // TODO: The LSN filter removed the labeled replica, but the error names the label.
     Case {
         name: "labeled: r1 behind, nothing else labeled",
         request: WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().behind_lsn(), R2, P],
-        expected: BySplit::all(error(Error::NoReplicaWithLabel)),
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
     },
     Case {
         name: "labeled: r1 behind, nothing else labeled",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().behind_lsn(), R2, P],
-        expected: BySplit::all(error(Error::NoReplicaWithLabel)),
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
     },
     Case {
         name: "labeled: r1 banned, r2 behind, primary",
@@ -1015,6 +1014,12 @@ const CASES: &[Case] = &[
             R2.labeled().banned().behind_lsn(),
             P.labeled(),
         ],
+        expected: BySplit::all(candidates(&["p"])),
+    },
+    Case {
+        name: "replica and primary, both behind",
+        request: WITH_LSN,
+        targets: &[R1.behind_lsn(), P.behind_lsn()],
         expected: BySplit::all(candidates(&["p"])),
     },
     // lsn_fallback = "error".
@@ -1058,7 +1063,13 @@ const CASES: &[Case] = &[
         name: "two replicas and primary, both behind",
         request: READ_ONLY_WITH_LSN.with_config(LSN_FALLBACK_ERROR),
         targets: &[R1.behind_lsn(), R2.behind_lsn(), P],
-        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
+        expected: BySplit {
+            include_primary: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
+            exclude_primary: error(Error::NoReplicaAtLsn),
+            prefer_primary: error(Error::NoReplicaAtLsn),
+        },
     },
     Case {
         name: "two replicas and primary, both banned and behind",
@@ -1066,10 +1077,10 @@ const CASES: &[Case] = &[
         targets: &[R1.banned().behind_lsn(), R2.banned().behind_lsn(), P],
         expected: BySplit {
             include_primary: candidates(&["p"]),
-            include_primary_if_replica_lag: candidates(&["p"]),
-            include_primary_if_replica_banned: candidates(&["p"]),
+            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
             exclude_primary: error(Error::NoReplicaAtLsn),
-            prefer_primary: candidates(&["p"]),
+            prefer_primary: error(Error::NoReplicaAtLsn),
         },
     },
     Case {
@@ -1077,6 +1088,44 @@ const CASES: &[Case] = &[
         request: WITH_LSN_AND_LABEL.with_config(LSN_FALLBACK_ERROR),
         targets: &[R1.labeled().behind_lsn(), R2, P],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
+    },
+    Case {
+        name: "labeled: both replicas behind, labeled primary",
+        request: WITH_LSN_AND_LABEL.with_config(LSN_FALLBACK_ERROR),
+        targets: &[
+            R1.labeled().behind_lsn(),
+            R2.labeled().behind_lsn(),
+            P.labeled(),
+        ],
+        expected: BySplit {
+            include_primary: candidates(&["p"]),
+            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
+            exclude_primary: error(Error::NoReplicaAtLsn),
+            prefer_primary: error(Error::NoReplicaAtLsn),
+        },
+    },
+    Case {
+        name: "labeled: both replicas behind, labeled primary",
+        request: READ_ONLY_WITH_LSN_AND_LABEL.with_config(LSN_FALLBACK_ERROR),
+        targets: &[
+            R1.labeled().behind_lsn(),
+            R2.labeled().behind_lsn(),
+            P.labeled(),
+        ],
+        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
+    },
+    Case {
+        name: "two replicas and primary, one banned at lsn, one behind",
+        request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
+        targets: &[R1.banned(), R2.behind_lsn(), P],
+        expected: BySplit {
+            include_primary: candidates(&["r1", "p"]),
+            include_primary_if_replica_lag: candidates(&["r1", "p"]),
+            include_primary_if_replica_banned: candidates(&["r1", "p"]),
+            exclude_primary: candidates(&["r1"]),
+            prefer_primary: candidates(&["r1", "p"]),
+        },
     },
 ];
 
@@ -1257,6 +1306,7 @@ impl BySplit {
         }
     }
 
+    #[allow(deprecated)]
     fn by_split(&self) -> [(ReadWriteSplit, &Expected); 5] {
         [
             (IncludePrimary, &self.include_primary),

@@ -91,6 +91,14 @@ impl Users {
                 }
             }
 
+            #[allow(deprecated)]
+            if user.read_write_split == Some(ReadWriteSplit::IncludePrimaryIfReplicaLag) {
+                warn!(
+                    r#"user "{}" (database "{}"): "read_write_split" = "include_primary_if_replica_lag" is deprecated, use "load_balancer.lsn_fallback" to choose what happens when no replica has reached the requested LSN"#,
+                    user.name, user.database
+                );
+            }
+
             if user.server_password.is_none()
                 && user.server_auth == ServerAuth::Password
                 && user.password_hash.is_some()

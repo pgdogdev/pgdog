@@ -23,7 +23,7 @@ pub enum LsnFallback {
     /// Send the read to the primary (default), ignoring `read_write_split` setting
     #[default]
     Primary,
-    /// Fail the read.
+    /// Fail the read, unless other settings enable primary for reads.
     Error,
 }
 
