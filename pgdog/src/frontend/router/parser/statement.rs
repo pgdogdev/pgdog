@@ -69,11 +69,13 @@ struct SearchContext<'a> {
     tables: Vec<Table<'a>>,
     /// Column equalities that can carry a key from one side of a join to the other.
     joined_columns: Vec<(Column<'a>, Column<'a>)>,
+    /// Refer to [`ClientRequest::aliases_of_fetched_rows`]
+    column_names_of_fetched_rows: Vec<&'a str>,
 }
 
 impl<'a> SearchContext<'a> {
     /// Build context from a FROM clause, extracting table aliases.
-    fn from_from_clause(nodes: &'a list::NodeList) -> Self {
+    fn from_from_clause(nodes: &'a list::NodeList, aliases_of_fetched_rows: &[String]) -> Self {
         let table = nodes
             .into_iter()
             .exactly_one()
@@ -85,7 +87,7 @@ impl<'a> SearchContext<'a> {
             ..Default::default()
         };
         for node in nodes {
-            ctx.extract_table_from_node(node);
+            ctx.extract_table_from_node(node, aliases_of_fetched_rows);
             ctx.extract_joined_columns(node);
         }
         ctx
@@ -160,7 +162,7 @@ impl<'a> SearchContext<'a> {
         });
     }
 
-    fn extract_table_from_node(&mut self, node: Node<'a>) {
+    fn extract_table_from_node(&mut self, node: Node<'a>, aliases_of_fetched_rows: &[String]) {
         match node {
             Node::RangeVar(rv) => {
                 let table = Table::from(rv);
@@ -172,8 +174,8 @@ impl<'a> SearchContext<'a> {
             }
 
             Node::JoinExpr(join) => {
-                self.extract_table_from_node(join.larg());
-                self.extract_table_from_node(join.rarg());
+                self.extract_table_from_node(join.larg(), aliases_of_fetched_rows);
+                self.extract_table_from_node(join.rarg(), aliases_of_fetched_rows);
             }
 
             Node::RangeSubselect(subselect) if let Some(alias) = subselect.alias() => {
@@ -188,6 +190,13 @@ impl<'a> SearchContext<'a> {
                         alias: None,
                     },
                 );
+                if aliases_of_fetched_rows
+                    .iter()
+                    .any(|alias_of_fetched_rows| alias_of_fetched_rows == aliasname)
+                {
+                    self.column_names_of_fetched_rows
+                        .extend(alias.colnames().into_iter().filter_map(Node::as_str));
+                }
             }
 
             _ => {}
@@ -293,6 +302,9 @@ pub(crate) struct StatementParser<'a, 'b> {
 
     // If a rewrite runs the INSERT instead of this route (e.g., the subquery rewrite evaluates the SELECT first), we don't need the shards of the rows.
     insert_rewritten: bool,
+
+    /// `ClientRequest::aliases_of_fetched_rows`
+    aliases_of_fetched_rows: &'b [String],
 }
 
 impl<'a, 'b: 'a> StatementParser<'a, 'b> {
@@ -314,11 +326,20 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             resolved_lookups: None,
             ignore_subqueries: false,
             insert_rewritten: false,
+            aliases_of_fetched_rows: &[],
         }
     }
 
     pub(crate) fn with_insert_rewritten(mut self, insert_rewritten: bool) -> Self {
         self.insert_rewritten = insert_rewritten;
+        self
+    }
+
+    pub(crate) fn with_aliases_of_fetched_rows(
+        mut self,
+        aliases_of_fetched_rows: &'b [String],
+    ) -> Self {
+        self.aliases_of_fetched_rows = aliases_of_fetched_rows;
         self
     }
 
@@ -673,8 +694,10 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             return false;
         }
 
-        // `parse_join` only accepts SELECTs without WITH, so we pass no CTE names
-        let ctx = SearchContext::from_from_clause(select.from_clause(), &HashSet::new());
+        let ctx = SearchContext::from_from_clause(
+            select.from_clause(),
+            /* FROM clause has no fetched rows */ &[],
+        );
 
         for (a, b) in Self::columns_equal_in_on_clause(join.quals()) {
             // The column belonging to y (the table after JOIN) can be on either side of `=` (e.g., x.id = y.user_id or y.user_id = x.id)
@@ -688,12 +711,8 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
                     continue;
                 }
 
-                let right_side_key = ctx
-                    .resolve_column(right_side_column)
-                    .and_then(|column| self.get_sharded_table(column));
-                let other_key = ctx
-                    .resolve_column(other_column)
-                    .and_then(|column| self.get_sharded_table(column));
+                let right_side_key = self.get_sharded_table(ctx.resolve_column(right_side_column));
+                let other_key = self.get_sharded_table(ctx.resolve_column(other_column));
 
                 if let (Some(right_side_key), Some(other_key)) = (right_side_key, other_key)
                     && ShardingFunction::of(right_side_key)
@@ -914,7 +933,9 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
 
     fn search_stmt(&mut self, stmt: Node<'a>) -> ControlFlow<Result<Shard, Error>> {
         let mut ctx = match stmt {
-            Node::SelectStmt(s) => SearchContext::from_from_clause(s.from_clause()),
+            Node::SelectStmt(s) => {
+                SearchContext::from_from_clause(s.from_clause(), self.aliases_of_fetched_rows)
+            }
             Node::UpdateStmt(s) => self.context_from_relation(s.relation()),
             Node::DeleteStmt(s) => self.context_from_relation(s.relation()),
             Node::InsertStmt(s) => {
@@ -1192,6 +1213,26 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
 
             Node::ColumnRef(c) => {
                 let mut column = Column::try_from(c).break_err()?;
+
+                // Don't route by the columns belonging to fetched rows (`StatementParser::aliases_of_fetched_rows`)
+                //
+                // TODO: We shouldn't route by the columns belonging to the derived tables that clients write either, unless those columns are sharding keys corresponding to the body of something inside
+                // We skip the fetched rows here because we can't tell those two cases apart yet
+                let belongs_to_fetched_rows = match column.table {
+                    Some(table) => {
+                        self.aliases_of_fetched_rows
+                            .iter()
+                            .any(|alias| alias == table)
+                            && !ctx.tables.iter().any(|table_in_from| {
+                                table_in_from.alias.unwrap_or(table_in_from.name) == table
+                            })
+                    }
+                    None => ctx.column_names_of_fetched_rows.contains(&column.name),
+                };
+
+                if belongs_to_fetched_rows {
+                    return ControlFlow::Continue(None);
+                }
 
                 // If column has no table, qualify with context table
                 if column.table().is_none()
@@ -3397,6 +3438,103 @@ mod test {
         assert!(
             !result,
             "DELETE from omnisharded table should not be sharded"
+        );
+    }
+
+    /// Returns the shard for `stmt` where `aliases_of_fetched_rows` are the aliases that came with the request (`ClientRequest::aliases_of_fetched_rows`)
+    fn run_test_with_fetched_rows(stmt: &str, aliases_of_fetched_rows: &[&str]) -> Option<Shard> {
+        let schema = test_schema();
+        let aliases_of_fetched_rows = aliases_of_fetched_rows
+            .iter()
+            .map(|alias| alias.to_string())
+            .collect::<Vec<_>>();
+        let raw = pg_raw_parse::parse(stmt).unwrap();
+        let stmt = raw.stmts().next().unwrap();
+        StatementParser::new(stmt, None, &schema)
+            .with_aliases_of_fetched_rows(&aliases_of_fetched_rows)
+            .shard()
+            .unwrap()
+    }
+
+    /// The fetched rows in the form that we write into statements for JOINs
+    const FETCHED_ROWS: &str =
+        "(SELECT u.c1, u.c2 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text) u(c1, c2))";
+
+    // First, for cross-shard JOINs, we fetch the rows of the table (coming after JOIN) from all shards
+    // We then put those rows in place of that table under an alias with the same exact name (or alias) as that table
+    // This aims to test that we don't route by the columns belonging to those fetched rows
+    #[test]
+    fn test_columns_belonging_to_fetched_rows_dont_route() {
+        // The fetched rows have the same name of the table `sharded`, which shading key is 'id'
+        let named_like_a_sharded_table = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS sharded(id, value) ON x.value = sharded.value WHERE sharded.id = 5"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&named_like_a_sharded_table, &["sharded"]),
+            None
+        );
+
+        // The column 'sharded_id' is a sharding key for all tables in the db (no explicit table specified for it)
+        let column_without_a_table_in_the_config = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS y(sharded_id, value) ON x.value = y.value WHERE y.sharded_id = 5"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&column_without_a_table_in_the_config, &["y"]),
+            None
+        );
+
+        // 'sharded_id' in the WHERE clause doesn't have an explicit alias for 'y'
+        let column_without_a_table = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS y(sharded_id, value) ON x.value = y.value WHERE sharded_id = 5"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&column_without_a_table, &["y"]),
+            None
+        );
+
+        // Inside the subquery, sharded.id refers to the fetched rows `sharded` in the statement around the subquery
+        let reference_from_a_subquery = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS sharded(id, value) ON x.value = sharded.value WHERE EXISTS (SELECT 1 FROM third t WHERE t.value = x.value AND sharded.id = 5)"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&reference_from_a_subquery, &["sharded"]),
+            None
+        );
+    }
+
+    // This tests that we correctly route by columns that *DON'T* belong to fetched rows
+    // E.g., the columns belonging to the first table in the JOIN
+    #[test]
+    fn test_fetched_rows_dont_change_how_other_columns_route() {
+        // If they write the same derived table, we route by sharded.id = 5 (the request has no aliases of fetched rows)
+        let derived_table_of_a_client = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS sharded(id, value) ON x.value = sharded.value WHERE sharded.id = 5"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&derived_table_of_a_client, &[]),
+            run_test("SELECT * FROM sharded WHERE sharded.id = 5", None).unwrap()
+        );
+
+        // We route by x.id = 5 (x is the sharded table) not by y.sharded_id = 6 (the derived table)
+        let key_of_the_first_table = format!(
+            "SELECT * FROM sharded x JOIN {FETCHED_ROWS} AS y(sharded_id, value) ON x.value = y.value WHERE y.sharded_id = 6 AND x.id = 5"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&key_of_the_first_table, &["y"]),
+            run_test("SELECT * FROM sharded x WHERE x.id = 5", None).unwrap()
+        );
+        assert_ne!(
+            run_test_with_fetched_rows(&key_of_the_first_table, &[]),
+            run_test_with_fetched_rows(&key_of_the_first_table, &["y"])
+        );
+
+        // We route by sharded.id = 5 (inside the subquery, the name "sharded" refers to the table `sharded` (not to the fetched rows))
+        let table_with_the_same_name_in_a_subquery = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS sharded(id, value) ON x.value = sharded.value WHERE x.id IN (SELECT id FROM sharded WHERE sharded.id = 5)"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&table_with_the_same_name_in_a_subquery, &["sharded"]),
+            run_test("SELECT * FROM sharded WHERE sharded.id = 5", None).unwrap()
         );
     }
 }

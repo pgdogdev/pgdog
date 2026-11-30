@@ -402,7 +402,6 @@ ORDER BY "suborders"."id";
 -- case
 -- what: .. FROM suborders JOIN subusers ON .. WHERE subusers.id = 3
 --       We use the name subusers as the alias of the fetched rows, so subusers.id = 3 refers to the fetched rows, not to the table subusers
---       The router doesn't route by subusers.id = 3, since the fetched rows are a derived table (#2064)
 -- route select: 0,1
 -- sql: SELECT * FROM subusers
 -- route select: 0,1
