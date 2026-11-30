@@ -97,11 +97,16 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     pub(crate) fn get_outer_statement_shard(&mut self) -> Option<&Shard> {
         self.outer_shard
             .get_or_init(|| {
+                // We skip the columns belonging to fetched rows (`StatementParser::aliases_of_fetched_rows`)
+                // E.g., in .. JOIN (SELECT .. FROM unnest(..) ..) AS orders(user_id, status) ON .. WHERE orders.user_id = 5 AND x.status IN (SELECT ..),
+                // orders.user_id = 5 has nothing to do with thinking about where to route the shard even if the `orders` table is sharded (as this is
+                // a derived tables called `orders`)
                 let mut parser = StatementParser::new_that_ignore_subqueries(
                     self.outer_stmt,
                     None,
                     self.statement_rewrite.schema,
-                );
+                )
+                .with_aliases_of_fetched_rows(self.statement_rewrite.aliases_of_fetched_rows);
                 parser.shard().ok().flatten()
             })
             .as_ref()

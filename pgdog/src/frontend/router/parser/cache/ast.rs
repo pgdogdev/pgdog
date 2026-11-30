@@ -88,7 +88,8 @@ impl Ast {
             search_path: ctx.search_path,
             timezone: ctx.timezone,
             query_timestamps: ctx.query_timestamps,
-        });
+        })
+        .with_aliases_of_fetched_rows(ctx.aliases_of_fetched_rows);
         let mut rewrite_plan = Default::default();
         let ast = make::try_owned(|mem| {
             let mut ast = mem.parse(query.query_without_comment)?;
