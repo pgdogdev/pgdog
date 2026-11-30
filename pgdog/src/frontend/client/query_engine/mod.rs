@@ -21,6 +21,7 @@ pub(crate) mod deallocate;
 pub(crate) mod discard;
 pub(crate) mod end_transaction;
 pub(crate) mod fake;
+pub(crate) mod healthcheck;
 pub(crate) mod hooks;
 pub(crate) mod incomplete_requests;
 pub(crate) mod internal_values;
@@ -274,6 +275,9 @@ impl QueryEngine {
                 if client_request.is_executable() {
                     context.params.rollback();
                 }
+            }
+            Command::Query(_) if client_request.is_healthcheck() => {
+                self.healthcheck(context, client_request).await?
             }
             Command::Query(_) => {
                 self.execute(context, client_request, rewrite_result)

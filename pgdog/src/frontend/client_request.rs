@@ -212,6 +212,15 @@ impl ClientRequest {
         false
     }
 
+    /// Check for a standalone empty simple query used as a health check.
+    pub(crate) fn is_healthcheck(&self) -> bool {
+        let [ProtocolMessage::Query(query)] = self.messages.as_slice() else {
+            return false;
+        };
+
+        matches!(query.query().trim(), "" | ";")
+    }
+
     /// If this buffer contains bound parameters, retrieve them.
     pub(crate) fn parameters(&self) -> Result<Option<&Bind>, Error> {
         for message in &self.messages {
