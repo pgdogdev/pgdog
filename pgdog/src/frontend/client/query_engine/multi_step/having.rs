@@ -226,7 +226,7 @@ async fn filter(
         shard,
     ))));
 
-    let (rows, _) = super::fetch_rows(backend, &request).await?;
+    let (rows, _) = super::fetch_rows(backend, &request, None, None).await?;
     let mut keep = vec![false; inputs.rows()];
     for row in rows {
         let passed = row
