@@ -124,6 +124,7 @@ impl From<DataRow> for Column {
                 data_type: value.get_text(6).unwrap_or_default(),
                 ordinal_position: value.get::<i32>(7, Format::Text).unwrap_or(0),
                 is_primary_key: value.get_text(8).unwrap_or_default() == "true",
+                is_generated: value.get_text(9).unwrap_or_default() == "true",
                 foreign_keys: Vec::new(),
             },
         }
@@ -261,6 +262,35 @@ mod test {
         conn.execute("DROP TABLE IF EXISTS fk_test_customers CASCADE")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_load_generated_columns() {
+        let pool = pool();
+        let mut conn = pool.get(&Request::default()).await.unwrap();
+
+        conn.execute("DROP TABLE IF EXISTS generated_test")
+            .await
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE generated_test (
+                price INT,
+                doubled INT GENERATED ALWAYS AS (price * 2) STORED
+            )",
+        )
+        .await
+        .unwrap();
+
+        let columns = Column::load(&mut conn).await.unwrap();
+        let generated = columns
+            .get(&("pgdog".to_string(), "generated_test".to_string()))
+            .expect("generated_test table should exist")
+            .iter()
+            .map(|column| (column.column_name.as_str(), column.is_generated))
+            .collect::<Vec<_>>();
+        assert_eq!(generated, [("price", false), ("doubled", true)]);
+
+        conn.execute("DROP TABLE generated_test").await.unwrap();
     }
 
     #[tokio::test]

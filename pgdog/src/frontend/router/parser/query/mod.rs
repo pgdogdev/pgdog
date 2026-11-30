@@ -621,7 +621,17 @@ impl QueryParser {
             }
         }
 
-        let parser = CopyParser::new(stmt, context.router_context.cluster)?;
+        // Rows of a COPY FROM without a column list are in table column order.
+        let relation = table
+            .filter(|_| stmt.is_from && stmt.attlist().is_empty())
+            .and_then(|table| {
+                context.router_context.schema.table(
+                    table,
+                    context.router_context.cluster.user(),
+                    context.router_context.parameter_hints.search_path,
+                )
+            });
+        let parser = CopyParser::with_relation(stmt, context.router_context.cluster, relation)?;
         if !stmt.is_from {
             let shard = match table {
                 Some(table) if Self::copy_reads_omnisharded(table, context) => {

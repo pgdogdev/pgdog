@@ -266,6 +266,7 @@ mod tests {
                 data_type: "bigint".into(),
                 ordinal_position: 1,
                 is_primary_key: true,
+                is_generated: false,
                 foreign_keys: Vec::new(),
             }
             .into(),
@@ -282,6 +283,7 @@ mod tests {
                 data_type: "text".into(),
                 ordinal_position: 2,
                 is_primary_key: false,
+                is_generated: false,
                 foreign_keys: Vec::new(),
             }
             .into(),
@@ -303,6 +305,7 @@ mod tests {
                 data_type: data_type.into(),
                 ordinal_position: 1,
                 is_primary_key: true,
+                is_generated: false,
                 foreign_keys: Vec::new(),
             }
             .into(),
@@ -319,6 +322,7 @@ mod tests {
                 data_type: "text".into(),
                 ordinal_position: 2,
                 is_primary_key: false,
+                is_generated: false,
                 foreign_keys: Vec::new(),
             }
             .into(),

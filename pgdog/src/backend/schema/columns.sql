@@ -7,7 +7,8 @@ SELECT
     (c.is_nullable != 'NO')::text AS is_nullable,
     c.data_type::text,
     c.ordinal_position::int,
-    (pk.column_name IS NOT NULL)::text AS is_primary_key
+    (pk.column_name IS NOT NULL)::text AS is_primary_key,
+    (c.is_generated = 'ALWAYS')::text AS is_generated
 FROM
     information_schema.columns c
 LEFT JOIN (
@@ -43,7 +44,8 @@ SELECT
     (NOT a.attnotnull)::text AS is_nullable,
     pg_catalog.format_type(a.atttypid, a.atttypmod)::text AS data_type,
     a.attnum::int AS ordinal_position,
-    'false'::text AS is_primary_key
+    'false'::text AS is_primary_key,
+    'false'::text AS is_generated
 FROM
     pg_catalog.pg_class cls
 JOIN
