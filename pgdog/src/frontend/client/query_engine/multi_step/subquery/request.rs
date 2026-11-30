@@ -15,6 +15,7 @@ use crate::{
         },
     },
     net::{Bind, DataRow, Describe, Parse, ProtocolMessage, Query, RowDescription},
+    state::State,
 };
 
 impl<'a> SubqueryMulti<'a> {
@@ -59,7 +60,15 @@ impl<'a> SubqueryMulti<'a> {
                     engine.backend.set_binds(&client_request);
 
                     Ok(Some(
-                        multi_step::fetch_rows(&mut engine.backend, &client_request).await?,
+                        multi_step::fetch_rows(
+                            &mut engine.backend,
+                            &client_request,
+                            Some(multi_step::SUBQUERY_FETCH_SIZE_LIMIT),
+                            multi_step::subquery_fetch_timeout(
+                                context.timeouts.query_timeout(&State::Active),
+                            ),
+                        )
+                        .await?,
                     ))
                 }
 
