@@ -25,6 +25,11 @@ pub(crate) enum Error {
     #[error("no sharding column in CSV")]
     NoShardingColumn,
 
+    #[error(
+        "COPY into sharded table \"{0}\" needs a column list: PgDog hasn't loaded its schema (run RELOAD)"
+    )]
+    CopyColumnsUnknown(String),
+
     #[error("cannot translate a binary sharding key of this data type through a lookup")]
     LookupBinaryCopy,
 
