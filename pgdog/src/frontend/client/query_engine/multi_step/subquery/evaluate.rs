@@ -38,7 +38,7 @@ impl<'ast> SubqueryMulti<'ast> {
                 .expect("The parser took `location` from this statement");
 
             return Ok((
-                owned(|mem| Self::new_select_from_table(mem, table)),
+                owned(|mem| Self::new_select_from_table(mem, table, join_fetch)),
                 self.current_level_bind.clone(),
             ));
         }
