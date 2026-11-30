@@ -329,6 +329,22 @@ mod test {
     }
 
     #[test]
+    fn test_validation_pool_reads_go_sdk_tokens() {
+        let primary = rds_pool("db.abc.us-east-1.rds.amazonaws.com", Role::Primary);
+        let replica = rds_pool("db-ro.abc.us-east-1.rds.amazonaws.com", Role::Replica);
+        let pools = [&primary, &replica];
+
+        // aws-sdk-go-v2 writes no `/` before the query string.
+        for _ in 0..100 {
+            let pool = validation_pool(
+                &pools,
+                "db.abc.us-east-1.rds.amazonaws.com:5432?Action=connect&DBUser=pgdog",
+            );
+            assert_eq!(pool.addr().host, primary.addr().host);
+        }
+    }
+
+    #[test]
     fn test_validation_pool_is_random_when_no_endpoint_matches() {
         let primary = rds_pool("db.abc.us-east-1.rds.amazonaws.com", Role::Primary);
         let replica = rds_pool("db-ro.abc.us-east-1.rds.amazonaws.com", Role::Replica);
