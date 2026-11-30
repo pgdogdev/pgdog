@@ -5,6 +5,7 @@ pub mod data_types;
 pub mod database;
 pub mod error;
 pub mod general;
+pub mod load_balancer;
 pub mod memory;
 pub mod networking;
 pub mod otel;
@@ -35,6 +36,7 @@ pub use database::{
 };
 pub use error::Error;
 pub use general::{General, LogFormat, QuerySizeLimitAction};
+pub use load_balancer::{LoadBalancer, LsnFallback};
 pub use memory::*;
 pub use networking::{MultiTenant, Tcp, TlsVerifyMode};
 pub use otel::{Otel, OtelTemporality};

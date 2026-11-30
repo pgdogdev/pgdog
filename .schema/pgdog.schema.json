@@ -140,6 +140,13 @@
         "workers": 2
       }
     },
+    "load_balancer": {
+      "description": "Load balancer settings.",
+      "$ref": "#/$defs/LoadBalancer",
+      "default": {
+        "lsn_fallback": null
+      }
+    },
     "memory": {
       "description": "Memory settings control buffer sizes used by PgDog for network I/O and task execution.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/memory/>",
       "$ref": "#/$defs/Memory",
@@ -1494,6 +1501,24 @@
         }
       ]
     },
+    "LoadBalancer": {
+      "description": "Load balancer settings.",
+      "type": "object",
+      "properties": {
+        "lsn_fallback": {
+          "description": "What to do with a read when no replica has reached the LSN from its `pgdog_lsn` comment.\n\n_Default:_ `primary`",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LsnFallback"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "LoadBalancingStrategy": {
       "description": "Which strategy to use for load balancing read queries.\n\nNote: See [load balancer](https://docs.pgdog.dev/features/load-balancer/) for more details.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#load_balancing_strategy>",
       "oneOf": [
@@ -1571,6 +1596,21 @@
           "description": "The returned value is the 0-based shard number itself.",
           "type": "string",
           "const": "shard"
+        }
+      ]
+    },
+    "LsnFallback": {
+      "description": "What to do with a read when no replica has reached the LSN from its `pgdog_lsn` comment.",
+      "oneOf": [
+        {
+          "description": "Send the read to the primary (default), ignoring `read_write_split` setting",
+          "type": "string",
+          "const": "primary"
+        },
+        {
+          "description": "Fail the read.",
+          "type": "string",
+          "const": "error"
         }
       ]
     },

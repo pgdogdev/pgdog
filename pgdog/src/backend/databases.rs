@@ -498,6 +498,7 @@ pub(super) fn new_pool(
                 address: Address::new(database, user, database.number),
                 config: pgdog_config::pool::PoolConfig::resolve(
                     general,
+                    &config.load_balancer,
                     &shard,
                     &database.database,
                     user,

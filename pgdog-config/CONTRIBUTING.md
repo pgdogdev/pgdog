@@ -36,6 +36,8 @@ The changes to the config types should backward compatible in order to provide s
 
 Do not add the catch-all field to a struct that is itself flattened into a parent, for example `ServerTls` or `RoleConfig`. The parent catches those keys.
 
+A struct that has no `#[serde(flatten)]` field of its own does not need the catch-all, even when its parent has one. If you are not sure, write the test from step 4 first, without the catch-all.
+
 ## Doc comments
 
 This crate defines all configuration types for PgDog. Every `pub` struct, enum, and field
