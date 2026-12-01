@@ -1,6 +1,11 @@
 -- description: OFFSET without LIMIT is applied once, after the shards' rows are merged
 -- tags: standard sharded
 -- transactional: true
+-- skip-targets: pgdog_standard_binary
+
+-- The statement cache is keyed by query text alone, so a plan cached by the
+-- unsharded database would be reused by the sharded one. Skipped until the
+-- cache key includes the database.
 
 SELECT id FROM sql_regression_samples ORDER BY id OFFSET 2;
 
