@@ -200,10 +200,15 @@ fn to_bigint<'a>(node: Node<'_>, mem: make::MemoryToken<'a>) -> make::Unique<'a,
 /// without changing client Bind values or their text/binary encoding. Postgres
 /// evaluates the per-shard fetch bound; the route keeps the original values for
 /// final proxy-side pagination.
+///
+/// OFFSET without a LIMIT has no bound to fetch: shards return every row.
 pub(super) fn rewrite_select<'a>(
     select: &mut nodes::SelectStmtMut<'a, '_>,
     mem: make::MemoryToken<'a>,
 ) {
+    if matches!(select.limit_count(), Node::None) {
+        return remove_select(select, mem);
+    }
     let limit = to_bigint(select.limit_count(), mem);
     let offset = to_bigint(select.limit_offset(), mem);
     let combined = mem.make_a_expr(
@@ -249,7 +254,7 @@ fn without_limit<'a>(node: Node<'_>, mem: make::MemoryToken<'a>) -> make::Unique
     case.uncast()
 }
 
-/// LIMIT forms PgDog can't apply itself after removing them with [`remove_select`].
+/// LIMIT forms PgDog can't apply itself to the merged rows.
 pub(super) fn unsupported_limit(select: &nodes::SelectStmt) -> Option<&'static str> {
     // PgDog pages rows by position, without the sort keys to find ties.
     if select.limit_option == nodes::LimitOption::LIMIT_OPTION_WITH_TIES {
@@ -270,19 +275,25 @@ impl StatementRewrite<'_> {
             return;
         }
 
-        let Some(limit_info) = extract_limit_value(select.limit_count()) else {
-            return;
-        };
+        // A LIMIT alone needs no rewrite: every shard returns that many rows
+        // and PgDog keeps the first ones.
         let Some(offset_info) = extract_limit_value(select.limit_offset()) else {
             return;
+        };
+        let limit_info = match select.limit_count() {
+            Node::None => None,
+            limit => match extract_limit_value(limit) {
+                Some(limit_info) => Some(limit_info),
+                None => return,
+            },
         };
 
         plan.offset = Some(OffsetPlan {
             limit: Limit {
-                limit: limit_info.literal(),
+                limit: limit_info.as_ref().and_then(LimitValueInfo::literal),
                 offset: offset_info.literal(),
             },
-            limit_param: limit_info.param_index(),
+            limit_param: limit_info.as_ref().map_or(0, LimitValueInfo::param_index),
             offset_param: offset_info.param_index(),
             prepare_execute: false,
         });
@@ -416,9 +427,32 @@ mod tests {
     }
 
     #[test]
-    fn test_limit_offset_skipped_no_limit() {
+    fn test_limit_offset_detection_no_limit() {
+        // Shards would each skip their own rows, so OFFSET alone is rewritten too.
         let plan = run_limit_offset("SELECT * FROM t OFFSET 5", &sharded_schema());
-        assert!(plan.offset.is_none());
+        let offset = plan.offset.unwrap();
+        assert_eq!(offset.limit.limit, None);
+        assert_eq!(offset.limit.offset, Some(5));
+        assert_eq!(offset.limit_param, 0);
+        assert_eq!(offset.offset_param, 0);
+
+        let plan = run_limit_offset("SELECT * FROM t OFFSET $1", &sharded_schema());
+        let offset = plan.offset.unwrap();
+        assert_eq!(offset.limit, Limit::default());
+        assert_eq!(offset.limit_param, 0);
+        assert_eq!(offset.offset_param, 1);
+    }
+
+    #[test]
+    fn test_limit_offset_skipped_uncomputable() {
+        for sql in [
+            "SELECT * FROM t LIMIT (SELECT 1) OFFSET 5",
+            "SELECT * FROM t LIMIT 10 OFFSET (SELECT 1)",
+            "SELECT * FROM t OFFSET (SELECT 1)",
+        ] {
+            let plan = run_limit_offset(sql, &sharded_schema());
+            assert!(plan.offset.is_none(), "{sql}");
+        }
     }
 
     #[test]

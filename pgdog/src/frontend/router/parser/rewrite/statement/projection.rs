@@ -314,10 +314,6 @@ fn unsupported_with_having(select: &nodes::SelectStmt, schema: &Schema) -> Optio
     if wraps_aggregate {
         return Some("expressions over aggregates in the SELECT list are unsupported");
     }
-    // PgDog applies LIMIT and OFFSET to the filtered groups itself.
-    if let Some(reason) = offset::unsupported_limit(select) {
-        return Some(reason);
-    }
     // Only whole-row DISTINCT is applied after the filter.
     if !matches!(select.distinct_clause().first(), None | Some(Node::None)) {
         return Some("DISTINCT ON is unsupported");
@@ -349,6 +345,11 @@ fn build(
     let has_having = !groups_on_one_shard && !matches!(select.having_clause(), Node::None);
     if has_having && let Some(reason) = unsupported_with_having(select, schema) {
         return Err(Error::UnsupportedHaving(reason));
+    }
+    // Shards page their own rows, so PgDog pages the merged ones again and
+    // needs the values to do it.
+    if let Some(reason) = offset::unsupported_limit(select) {
+        return Err(Error::UnsupportedLimit(reason));
     }
 
     // A computed sort key gets a helper column, which isn't merged. Each shard
@@ -419,9 +420,6 @@ fn build(
             .as_ref()
             .is_some_and(|aggregate| pages_merged_groups(select, aggregate))
     };
-    if remove_limit && let Some(reason) = offset::unsupported_limit(select) {
-        return Err(Error::UnsupportedGroupBy(reason));
-    }
 
     let mut plan = ProjectionRewritePlan {
         disjoint_distinct: if groups_on_one_shard {
@@ -1079,18 +1077,56 @@ mod tests {
     }
 
     #[test]
-    fn group_by_limit_that_cannot_be_applied_is_rejected() {
+    fn limit_that_cannot_be_applied_is_rejected() {
         for sql in [
+            // PgDog pages the merged rows, and can't without the values.
+            "SELECT * FROM items LIMIT (SELECT 1)",
+            "SELECT * FROM items ORDER BY id LIMIT least(1, $1)",
+            "SELECT * FROM items ORDER BY id LIMIT 4 / 2",
+            "SELECT * FROM items ORDER BY id LIMIT 1.0",
+            "SELECT * FROM items ORDER BY id LIMIT 1 OFFSET (SELECT 1)",
+            "SELECT * FROM items ORDER BY id OFFSET (SELECT 1)",
+            // The rows tied with the last one are on other shards.
+            "SELECT * FROM items ORDER BY category FETCH FIRST 1 ROWS WITH TIES",
             "SELECT category, COUNT(*) FROM items GROUP BY category \
              ORDER BY 2 FETCH FIRST 1 ROWS WITH TIES",
             "SELECT category, COUNT(*) FROM items GROUP BY category LIMIT (SELECT 1)",
             "SELECT category, COUNT(*) FROM items GROUP BY category OFFSET '1'",
             "SELECT category, COUNT(*) FROM items GROUP BY category LIMIT $1::numeric",
+            "SELECT customer_id, COUNT(*) FROM purchases GROUP BY customer_id \
+             HAVING COUNT(*) > 2 ORDER BY customer_id FETCH FIRST 1 ROWS WITH TIES",
+            "SELECT customer_id, COUNT(*) FROM purchases GROUP BY customer_id \
+             HAVING COUNT(*) > 2 LIMIT (SELECT 1)",
         ] {
             let ast = pg_raw_parse::parse(sql).unwrap();
             let error =
                 build(&ast, &Schema::default(), &ShardedTables::default(), false).unwrap_err();
-            assert!(matches!(error, Error::UnsupportedGroupBy(_)), "{sql}");
+            assert!(matches!(error, Error::UnsupportedLimit(_)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn offset_without_limit_is_applied_after_merge() {
+        // Shards return every row: each skipping its own would lose rows.
+        // The CASE keeps the parameter and Postgres' error for a negative OFFSET.
+        for (sql, expected) in [
+            (
+                "SELECT * FROM items ORDER BY id OFFSET 2",
+                "SELECT * FROM items ORDER BY id \
+                 OFFSET CASE WHEN 2::bigint < 0 THEN 2::bigint END",
+            ),
+            (
+                "SELECT * FROM items ORDER BY id OFFSET $1",
+                "SELECT * FROM items ORDER BY id \
+                 OFFSET CASE WHEN $1::bigint < 0 THEN $1::bigint END",
+            ),
+            (
+                "SELECT * FROM items OFFSET 1 + $1",
+                "SELECT * FROM items \
+                 OFFSET CASE WHEN (1 + $1)::bigint < 0 THEN (1 + $1)::bigint END",
+            ),
+        ] {
+            assert_eq!(shard_sql(sql, true).as_deref(), Some(expected), "{sql}");
         }
     }
 
@@ -1381,13 +1417,9 @@ mod tests {
             // An expression over aggregates would keep one shard's value.
             "SELECT customer_id, SUM(price) / COUNT(*) FROM purchases \
              GROUP BY customer_id HAVING COUNT(*) > 2",
-            // Only whole-row DISTINCT and computable LIMIT/OFFSET run after the filter.
+            // Only whole-row DISTINCT runs after the filter.
             "SELECT DISTINCT ON (customer_id) customer_id FROM purchases \
              GROUP BY customer_id HAVING COUNT(*) > 2",
-            "SELECT customer_id, COUNT(*) FROM purchases GROUP BY customer_id \
-             HAVING COUNT(*) > 2 ORDER BY customer_id FETCH FIRST 1 ROWS WITH TIES",
-            "SELECT customer_id, COUNT(*) FROM purchases GROUP BY customer_id \
-             HAVING COUNT(*) > 2 LIMIT (SELECT 1)",
         ] {
             let ast = pg_raw_parse::parse(sql).unwrap();
             let error =
