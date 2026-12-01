@@ -1,8 +1,140 @@
+#![allow(clippy::large_futures)]
+
 use pgdog_postgres_types::Oid;
+use pgdog_stats::CommandKind;
 
 use super::*;
 use crate::backend::replication::logical::run::copy::{CopyMarker, CopyMarkers, PartId, PartKey};
+use crate::backend::replication::logical::run::{RunMode, Stage};
 use crate::backend::replication::publisher::Lsn;
+
+enum Ending {
+    Abort,
+    Complete,
+    Finish,
+}
+
+#[tokio::test]
+async fn abort_releases_the_copy() -> Result<(), Box<dyn std::error::Error>> {
+    copy_released_by(Ending::Abort, "copy_release_abort").await
+}
+
+#[tokio::test]
+async fn complete_run_releases_the_copy() -> Result<(), Box<dyn std::error::Error>> {
+    copy_released_by(Ending::Complete, "copy_release_complete").await
+}
+
+#[tokio::test]
+async fn finish_run_releases_the_copy() -> Result<(), Box<dyn std::error::Error>> {
+    copy_released_by(Ending::Finish, "copy_release_finish").await
+}
+
+async fn copy_released_by(ending: Ending, schema: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let destination = format!("{schema}_dest");
+    let original_config = config();
+    let mut admin = test_server().await;
+    let result = async {
+        setup_replication_test(&mut admin, schema, &destination).await?;
+        let (_server, mut dest_server) = create_tables(schema, &destination, 10).await?;
+
+        let state = ReshardingState::builder()
+            .source(schema)
+            .destination(&destination)
+            .publication(schema)
+            .maybe_replication_slot(Some(schema.into()))
+            .mode(RunMode::Run {
+                cleanup_on_cancel: false,
+            })
+            .build()?;
+        open_copy_run(&state).await?;
+        state.sync_tables().await?;
+        let run = state.prepare_copy().await?.run;
+        state.set_stage(Stage::CopyTables).await?;
+
+        let tables = state.tables().remove(&0).unwrap_or_default();
+        let marker = |name: &str| {
+            let table = tables
+                .iter()
+                .find(|table| table.table.name == name)
+                .expect("publication holds the table");
+            CopyMarker {
+                run,
+                part: PartKey::new(table, 0),
+                lsn: Lsn::from_u64(0x1_0000_0028),
+            }
+        };
+        dest_server
+            .execute_checked(format!(
+                "BEGIN; INSERT INTO {schema}.small VALUES (1); {}; COMMIT",
+                marker("small").insert()
+            ))
+            .await?;
+        dest_server
+            .execute_checked(format!(
+                "BEGIN; INSERT INTO {schema}.main VALUES (1, 'x'); PREPARE TRANSACTION '{}'",
+                marker("main").gid(0)
+            ))
+            .await?;
+        let before = copy_left(&mut dest_server, run).await?;
+
+        match ending {
+            Ending::Abort => {
+                state.cancel_run().await?;
+                assert_eq!(
+                    copy_left(&mut dest_server, run).await?,
+                    before,
+                    "a paused run keeps its copy"
+                );
+                state.abort_run(CommandKind::Reshard, None).await?;
+            }
+            Ending::Complete => state.complete_run().await?,
+            Ending::Finish => state.finish_run().await?,
+        }
+
+        let after = copy_left(&mut dest_server, run).await?;
+        let small = count(&mut dest_server, &format!("FROM {schema}.small")).await?;
+        let main = count(&mut dest_server, &format!("FROM {schema}.main")).await?;
+
+        Ok::<_, Box<dyn std::error::Error>>((before, after, small, main))
+    }
+    .await;
+
+    cleanup_replication_test(&mut admin, &original_config, [schema, &destination]).await?;
+
+    let (before, after, small, main) = result?;
+    assert_eq!(before, (1, 1), "one marker and one prepared transaction");
+    assert_eq!(
+        after,
+        (0, 0),
+        "the run end releases markers and prepared transactions"
+    );
+    assert_eq!(small, 1, "the committed part stays");
+    assert_eq!(main, 0, "the prepared part rolls back");
+
+    Ok(())
+}
+
+async fn copy_left(
+    server: &mut Server,
+    run: ReshardingId,
+) -> Result<(i64, i64), Box<dyn std::error::Error>> {
+    let markers = count(
+        server,
+        &format!("FROM pgdog.resharding_copy WHERE resharding_id = '{run}'"),
+    )
+    .await?;
+    let prepared = count(
+        server,
+        &format!("FROM pg_prepared_xacts WHERE starts_with(gid, '__pgdog_rsh_{run}_')"),
+    )
+    .await?;
+    Ok((markers, prepared))
+}
+
+async fn count(server: &mut Server, from: &str) -> Result<i64, Box<dyn std::error::Error>> {
+    let rows: Vec<i64> = server.fetch_all(format!("SELECT COUNT(*) {from}")).await?;
+    Ok(rows[0])
+}
 
 #[tokio::test]
 async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()

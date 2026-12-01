@@ -57,6 +57,7 @@ struct RecordedRun {
     id: ReshardingId,
     stage: Stage,
     keep_on_stop: bool,
+    destination: Cluster,
 }
 
 type Slots = HashMap<usize, ReplicationSlot<Permanent>>;
@@ -547,6 +548,7 @@ impl ReshardingState {
             id,
             stage,
             keep_on_stop: !self.mode.cleanup_on_cancel(),
+            destination: self.destination.clone(),
         });
         Ok(())
     }
@@ -662,11 +664,17 @@ impl ReshardingState {
             .lock()
             .run
             .as_ref()
-            .map(|run| (run.store.clone(), run.id));
-        let Some((store, id)) = run else {
+            .map(|run| (run.store.clone(), run.id, run.destination.clone()));
+        let Some((store, id, destination)) = run else {
             return Ok(());
         };
         store.delete(id).await?;
+        if let Err(err) = release_copy(&destination, id).await {
+            warn!(
+                "resharding {}: failed to release the table copy: {err}",
+                store.key()
+            );
+        }
         self.inner.lock().run = None;
         unlock(&store).await;
         Ok(())
@@ -727,6 +735,7 @@ impl ReshardingState {
                 .await?
                 .ok_or_else(|| Error::NoResharding(key.to_string()))?;
             record_matches(&record, command, slot)?;
+            release_copy(&self.destination, record.id).await?;
             let slots = existing_slots(&self.source, &self.publication, &record.slot_name).await?;
             let names = (0..self.source.shards().len())
                 .map(|number| (number, permanent_slot_name(&record.slot_name, number)))
@@ -781,9 +790,19 @@ async fn remove_objects(slots: Slots, origins: Origins) -> Result<(), Error> {
     slots.await?.and(origins.await?)
 }
 
-/// Drop the slots and origins, then the run's row, and release its lock.
+async fn release_copy(destination: &Cluster, run: ReshardingId) -> Result<(), Error> {
+    CopyMarkers::connect(destination, run)
+        .await?
+        .release()
+        .await
+}
+
+/// Release the table copy, drop the slots and origins, then the run's row, and release its lock.
 async fn close(run: Option<RecordedRun>, slots: Slots, origins: Origins) -> Result<(), Error> {
     let result = async {
+        if let Some(run) = &run {
+            release_copy(&run.destination, run.id).await?;
+        }
         remove_objects(slots, origins).await?;
         if let Some(run) = &run {
             run.store.delete(run.id).await?;
