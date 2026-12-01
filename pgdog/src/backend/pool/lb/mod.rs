@@ -178,6 +178,8 @@ impl LoadBalancer {
     pub(crate) fn new(
         primary: &Option<Pool>,
         addrs: &[PoolConfig],
+        lb_config: LoadBalancerConfig,
+        // TODO: migrate parameters below to the lb_config
         lb_strategy: LoadBalancingStrategy,
         rw_split: ReadWriteSplit,
         oids: Arc<Oids>,
@@ -191,9 +193,6 @@ impl LoadBalancer {
             .unwrap_or(Duration::from_millis(
                 config().config.general.checkout_timeout,
             ));
-        let lb_config = first_config
-            .map(|config| config.load_balancer)
-            .unwrap_or_default();
 
         let mut targets: Vec<_> = addrs
             .iter()
@@ -455,11 +454,11 @@ impl LoadBalancer {
         // Remove any replicas that are behind the requested LSN.
         let mut behind_lsn = false;
         if let Some(lsn) = request.lsn {
-            let replicas_before = has_replica(&candidates);
+            let replicas_before_lsn_filter = has_replica(&candidates);
             candidates.retain(|target| {
                 target.role() == Role::Primary || target.pool.lsn_stats().lsn.lsn >= lsn
             });
-            behind_lsn = replicas_before && !has_replica(&candidates);
+            behind_lsn = replicas_before_lsn_filter && !has_replica(&candidates);
         }
 
         let strict_lsn = behind_lsn && self.config.lsn_fallback() == LsnFallback::Error;

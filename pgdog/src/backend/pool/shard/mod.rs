@@ -16,7 +16,7 @@ use crate::backend::databases::User;
 use crate::backend::pool::lb::ban::Ban;
 use crate::backend::pub_sub::listener::Listener;
 use crate::backend::schema::SchemaCache;
-use crate::config::{LoadBalancingStrategy, ReadWriteSplit, Role};
+use crate::config::{LoadBalancerConfig, LoadBalancingStrategy, ReadWriteSplit, Role};
 use crate::net::Parameters;
 use crate::net::messages::FrontendPid;
 
@@ -44,6 +44,8 @@ pub(super) struct ShardConfig<'a> {
     pub(super) lb_strategy: LoadBalancingStrategy,
     /// Primary/replica read/write split strategy.
     pub(super) rw_split: ReadWriteSplit,
+    /// Load balancer settings.
+    pub(super) load_balancer: LoadBalancerConfig,
     /// Cluster identifier (user/database).
     pub(super) identifier: Arc<User>,
     /// LSN check interval
@@ -363,6 +365,7 @@ impl ShardInner {
             replicas,
             lb_strategy,
             rw_split,
+            load_balancer,
             identifier,
             lsn_check_interval,
             pub_sub_enabled,
@@ -370,7 +373,14 @@ impl ShardInner {
         } = shard;
         let oids = schema_cache.oids(&identifier.database, number);
         let primary = primary.map(|config| Pool::with_oid_mapping(config, Arc::clone(&oids)));
-        let lb = LoadBalancer::new(&primary, replicas, lb_strategy, rw_split, Arc::clone(&oids));
+        let lb = LoadBalancer::new(
+            &primary,
+            replicas,
+            load_balancer,
+            lb_strategy,
+            rw_split,
+            Arc::clone(&oids),
+        );
         let comms = Arc::new(ShardComms {
             shutdown: CancellationToken::new(),
             lsn_check_interval,

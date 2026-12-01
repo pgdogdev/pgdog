@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DurationMilliSeconds, serde_as};
 
 use crate::{
-    Database, EnumeratedDatabase, General, LoadBalancer, MAX_DURATION, PoolerMode, Role, User,
+    Database, EnumeratedDatabase, General, MAX_DURATION, PoolerMode, Role, User,
     pooling::ConnectionRecovery, prepared_statements::PreparedStatementsConfig,
 };
 
@@ -125,8 +125,6 @@ pub struct PoolConfig {
     pub resharding_only: bool,
     /// LB weight.
     pub lb_weight: u8,
-    /// Load balancer settings, user override applied.
-    pub load_balancer: LoadBalancer,
     /// Query cancellation timeout.
     #[serde_as(as = "DurationMilliSeconds")]
     pub cancel_timeout: Duration,
@@ -136,11 +134,9 @@ impl PoolConfig {
     /// Resolve the settings of one connection pool: the `database` entry of
     /// `shard`, as `user` sees it.
     ///
-    /// Precedence is user, then database, then general. Load balancer settings
-    /// come from the user, then the `[load_balancer]` section.
+    /// Precedence is user, then database, then general.
     pub fn resolve(
         general: &General,
-        load_balancer: &LoadBalancer,
         shard: &ShardNodes<'_>,
         database: &Database,
         user: &User,
@@ -236,7 +232,6 @@ impl PoolConfig {
             role_detection: database.is_role_auto(),
             resharding_only: database.resharding_only,
             lb_weight: database.lb_weight,
-            load_balancer: user.load_balancer.or(load_balancer),
             ..Default::default()
         }
     }
@@ -302,7 +297,6 @@ impl Default for PoolConfig {
             role_detection: false,
             resharding_only: false,
             lb_weight: 255,
-            load_balancer: LoadBalancer::default(),
             cancel_timeout: Duration::from_secs(5),
         }
     }
@@ -392,13 +386,7 @@ mod test {
             },
         ];
 
-        PoolConfig::resolve(
-            general,
-            &LoadBalancer::default(),
-            &ShardNodes::new(&entries),
-            database,
-            user,
-        )
+        PoolConfig::resolve(general, &ShardNodes::new(&entries), database, user)
     }
 
     #[test]
@@ -603,17 +591,11 @@ mod test {
 
         let shard = ShardNodes::new(&alone[0]);
         let node = shard.primary().unwrap();
-        assert!(
-            !PoolConfig::resolve(&general, &Default::default(), &shard, &node.database, &user)
-                .bannable
-        );
+        assert!(!PoolConfig::resolve(&general, &shard, &node.database, &user).bannable);
 
         let shard = ShardNodes::new(&pair[0]);
         let node = shard.primary().unwrap();
-        assert!(
-            PoolConfig::resolve(&general, &Default::default(), &shard, &node.database, &user)
-                .bannable
-        );
+        assert!(PoolConfig::resolve(&general, &shard, &node.database, &user).bannable);
     }
 
     #[test]
@@ -629,41 +611,10 @@ mod test {
             .map(|entries| {
                 let shard = ShardNodes::new(entries);
                 let node = shard.primary().unwrap();
-                PoolConfig::resolve(&general, &Default::default(), &shard, &node.database, &user)
-                    .max
+                PoolConfig::resolve(&general, &shard, &node.database, &user).max
             })
             .collect();
 
         assert_eq!(sizes, vec![10, 40]);
-    }
-
-    #[test]
-    fn load_balancer_user_overrides_section() {
-        use crate::LsnFallback;
-
-        let database = database(Role::Replica);
-        let entries = vec![EnumeratedDatabase {
-            number: 0,
-            database: database.clone(),
-        }];
-        let shard = ShardNodes::new(&entries);
-        let general = General::default();
-        let section = LoadBalancer {
-            lsn_fallback: Some(LsnFallback::Error),
-        };
-
-        for (user_fallback, expected) in [
-            (None, LsnFallback::Error),
-            (Some(LsnFallback::Primary), LsnFallback::Primary),
-        ] {
-            let user = User {
-                load_balancer: LoadBalancer {
-                    lsn_fallback: user_fallback,
-                },
-                ..Default::default()
-            };
-            let config = PoolConfig::resolve(&general, &section, &shard, &database, &user);
-            assert_eq!(config.load_balancer.lsn_fallback(), expected);
-        }
     }
 }

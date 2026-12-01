@@ -18,7 +18,8 @@ use crate::{
         Schema, ShardedTables, databases::User as DatabaseUser, replication::ShardedSchemas,
     },
     config::{
-        ConnectionRecovery, MultiTenant, PoolerMode, ReadWriteSplit, ReadWriteStrategy, User,
+        ConnectionRecovery, LoadBalancerConfig, MultiTenant, PoolerMode, ReadWriteSplit,
+        ReadWriteStrategy, User,
     },
     frontend::{ClientRequest, RegexParser, router::round_robin},
     net::{
@@ -197,6 +198,7 @@ pub(crate) struct ClusterConfig<'a> {
     multi_tenant: &'a Option<MultiTenant>,
     rw_strategy: ReadWriteStrategy,
     rw_split: ReadWriteSplit,
+    load_balancer: LoadBalancerConfig,
     schema_admin: bool,
     cross_shard_disabled: bool,
     two_pc: bool,
@@ -263,6 +265,7 @@ impl<'a> ClusterConfig<'a> {
             multi_tenant,
             rw_strategy: general.read_write_strategy,
             rw_split: user.read_write_split.unwrap_or(general.read_write_split),
+            load_balancer: user.load_balancer.or(&config.load_balancer),
             schema_admin: user.schema_admin,
             cross_shard_disabled: user
                 .cross_shard_disabled
@@ -316,6 +319,7 @@ impl Cluster {
             multi_tenant,
             rw_strategy,
             rw_split,
+            load_balancer,
             schema_admin,
             cross_shard_disabled,
             two_pc,
@@ -369,6 +373,7 @@ impl Cluster {
                     replicas: &config.replicas,
                     lb_strategy,
                     rw_split,
+                    load_balancer,
                     identifier: identifier.clone(),
                     lsn_check_interval,
                     pub_sub_enabled,

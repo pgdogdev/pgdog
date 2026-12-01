@@ -79,9 +79,17 @@ fn test_lb<'a>(
     configs: &'a [PoolConfig],
     #[builder(default)] strategy: LoadBalancingStrategy,
     #[builder(default)] rw_split: ReadWriteSplit,
+    #[builder(default)] config: LoadBalancerConfig,
     #[builder(default)] bans: &'a [usize],
 ) -> LoadBalancer {
-    let lb = LoadBalancer::new(&primary, configs, strategy, rw_split, Default::default());
+    let lb = LoadBalancer::new(
+        &primary,
+        configs,
+        config,
+        strategy,
+        rw_split,
+        Default::default(),
+    );
     for &idx in bans {
         lb.targets[idx].ban.ban(Error::ManualBan, Duration::MAX);
     }
@@ -504,12 +512,14 @@ async fn test_lsn_fallback_error() {
     ] {
         let primary = Pool::new(&create_test_pool_config("127.0.0.1", 5432));
         let primary_id = primary.id();
-        let mut replicas = test_lb()
+        let replicas = test_lb()
             .primary(primary)
             .configs(&replica_pool_configs(2))
             .rw_split(rw_split)
+            .config(LoadBalancerConfig {
+                lsn_fallback: Some(LsnFallback::Error),
+            })
             .launch();
-        replicas.config.lsn_fallback = Some(LsnFallback::Error);
         set_lsn_stats(&replicas.targets[0], true, 100);
         set_lsn_stats(&replicas.targets[1], true, 200);
 
