@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::Error;
 use super::ensure_validation;
 use super::publisher::Table;
-use super::run::copy::{CopyMarker, PartKey};
+use super::run::copy::{CopyMarker, CopyMarkers, PartKey};
 use super::subscriber::{CopySubscriber, connect_address, connect_primary};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -151,6 +151,23 @@ impl DataSync<'_> {
         }
 
         Ok(table)
+    }
+
+    pub(crate) async fn committed(&self, table: &Table) -> Result<Option<Table>, Error> {
+        let part = PartKey::new(table, self.source_shard);
+        let mut markers = CopyMarkers::connect(self.dest, self.run).await?;
+        markers.resolve(Some(part.id)).await?;
+        let lsn = markers.done(Some(part.id)).await?.into_values().next();
+        Ok(lsn.map(|lsn| {
+            info!(
+                "data sync for \"{}\".\"{}\" was already committed at lsn {lsn}",
+                table.table.schema, table.table.name
+            );
+            Table {
+                lsn,
+                ..table.clone()
+            }
+        }))
     }
 
     /// Open the destination COPY, the temporary slot and the source readers.
@@ -711,5 +728,101 @@ mod test {
             estimate_table(&table, &addr).await.is_err(),
             "a dropped table must fail the estimate"
         );
+    }
+
+    async fn prepare_part(dest: &Cluster, marker: &CopyMarker) {
+        for number in 0..dest.shards().len() {
+            let mut server = connect_primary(&dest.shards()[number]).await.unwrap();
+            server.execute_checked("BEGIN").await.unwrap();
+            server.execute_checked(marker.insert()).await.unwrap();
+            server
+                .execute_checked(format!(
+                    "PREPARE TRANSACTION {}",
+                    quote_literal(&marker.gid(number))
+                ))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn prepared_count(dest: &Cluster, marker: &CopyMarker) -> i64 {
+        let mut count = 0;
+        for number in 0..dest.shards().len() {
+            let mut server = connect_primary(&dest.shards()[number]).await.unwrap();
+            count += server
+                .fetch_all::<i64>(format!(
+                    "SELECT COUNT(*)::BIGINT FROM pg_prepared_xacts WHERE gid = {}",
+                    quote_literal(&marker.gid(number))
+                ))
+                .await
+                .unwrap()[0];
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn committed_finishes_the_earlier_attempt() {
+        crate::logger();
+        crate::config::load_test_sharded();
+        let dest = crate::backend::databases::databases()
+            .cluster(("pgdog", Some("pgdog")))
+            .unwrap();
+        let run = ReshardingId::generate();
+        let mut markers = CopyMarkers::connect(&dest, run).await.unwrap();
+        let table = |oid: u32, name: &str| Table {
+            publication: String::new(),
+            table: PublicationTable {
+                schema: "public".into(),
+                name: name.into(),
+                ..Default::default()
+            },
+            identity: ReplicaIdentity {
+                oid: Oid(oid),
+                identity: String::new(),
+                kind: String::new(),
+            },
+            columns: vec![],
+            lsn: Lsn::default(),
+        };
+        let committed = table(3001, "data_sync_committed");
+        let rolled_back = table(3002, "data_sync_rolled_back");
+        let marker = |table: &Table| CopyMarker {
+            run,
+            part: PartKey::new(table, 0),
+            lsn: Lsn::from_u64(0x2_0000_0010),
+        };
+        let (committed_marker, rolled_back_marker) = (marker(&committed), marker(&rolled_back));
+        let sync = DataSync {
+            source: &dest,
+            dest: &dest,
+            format: CopyFormat::Binary,
+            task_id: TaskId::new(1),
+            run,
+            source_shard: 0,
+        };
+
+        prepare_part(&dest, &committed_marker).await;
+        prepare_part(&dest, &rolled_back_marker).await;
+        let mut shard = connect_primary(&dest.shards()[0]).await.unwrap();
+        shard
+            .execute_checked(format!(
+                "COMMIT PREPARED {}",
+                quote_literal(&committed_marker.gid(0))
+            ))
+            .await
+            .unwrap();
+
+        let done = sync.committed(&committed).await.unwrap().unwrap();
+        assert_eq!(done.lsn, committed_marker.lsn);
+        assert_eq!(prepared_count(&dest, &committed_marker).await, 0);
+        assert_eq!(
+            prepared_count(&dest, &rolled_back_marker).await,
+            dest.shards().len() as i64
+        );
+
+        assert!(sync.committed(&rolled_back).await.unwrap().is_none());
+        assert_eq!(prepared_count(&dest, &rolled_back_marker).await, 0);
+
+        markers.release().await.unwrap();
     }
 }
