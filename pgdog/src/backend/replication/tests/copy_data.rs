@@ -27,6 +27,7 @@ async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()
             .publication(schema)
             .maybe_replication_slot(Some(schema.into()))
             .build()?;
+        open_copy_run(&state).await?;
         let task = run_task(
             CopyDataTask::builder()
                 .state(state.clone())

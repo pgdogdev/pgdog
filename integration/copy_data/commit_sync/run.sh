@@ -1,13 +1,14 @@
 #!/bin/bash
 # COPY_DATA two-phase commit test (3 shards).
 #
-# data-sync commits each table copy on all shards with 2PC. The test cuts the link to
-# shard 2 at three points of the commit, then checks that every shard holds its rows
-# exactly once and that no prepared transaction is left:
+# data-sync writes each table copy and its marker row on all shards, and commits them
+# with its own 2PC. The test cuts the link to shard 2 at three points of the commit,
+# then checks that every shard holds its rows exactly once and that no prepared
+# transaction is left:
 #
 #   A. before CopyDone:            nothing is prepared, data-sync retries
-#   B. in PREPARE TRANSACTION:     the 2PC manager rolls back, data-sync retries
-#   C. in COMMIT PREPARED:         the 2PC manager commits, data-sync must not copy again
+#   B. in PREPARE TRANSACTION:     data-sync rolls back the prepared shards and retries
+#   C. in COMMIT PREPARED:         data-sync commits shard 2 on a new connection
 #
 # The shards are databases shard_0/1/2 on the local Postgres, each behind its own
 # toxiproxy listener (15500/15501/15502). The source has 2000 rows for each shard.
@@ -72,6 +73,7 @@ until "${TOXI_CLI}" list >/dev/null 2>&1; do sleep 0.2; done
 
 SRC=$(count pgdog)
 ROWS=$(psql_db pgdog -tAc "SELECT count(*) FROM commit_sync.items WHERE tenant_id = 1")
+OID=$(psql_db pgdog -tAc "SELECT 'commit_sync.items'::regclass::oid")
 
 # A limit_data toxic passes N upstream bytes on each new connection, then closes it.
 # Every copy attempt opens a new connection, so every attempt is cut at the same byte.
@@ -80,16 +82,20 @@ ROWS=$(psql_db pgdog -tAc "SELECT count(*) FROM commit_sync.items WHERE tenant_i
 #   463                  startup, SCRAM auth, SET session_replication_role, BEGIN, COPY
 #   24 + rows * 547 + 7  binary COPY data: header, rows (512-byte payload), trailer
 #   5                    CopyDone
-#   28 + txn             PREPARE TRANSACTION '<txn>'
-#   24 + txn             COMMIT PREPARED '<txn>'
+#   6 + marker           INSERT INTO pgdog.resharding_copy ...
+#   28 + gid             PREPARE TRANSACTION '<gid>'
+#   24 + gid             COMMIT PREPARED '<gid>'
 #
-# <txn> is __pgdog_2pc_<NODE_ID>_<u64>_2 and the u64 has at most 20 digits. A shorter
-# u64 lets a few more bytes of COMMIT PREPARED pass, but never the whole message.
+# <gid> is __pgdog_rsh_<run uuid>_0_<oid>_2. The marker insert has the run uuid, the
+# table and the copy LSN. The LSN has at most 17 characters; a shorter LSN moves the
+# later messages a few bytes earlier, but never past the next message boundary.
+GID=$(( 12 + 36 + 1 + 2 + ${#OID} + 2 ))
+MARKER_SQL="INSERT INTO pgdog.resharding_copy (resharding_id, source_shard, table_oid, table_schema, table_name, copy_lsn ) VALUES ('', 0, ${OID}, 'commit_sync', 'items', '')"
+MARKER_MAX=$(( 6 + ${#MARKER_SQL} + 36 + 17 ))
 DATA_END=$(( 463 + 24 + ROWS * 547 + 7 ))
-TXN_MAX=$(( 12 + ${#NODE_ID} + 1 + 20 + 2 ))
 CUT_A=${DATA_END}
-CUT_B=$(( DATA_END + 5 + 1 ))
-CUT_C=$(( DATA_END + 5 + 28 + TXN_MAX + 1 ))
+CUT_B=$(( DATA_END + 5 + MARKER_MAX + 1 ))
+CUT_C=$(( DATA_END + 5 + MARKER_MAX + 28 + GID + 1 ))
 
 # Usage: scenario NAME LIMIT EXPECTED_LOG
 # Run data-sync with the toxic on shard 2. Remove the toxic after WAIT_BEFORE_HEAL
@@ -131,7 +137,7 @@ scenario() {
 }
 
 scenario "A (before CopyDone)" "${CUT_A}" "CopyDone failed on destination shard 2"
-scenario "B (PREPARE TRANSACTION)" "${CUT_B}" "[2pc] manager rolling back transaction"
-scenario "C (COMMIT PREPARED)" "${CUT_C}" "[2pc] manager committing transaction"
+scenario "B (PREPARE TRANSACTION)" "${CUT_B}" "[resharding] ROLLBACK PREPARED"
+scenario "C (COMMIT PREPARED)" "${CUT_C}" "[resharding] COMMIT PREPARED"
 
 echo "[commit_sync] PASS"

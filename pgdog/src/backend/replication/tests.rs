@@ -12,6 +12,8 @@ use super::logical::Error;
 use super::logical::publisher::Table;
 use super::logical::publisher::replication_progress::ReplicationProgress;
 use super::logical::resharding_state::ReshardingState;
+use super::logical::run::ReshardingCommand;
+use super::logical::run::copy::CopyMarkers;
 use crate::{
     api::{
         ReshardingError,
@@ -32,7 +34,9 @@ use crate::{
     config::{config, set},
     util::sync::WorkerPool,
 };
-use pgdog_stats::{ReplicationStatus, ReshardStatus, TaskDefinitionKind, TaskProgress, TaskStatus};
+use pgdog_stats::{
+    ReplicationStatus, ReshardStatus, ReshardingId, TaskDefinitionKind, TaskProgress, TaskStatus,
+};
 
 mod copy_data;
 mod replication;
@@ -127,12 +131,25 @@ async fn replicate_until_caught_up(
     Ok(())
 }
 
+async fn open_copy_run(state: &ReshardingState) -> Result<(), Error> {
+    let command = ReshardingCommand::Reshard {
+        skip_schema_sync: true,
+        replicate_only: false,
+        sync_only: false,
+        auto_cutover: false,
+        tables_only: false,
+    };
+    Box::pin(state.open_run(command, pgdog_stats::TaskId::new(1))).await
+}
+
 async fn copy_table(
     source: &Cluster,
     dest: &Cluster,
     table: &Table,
     address: &Address,
 ) -> Result<Table, Box<dyn std::error::Error>> {
+    let run = ReshardingId::generate();
+    CopyMarkers::connect(dest, run).await?;
     let pool = Arc::new(WorkerPool::new(
         vec![address.clone()],
         NonZeroUsize::new(1).unwrap(),
@@ -145,6 +162,7 @@ async fn copy_table(
             .dest(dest.clone())
             .format(config().config.general.resharding_copy_format)
             .source_shard(0)
+            .run(run)
             .build(),
     )
     .await?;
@@ -1019,6 +1037,7 @@ async fn post_data_fails_when_index_rejects_copied_rows() -> Result<(), Box<dyn 
 
         let mut state = state;
         state.reload()?;
+        open_copy_run(&state).await?;
         run_task(
             CopyDataTask::builder()
                 .state(state.clone())
@@ -1027,7 +1046,7 @@ async fn post_data_fails_when_index_rejects_copied_rows() -> Result<(), Box<dyn 
         )
         .await?;
         let post_data = run_task(schema_sync.phase(SchemaSyncPhase::Post).build()).await;
-        state.drop_slots().await?;
+        state.complete_run().await?;
 
         let mut server = state.destination.primary(0, &LbRequest::default()).await?;
         let rows: Vec<i64> = server

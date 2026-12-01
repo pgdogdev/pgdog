@@ -18,6 +18,7 @@ async fn stopped_replication_reports_every_stream_as_cancelled()
             .publication(schema)
             .maybe_replication_slot(Some(schema.into()))
             .build()?;
+        open_copy_run(&state).await?;
         run_task(
             CopyDataTask::builder()
                 .state(state.clone())
@@ -89,6 +90,7 @@ async fn cutover_and_rollback_swap_the_direction() -> Result<(), Box<dyn std::er
             .publication(schema)
             .maybe_replication_slot(Some(schema.into()))
             .build()?;
+        open_copy_run(&state).await?;
         run_task(
             CopyDataTask::builder()
                 .state(state.clone())

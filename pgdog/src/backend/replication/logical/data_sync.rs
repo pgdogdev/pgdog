@@ -6,7 +6,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use pgdog_config::CopyFormat;
-use pgdog_stats::TaskId;
+use pgdog_stats::{ReshardingId, TaskId};
 
 use crate::backend::pool::Address;
 use crate::backend::replication::copy_statement::TableColumnSplit;
@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::Error;
 use super::ensure_validation;
 use super::publisher::Table;
+use super::run::copy::{CopyMarker, PartKey};
 use super::subscriber::{CopySubscriber, connect_address, connect_primary};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -45,6 +46,8 @@ pub(crate) struct DataSync<'a> {
     pub(crate) dest: &'a Cluster,
     pub(crate) format: CopyFormat,
     pub(crate) task_id: TaskId,
+    pub(crate) run: ReshardingId,
+    pub(crate) source_shard: usize,
 }
 
 impl DataSync<'_> {
@@ -128,7 +131,12 @@ impl DataSync<'_> {
                 copy_sub.flush(vec![CopyData::new(&[255, 255])]).await?;
             }
 
-            copy_sub.copy_done(cancel).await?;
+            let marker = CopyMarker {
+                run: self.run,
+                part: PartKey::new(&table, self.source_shard),
+                lsn: table.lsn,
+            };
+            copy_sub.copy_done(&marker).await?;
             if let Err(err) = copy_sub.disconnect().await {
                 warn!(
                     "data sync for \"{}\".\"{}\" is committed, but the disconnect after it failed: {err} [{}]",

@@ -22,8 +22,8 @@ use crate::util::sync::WorkerPool;
 use futures::prelude::stream::{FuturesUnordered, StreamExt};
 use pgdog_config::CopyFormat;
 use pgdog_stats::{
-    CopyDataDefinition, CopyDataStage, CopyDataStatus, TableCopyDefinition, TableCopyStage,
-    TableCopyStatus, TaskDefinition,
+    CopyDataDefinition, CopyDataStage, CopyDataStatus, ReshardingId, TableCopyDefinition,
+    TableCopyStage, TableCopyStatus, TaskDefinition,
 };
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
@@ -71,6 +71,7 @@ impl Task for CopyDataTask {
 
         ctx.set_status(CopyDataStage::ValidatingTables.into());
         validate_replica_identity(&state.tables())?;
+        let run = state.prepare_copy().await?;
 
         ctx.set_status(CopyDataStage::CreatingSlots.into());
         state.create_slots(&cancel).await?;
@@ -124,6 +125,7 @@ impl Task for CopyDataTask {
                             .dest(dest)
                             .format(format)
                             .source_shard(shard_number)
+                            .run(run)
                             .build();
 
                         let table = ctx.run(table_sync_task).await?;
@@ -173,6 +175,7 @@ pub(crate) struct TableDataSyncTask {
     pub(crate) dest: Cluster,
     pub(crate) format: CopyFormat,
     pub(crate) source_shard: usize,
+    run: ReshardingId,
 }
 
 impl Task for TableDataSyncTask {
@@ -198,6 +201,8 @@ impl Task for TableDataSyncTask {
             dest: &self.dest,
             format: self.format,
             task_id: ctx.id(),
+            run: self.run,
+            source_shard: self.source_shard,
         };
         let cancel = ctx.cancellation_token();
         let mut last_error = None;

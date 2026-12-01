@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use derive_more::Display;
+use futures::future::join_all;
 use indexmap::IndexMap;
 use pgdog_postgres_types::Oid;
 use pgdog_stats::ReshardingId;
@@ -40,7 +41,7 @@ pub(crate) struct PartId {
 }
 
 impl PartId {
-    pub(crate) fn gid(self, run: ReshardingId, shard: usize) -> String {
+    fn gid(self, run: ReshardingId, shard: usize) -> String {
         format!("{}{self}_{shard}", run_prefix(run))
     }
 }
@@ -96,24 +97,26 @@ pub(crate) struct CopyMarkers {
 
 impl CopyMarkers {
     pub(crate) async fn connect(dest: &Cluster, run: ReshardingId) -> Result<Self, Error> {
-        let mut shards = Vec::with_capacity(dest.shards().len());
-        for shard in dest.shards() {
+        let shards = join_all(dest.shards().iter().map(|shard| async move {
             let mut server = connect_primary(shard).await?;
             server.execute_checked(CREATE_COPY_TABLE).await?;
-            shards.push(server);
-        }
+            Ok::<_, Error>(server)
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<_, _>>()?;
         Ok(Self { run, shards })
     }
 
     pub(crate) async fn require_prepared_transactions(&mut self) -> Result<(), Error> {
-        if self.shards.len() < 2 {
-            return Ok(());
-        }
-        for (number, server) in self.shards.iter_mut().enumerate() {
-            let max = server
-                .fetch_all::<i64>(MaxPreparedTransactions::request(()))
-                .await?;
-            if max.first().is_none_or(|max| *max == 0) {
+        let maxima = join_all(
+            self.shards
+                .iter_mut()
+                .map(|server| server.fetch_all::<i64>(MaxPreparedTransactions::request(()))),
+        )
+        .await;
+        for (number, max) in maxima.into_iter().enumerate() {
+            if max?.first().is_none_or(|max| *max == 0) {
                 return Err(Error::PreparedTransactionsDisabled(number));
             }
         }
@@ -129,25 +132,33 @@ impl CopyMarkers {
             .map(|(key, _)| key.id)
             .collect();
         let prefix = run_prefix(self.run);
+        let (committed, prefix) = (&committed, prefix.as_str());
 
-        for (number, server) in self.shards.iter_mut().enumerate() {
-            let gids = server
-                .fetch_all::<String>(PreparedTransactions::request(&prefix))
-                .await?;
-            for gid in gids {
-                let id = parse_gid(&gid, &prefix).ok_or_else(|| {
-                    Error::UnexpectedPreparedTransaction {
-                        gid: gid.clone(),
-                        shard: number,
+        join_all(
+            self.shards
+                .iter_mut()
+                .enumerate()
+                .map(|(number, server)| async move {
+                    let gids = server
+                        .fetch_all::<String>(PreparedTransactions::request(prefix))
+                        .await?;
+                    for gid in gids {
+                        let id = parse_gid(&gid, prefix).ok_or_else(|| {
+                            Error::UnexpectedPreparedTransaction {
+                                gid: gid.clone(),
+                                shard: number,
+                            }
+                        })?;
+                        if part.is_none_or(|part| part == id) {
+                            finish_prepared(server, &gid, number, committed.contains(&id)).await?;
+                        }
                     }
-                })?;
-                if part.is_none_or(|part| part == id) {
-                    finish_prepared(server, &gid, number, committed.contains(&id)).await?;
-                }
-            }
-        }
-
-        Ok(())
+                    Ok::<_, Error>(())
+                }),
+        )
+        .await
+        .into_iter()
+        .collect()
     }
 
     pub(crate) async fn done(
@@ -185,23 +196,31 @@ impl CopyMarkers {
 
     pub(crate) async fn release(&mut self) -> Result<(), Error> {
         self.resolve(None).await?;
-        for server in &mut self.shards {
-            server
-                .execute_checked(DeleteMarkers::request(self.run))
-                .await?;
-        }
+        let run = self.run;
+        join_all(
+            self.shards
+                .iter_mut()
+                .map(|server| server.execute_checked(DeleteMarkers::request(run))),
+        )
+        .await
+        .into_iter()
+        .try_for_each(|result| result.map(|_| ()))?;
         Ok(())
     }
 
     async fn read(&mut self) -> Result<Vec<Vec<(PartKey, Lsn)>>, Error> {
-        let mut markers = Vec::with_capacity(self.shards.len());
-        for server in &mut self.shards {
-            let rows = server
-                .fetch_all::<DataRow>(SelectMarkers::request(self.run))
-                .await?;
-            markers.push(rows.iter().map(parse_marker).collect::<Result<_, _>>()?);
-        }
-        Ok(markers)
+        let run = self.run;
+        join_all(self.shards.iter_mut().map(|server| async move {
+            server
+                .fetch_all::<DataRow>(SelectMarkers::request(run))
+                .await?
+                .iter()
+                .map(parse_marker)
+                .collect::<Result<Vec<_>, _>>()
+        }))
+        .await
+        .into_iter()
+        .collect()
     }
 }
 
@@ -245,7 +264,7 @@ fn parse_gid(gid: &str, prefix: &str) -> Option<PartId> {
     })
 }
 
-async fn finish_prepared(
+pub(crate) async fn finish_prepared(
     server: &mut Server,
     gid: &str,
     shard: usize,

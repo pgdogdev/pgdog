@@ -4,11 +4,7 @@ use std::num::ParseIntError;
 use derive_more::{Display, Error};
 
 use crate::util::sync::worker_pool;
-use crate::{
-    backend::replication::publisher::PublicationTable,
-    frontend::client::query_engine::{TwoPcPhase, two_pc::TwoPcTransaction},
-    net::ErrorResponse,
-};
+use crate::{backend::replication::publisher::PublicationTable, net::ErrorResponse};
 
 use super::run::snapshot::ConfigMismatch;
 
@@ -285,16 +281,6 @@ pub(crate) enum Error {
         op: &'static str,
     },
 
-    #[error(
-        "2pc {phase} failed for {transaction} and the 2pc manager did not finish it in time: {source}"
-    )]
-    TwoPcCleanupPending {
-        transaction: TwoPcTransaction,
-        phase: TwoPcPhase,
-        #[source]
-        source: Box<Error>,
-    },
-
     #[error("resharding {key} is owned by another session ({owner}); stop it with STOP_TASK first")]
     ReshardingLocked { key: String, owner: String },
 
@@ -321,7 +307,7 @@ pub(crate) enum Error {
     NoResharding(String),
 
     #[error(
-        "destination shard {0} has max_prepared_transactions = 0; a copy to more than one shard needs prepared transactions"
+        "destination shard {0} has max_prepared_transactions = 0; the table copy needs prepared transactions"
     )]
     PreparedTransactionsDisabled(usize),
 

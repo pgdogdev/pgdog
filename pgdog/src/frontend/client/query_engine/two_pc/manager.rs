@@ -27,7 +27,7 @@ use crate::{
         parser::{Shard, ShardWithPriority},
     },
     tasks,
-    util::{safe_interval, safe_sleep},
+    util::safe_interval,
 };
 
 use super::{
@@ -132,19 +132,6 @@ impl Manager {
         }
 
         Ok(())
-    }
-
-    /// Block until the monitor has removed this transaction from the manager.
-    /// The caller decides how long to wait.
-    ///
-    /// No-op if the transaction was never registered or is already gone.
-    pub(crate) async fn wait_until_cleaned_up(&self, transaction: TwoPcTransaction) {
-        while self.inner.lock().transactions.contains_key(&transaction) {
-            select! {
-                _ = self.notify.notify.notified() => {}
-                _ = safe_sleep(MAINTENANCE) => {}
-            }
-        }
     }
 
     /// Record a phase transition for a 2PC transaction.

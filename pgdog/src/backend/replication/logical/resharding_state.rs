@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::publisher::{Permanent, ReplicationSlot, Table, permanent_slot_name};
+use super::run::copy::CopyMarkers;
 use super::run::{
     ConfigSnapshot, FORMAT_VERSION, ReshardingCommand, ReshardingKey, ReshardingRecord,
     ReshardingStore, RunMode, Stage, TaskOwner, existing_slots,
@@ -585,6 +586,21 @@ impl ReshardingState {
 
     pub(crate) fn has_run(&self) -> bool {
         self.inner.lock().run.is_some()
+    }
+
+    pub(crate) async fn prepare_copy(&self) -> Result<ReshardingId, Error> {
+        let run = self
+            .inner
+            .lock()
+            .run
+            .as_ref()
+            .map(|run| run.id)
+            .ok_or_else(|| Error::NoResharding(self.run_key().to_string()))?;
+        CopyMarkers::connect(&self.destination, run)
+            .await?
+            .require_prepared_transactions()
+            .await?;
+        Ok(run)
     }
 
     pub(crate) async fn set_stage(&self, stage: Stage) -> Result<(), Error> {
