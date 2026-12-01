@@ -34,6 +34,7 @@ pub(crate) async fn state_address(destination: &Cluster) -> Result<Address, Erro
 }
 
 pub(crate) const RESHARDING_TABLE: &str = "resharding";
+pub(crate) const RESHARDING_COPY_TABLE: &str = "resharding_copy";
 
 /// Version of the data in [`RESHARDING_TABLE`]. Increase it on breaking changes.
 pub(crate) const FORMAT_VERSION: i32 = 1;
