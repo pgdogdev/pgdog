@@ -3,7 +3,7 @@
 use std::{
     cmp::Reverse,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
@@ -126,6 +126,25 @@ impl Target {
             pool,
             current_weight: Arc::new(AtomicI64::new(0)),
         }
+    }
+
+    /// The target has replayed at least `lsn`.
+    fn reached_lsn(&self, lsn: u64) -> bool {
+        static AURORA_LSN_WARNING: Once = Once::new();
+
+        let stats = self.pool.lsn_stats();
+        if stats.aurora {
+            // there is no simple way to get last written lsn and fetch
+            // the lsn for aurora replicas, so we expect this feature not
+            // used for the aurora environment.
+            AURORA_LSN_WARNING.call_once(|| {
+                warn!(
+                    "Aurora replicas don't report their LSN, so they can't serve reads with \"pgdog_lsn\" [{}]",
+                    self.pool.addr()
+                );
+            });
+        }
+        stats.lsn.lsn >= lsn
     }
 
     /// Get role.
@@ -455,9 +474,7 @@ impl LoadBalancer {
         let mut behind_lsn = false;
         if let Some(lsn) = request.lsn {
             let replicas_before_lsn_filter = has_replica(&candidates);
-            candidates.retain(|target| {
-                target.role() == Role::Primary || target.pool.lsn_stats().lsn.lsn >= lsn
-            });
+            candidates.retain(|target| target.role() == Role::Primary || target.reached_lsn(lsn));
             behind_lsn = replicas_before_lsn_filter && !has_replica(&candidates);
         }
 
