@@ -298,11 +298,6 @@ pub(crate) enum Error {
     )]
     ReshardingNotResumable { key: String, stage: String },
 
-    #[error(
-        "resharding {0} copied tables, and a copy cannot resume yet; abort it with WITH (abort) and start again"
-    )]
-    ReshardingCopyNotResumable(String),
-
     #[error("no unfinished resharding {0}")]
     NoResharding(String),
 
@@ -320,6 +315,18 @@ pub(crate) enum Error {
         "prepared transaction \"{gid}\" on destination shard {shard} has the resharding prefix, but pgdog did not create it"
     )]
     UnexpectedPreparedTransaction { gid: String, shard: usize },
+
+    #[error(
+        "resharding {key}: the publication changed after the copy: {}; abort the resharding with WITH (abort) and start again",
+        parts.join("; ")
+    )]
+    ReshardingPublicationChanged { key: String, parts: Vec<String> },
+
+    #[error(
+        "destination tables have rows that this resharding did not copy, and pgdog does not truncate them: {}",
+        tables.join("; ")
+    )]
+    DestinationNotEmpty { tables: Vec<String> },
 
     #[error(transparent)]
     RecordMismatch(#[from] RecordMismatch),

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use derive_more::Display;
@@ -18,9 +18,12 @@ use crate::net::messages::data_types::FromDataType;
 use crate::net::{DataRow, Format};
 use crate::util::sql::quote_literal;
 
+mod parts;
 mod queries;
 #[cfg(test)]
 mod test;
+
+pub(crate) use parts::CopyParts;
 
 use queries::{
     CREATE_COPY_TABLE, DeleteMarkers, InsertMarker, MaxPreparedTransactions, PreparedTransactions,
@@ -124,104 +127,108 @@ impl CopyMarkers {
     }
 
     pub(crate) async fn resolve(&mut self, part: Option<PartId>) -> Result<(), Error> {
-        let committed: HashSet<PartId> = self
-            .read()
-            .await?
-            .into_iter()
-            .flatten()
-            .map(|(key, _)| key.id)
-            .collect();
+        let mut committed = HashSet::new();
+        for markers in self.read().await? {
+            committed.extend(markers.into_keys().map(|key| key.id));
+        }
         let prefix = run_prefix(self.run);
-        let (committed, prefix) = (&committed, prefix.as_str());
 
-        join_all(
+        let results = join_all(
             self.shards
                 .iter_mut()
                 .enumerate()
-                .map(|(number, server)| async move {
-                    let gids = server
-                        .fetch_all::<String>(PreparedTransactions::request(prefix))
-                        .await?;
-                    for gid in gids {
-                        let id = parse_gid(&gid, prefix).ok_or_else(|| {
-                            Error::UnexpectedPreparedTransaction {
-                                gid: gid.clone(),
-                                shard: number,
-                            }
-                        })?;
-                        if part.is_none_or(|part| part == id) {
-                            finish_prepared(server, &gid, number, committed.contains(&id)).await?;
-                        }
-                    }
-                    Ok::<_, Error>(())
-                }),
+                .map(|(shard, server)| resolve_shard(server, shard, &prefix, &committed, part)),
         )
-        .await
-        .into_iter()
-        .collect()
+        .await;
+        results.into_iter().collect()
     }
 
     pub(crate) async fn done(
         &mut self,
         part: Option<PartId>,
     ) -> Result<HashMap<PartKey, Lsn>, Error> {
-        let shards = self.shards.len();
-        let mut found: BTreeMap<PartKey, Vec<(usize, Lsn)>> = BTreeMap::new();
-        for (number, markers) in self.read().await?.into_iter().enumerate() {
+        let shards = self.read().await?;
+
+        let mut parts = HashMap::new();
+        for markers in &shards {
             for (key, lsn) in markers {
                 if part.is_none_or(|part| part == key.id) {
-                    found.entry(key).or_default().push((number, lsn));
+                    parts.insert(key.clone(), *lsn);
                 }
             }
         }
 
-        found
-            .into_iter()
-            .map(|(key, markers)| {
-                let lsn = markers[0].1;
-                let missing: Vec<usize> = (0..shards)
-                    .filter(|number| !markers.contains(&(*number, lsn)))
-                    .collect();
-                if missing.is_empty() {
-                    Ok((key, lsn))
-                } else {
-                    Err(Error::CopyPartLost {
-                        part: key.to_string(),
-                        shards: missing,
-                    })
-                }
-            })
-            .collect()
+        for (key, lsn) in &parts {
+            let missing: Vec<usize> = (0..shards.len())
+                .filter(|&shard| shards[shard].get(key) != Some(lsn))
+                .collect();
+            if !missing.is_empty() {
+                return Err(Error::CopyPartLost {
+                    part: key.to_string(),
+                    shards: missing,
+                });
+            }
+        }
+
+        Ok(parts)
     }
 
     pub(crate) async fn release(&mut self) -> Result<(), Error> {
         self.resolve(None).await?;
         let run = self.run;
-        join_all(
+        let results = join_all(
             self.shards
                 .iter_mut()
                 .map(|server| server.execute_checked(DeleteMarkers::request(run))),
         )
-        .await
-        .into_iter()
-        .try_for_each(|result| result.map(|_| ()))?;
+        .await;
+        for result in results {
+            result?;
+        }
         Ok(())
     }
 
-    async fn read(&mut self) -> Result<Vec<Vec<(PartKey, Lsn)>>, Error> {
+    async fn read(&mut self) -> Result<Vec<HashMap<PartKey, Lsn>>, Error> {
         let run = self.run;
-        join_all(self.shards.iter_mut().map(|server| async move {
-            server
-                .fetch_all::<DataRow>(SelectMarkers::request(run))
-                .await?
-                .iter()
-                .map(parse_marker)
-                .collect::<Result<Vec<_>, _>>()
-        }))
-        .await
-        .into_iter()
-        .collect()
+        let rows = join_all(
+            self.shards
+                .iter_mut()
+                .map(|server| server.fetch_all::<DataRow>(SelectMarkers::request(run))),
+        )
+        .await;
+
+        let mut shards = Vec::with_capacity(rows.len());
+        for rows in rows {
+            let mut markers = HashMap::new();
+            for row in rows? {
+                let (key, lsn) = parse_marker(&row)?;
+                markers.insert(key, lsn);
+            }
+            shards.push(markers);
+        }
+        Ok(shards)
     }
+}
+
+async fn resolve_shard(
+    server: &mut Server,
+    shard: usize,
+    prefix: &str,
+    committed: &HashSet<PartId>,
+    part: Option<PartId>,
+) -> Result<(), Error> {
+    let gids = server
+        .fetch_all::<String>(PreparedTransactions::request(prefix))
+        .await?;
+    for gid in gids {
+        let Some(id) = parse_gid(&gid, prefix) else {
+            return Err(Error::UnexpectedPreparedTransaction { gid, shard });
+        };
+        if part.is_none_or(|part| part == id) {
+            finish_prepared(server, &gid, shard, committed.contains(&id)).await?;
+        }
+    }
+    Ok(())
 }
 
 fn run_prefix(run: ReshardingId) -> String {

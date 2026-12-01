@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use futures::future::join_all;
 use tokio::select;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -13,7 +14,7 @@ use crate::backend::replication::copy_statement::TableColumnSplit;
 use crate::backend::replication::publisher::ReplicationSlot;
 use crate::backend::replication::subscriber::copy::BackgroundSubscriber;
 use crate::backend::replication::{CopyStatement, publisher};
-use crate::backend::{Cluster, Server};
+use crate::backend::{Cluster, Server, Shard};
 use crate::config;
 use crate::frontend::router::parser::binary::header::Header;
 use crate::net::prelude::Protocol;
@@ -24,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::Error;
 use super::ensure_validation;
-use super::publisher::Table;
+use super::publisher::{PublicationTable, Table};
 use super::run::copy::{CopyMarker, CopyMarkers, PartKey};
 use super::subscriber::{CopySubscriber, connect_address, connect_primary};
 
@@ -332,48 +333,30 @@ pub(super) fn source_regclass(table: &Table) -> String {
     ))
 }
 
-/// Returns `true` if any reachable destination shard holds rows from a prior COPY
-/// attempt. Emits a single WARN listing the shards that do hold rows.
-pub(crate) async fn validate_destination_has_rows(table: &Table, dest: &Cluster) -> bool {
-    let schema = &table.table.schema;
-    let name = &table.table.name;
-    let sql = format!(
-        "SELECT 1 FROM \"{}\".\"{}\" LIMIT 1",
-        escape_identifier(schema),
-        escape_identifier(name),
-    );
-
-    let mut shards_with_rows = vec![];
-    for shard in dest.shards().iter() {
-        let result: Result<bool, Error> = async {
-            let mut server = connect_primary(shard).await?;
-            Ok(server
-                .execute_checked(sql.as_str())
-                .await?
-                .iter()
-                .any(|m| m.code() == 'D'))
-        }
-        .await;
-
-        let shard = shard.number();
-        match result {
-            Ok(true) => shards_with_rows.push(shard),
-            Ok(false) => debug!("destination \"{schema}\".\"{name}\" is empty on shard {shard}"),
-            Err(err) => warn!(
-                "could not verify rows of destination \"{schema}\".\"{name}\" on shard {shard}: {err}; \
-                 proceeding as if empty"
-            ),
+pub(super) async fn shards_with_rows(
+    dest: &Cluster,
+    table: &PublicationTable,
+) -> Result<Vec<usize>, Error> {
+    let found = join_all(dest.shards().iter().map(|shard| has_rows(shard, table))).await;
+    let mut shards = vec![];
+    for (shard, found) in found.into_iter().enumerate() {
+        if found? {
+            shards.push(shard);
         }
     }
+    Ok(shards)
+}
 
-    if !shards_with_rows.is_empty() {
-        warn!(
-            "destination \"{schema}\".\"{name}\" holds rows from a prior COPY attempt on shard(s) {shards_with_rows:?}; \
-                 truncate before re-running the copy: TRUNCATE \"{schema}\".\"{name}\";",
-        );
-    }
-
-    !shards_with_rows.is_empty()
+async fn has_rows(shard: &Shard, table: &PublicationTable) -> Result<bool, Error> {
+    let mut server = connect_primary(shard).await?;
+    let messages = server
+        .execute_checked(format!(
+            "SELECT 1 FROM \"{}\".\"{}\" LIMIT 1",
+            escape_identifier(&table.schema),
+            escape_identifier(&table.name),
+        ))
+        .await?;
+    Ok(messages.iter().any(|message| message.code() == 'D'))
 }
 
 /// Check that every table has a usable replica identity.
@@ -527,7 +510,10 @@ mod test {
             .clone();
 
         assert!(
-            !validate_destination_has_rows(&table, &cluster).await,
+            shards_with_rows(&cluster, &table.table)
+                .await
+                .unwrap()
+                .is_empty(),
             "an empty destination must report no rows"
         );
 
@@ -536,13 +522,19 @@ mod test {
             .await
             .unwrap();
         assert!(
-            validate_destination_has_rows(&table, &cluster).await,
+            !shards_with_rows(&cluster, &table.table)
+                .await
+                .unwrap()
+                .is_empty(),
             "a destination with rows must be detected"
         );
 
         cluster.shutdown();
         assert!(
-            validate_destination_has_rows(&table, &cluster).await,
+            !shards_with_rows(&cluster, &table.table)
+                .await
+                .unwrap()
+                .is_empty(),
             "a shut-down pool must not hide rows"
         );
 
@@ -599,12 +591,18 @@ mod test {
             .unwrap();
 
         assert!(
-            !validate_destination_has_rows(&p1, &cluster).await,
-            "rows of a sibling partition must not block the retry of this partition"
+            shards_with_rows(&cluster, &p1.table)
+                .await
+                .unwrap()
+                .is_empty(),
+            "rows of a sibling partition must not count for this partition"
         );
         assert!(
-            validate_destination_has_rows(&p2, &cluster).await,
-            "rows of this partition must be detected"
+            !shards_with_rows(&cluster, &p2.table)
+                .await
+                .unwrap()
+                .is_empty(),
+            "rows of the partition itself must count"
         );
 
         cluster.shutdown();

@@ -13,6 +13,7 @@ use crate::backend::replication::data_sync::{
 use crate::backend::replication::logical::Error;
 use crate::backend::replication::logical::resharding_state::ReshardingState;
 use crate::backend::replication::logical::run::Stage;
+use crate::backend::replication::logical::run::copy::CopyParts;
 use crate::backend::replication::publisher::{Table, resolve_resharding_replicas};
 use crate::tasks;
 use crate::util::safe_sleep;
@@ -70,13 +71,18 @@ impl Task for CopyDataTask {
 
         ctx.set_status(CopyDataStage::ValidatingTables.into());
         validate_replica_identity(&state.tables())?;
-        let run = state.prepare_copy().await?;
+        let CopyParts {
+            run,
+            done,
+            pending: mut tables,
+        } = state.prepare_copy().await?;
 
         ctx.set_status(CopyDataStage::CreatingSlots.into());
-        state.create_slots(&cancel).await?;
+        if !state.has_slots() {
+            state.create_slots(&cancel).await?;
+        }
         state.set_stage(Stage::CopyTables).await?;
 
-        let mut tables = state.tables();
         ctx.set_status(CopyDataStatus {
             stage: CopyDataStage::CopyingTables,
             tables_per_shard: Some(
@@ -92,9 +98,10 @@ impl Task for CopyDataTask {
 
         for shard in source.shards().iter() {
             let shard_tables = tables.remove(&shard.number()).unwrap_or_default();
+            let copied = done.get(&shard.number()).map_or(0, Vec::len);
 
             info!(
-                "table sync starting for {} tables, shard={}",
+                "table sync starting for {} tables, {copied} already copied, shard={}",
                 shard_tables.len(),
                 shard.number()
             );
@@ -135,7 +142,10 @@ impl Task for CopyDataTask {
             }
         }
 
-        let result = Self::drain_handles(&ctx, handles).await?;
+        let mut result = Self::drain_handles(&ctx, handles).await?;
+        for (shard, tables) in done {
+            result.entry(shard).or_default().extend(tables);
+        }
 
         state.set_tables(result);
 

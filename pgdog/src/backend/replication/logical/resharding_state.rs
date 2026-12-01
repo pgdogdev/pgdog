@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::publisher::{Permanent, ReplicationSlot, Table, permanent_slot_name};
-use super::run::copy::CopyMarkers;
+use super::run::copy::{CopyMarkers, CopyParts};
 use super::run::{
     ConfigSnapshot, FORMAT_VERSION, ReshardingCommand, ReshardingKey, ReshardingRecord,
     ReshardingStore, RunMode, Stage, TaskOwner, existing_slots,
@@ -339,7 +339,7 @@ impl ReshardingState {
     ) -> Result<(), Error> {
         self.sync_tables().await?;
 
-        if self.inner.lock().slots.is_empty() {
+        if !self.has_slots() {
             self.create_slots(cancel).await?;
         }
 
@@ -449,10 +449,14 @@ impl ReshardingState {
             .ok_or_else(|| Error::NoResharding(key.to_string()))?;
         self.check_resumed(&record, command, &self.config_snapshot()?)?;
         Self::resumable(&record)?;
-        let (slots, origins) = futures::try_join!(
-            self.load_slots(&record.slot_name),
-            self.load_origins(&record.slot_name)
-        )?;
+        let origins = async {
+            if record.stage == Stage::Replication {
+                self.load_origins(&record.slot_name).await
+            } else {
+                Ok(Origins::default())
+            }
+        };
+        let (slots, origins) = futures::try_join!(self.load_slots(&record.slot_name), origins)?;
         store
             .resume(
                 record.id,
@@ -505,22 +509,13 @@ impl ReshardingState {
     }
 
     fn resumable(record: &ReshardingRecord) -> Result<(), Error> {
-        if record.stage < Stage::Replication {
+        if record.stage == Stage::Initializing {
             return Err(Error::ReshardingNotResumable {
                 key: record.key.to_string(),
                 stage: record.stage.to_string(),
             });
         }
-        match record.command {
-            ReshardingCommand::Replicate { .. }
-            | ReshardingCommand::Reshard {
-                replicate_only: true,
-                ..
-            } => Ok(()),
-            ReshardingCommand::Reshard { .. } => {
-                Err(Error::ReshardingCopyNotResumable(record.key.to_string()))
-            }
-        }
+        Ok(())
     }
 
     async fn accept_run(
@@ -588,19 +583,33 @@ impl ReshardingState {
         self.inner.lock().run.is_some()
     }
 
-    pub(crate) async fn prepare_copy(&self) -> Result<ReshardingId, Error> {
-        let run = self
-            .inner
-            .lock()
-            .run
-            .as_ref()
-            .map(|run| run.id)
-            .ok_or_else(|| Error::NoResharding(self.run_key().to_string()))?;
-        CopyMarkers::connect(&self.destination, run)
-            .await?
-            .require_prepared_transactions()
-            .await?;
-        Ok(run)
+    pub(crate) fn has_slots(&self) -> bool {
+        !self.inner.lock().slots.is_empty()
+    }
+
+    pub(crate) async fn prepare_copy(&self) -> Result<CopyParts, Error> {
+        let (run, finished) = self.run_and_stage()?;
+        let mut markers = CopyMarkers::connect(&self.destination, run).await?;
+        markers.require_prepared_transactions().await?;
+        markers.resolve(None).await?;
+        let copied = markers.done(None).await?;
+
+        CopyParts::new(
+            run,
+            self.tables(),
+            &copied,
+            finished,
+            &self.run_key(),
+            &self.destination,
+        )
+        .await
+    }
+
+    fn run_and_stage(&self) -> Result<(ReshardingId, bool), Error> {
+        match &self.inner.lock().run {
+            Some(run) => Ok((run.id, run.stage >= Stage::Replication)),
+            None => Err(Error::NoResharding(self.run_key().to_string())),
+        }
     }
 
     pub(crate) async fn set_stage(&self, stage: Stage) -> Result<(), Error> {
@@ -2148,7 +2157,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn copy_tables_row_refuses_resume() {
+    async fn copy_tables_row_resumes_with_slots_and_without_origins() {
         crate::logger();
         let mut publication = setup_publication().await;
         let name = "state_copy_resume";
@@ -2163,19 +2172,20 @@ mod test {
         state.set_stage(Stage::CopyTables).await.unwrap();
         state.cancel_run().await.unwrap();
         assert_eq!(slot_count(&mut publication.server, name).await, shards);
+        assert_eq!(origin_count(&mut publication.server, name).await, 0);
 
         let resumed = keyed_state(&source, name, false);
-        let refused = resume(&resumed, RESHARD, 2).await;
-        assert!(
-            matches!(refused, Err(Error::ReshardingNotResumable { .. })),
-            "{refused:?}"
-        );
-        assert!(!resumed.has_run());
-        assert_eq!(resharding_rows(&mut publication.server, name).await, 1);
+        resume(&resumed, RESHARD, 2).await.unwrap();
+        assert!(resumed.has_run());
+        assert!(resumed.has_slots());
+        assert!(resumed.inner.lock().origins.is_empty());
         assert_eq!(
             stored_stage(&mut publication.server, name).await,
             Stage::CopyTables.to_string()
         );
+        resumed.cancel_run().await.unwrap();
+        assert_eq!(slot_count(&mut publication.server, name).await, shards);
+        assert_eq!(resharding_rows(&mut publication.server, name).await, 1);
 
         state.abort_run(CommandKind::Reshard, None).await.unwrap();
         wait_until_removed(&mut publication.server, name).await;
