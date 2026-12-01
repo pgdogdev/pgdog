@@ -320,6 +320,21 @@ pub(crate) enum Error {
     #[error("no unfinished resharding {0}")]
     NoResharding(String),
 
+    #[error(
+        "destination shard {0} has max_prepared_transactions = 0; a copy to more than one shard needs prepared transactions"
+    )]
+    PreparedTransactionsDisabled(usize),
+
+    #[error(
+        "copy of {part} is lost on destination shards {shards:?}; abort the resharding with WITH (abort) and start again"
+    )]
+    CopyPartLost { part: String, shards: Vec<usize> },
+
+    #[error(
+        "prepared transaction \"{gid}\" on destination shard {shard} has the resharding prefix, but pgdog did not create it"
+    )]
+    UnexpectedPreparedTransaction { gid: String, shard: usize },
+
     #[error(transparent)]
     RecordMismatch(#[from] RecordMismatch),
 }

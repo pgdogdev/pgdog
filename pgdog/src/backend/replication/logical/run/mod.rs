@@ -13,6 +13,7 @@ use crate::backend::{
     pool::{Address, LbRequest},
 };
 
+pub(crate) mod copy;
 mod queries;
 pub(crate) mod scan;
 pub(crate) mod snapshot;
