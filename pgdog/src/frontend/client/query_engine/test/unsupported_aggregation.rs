@@ -25,8 +25,8 @@ async fn test_unsupported_aggregation_keeps_connection_usable() {
         ),
         (
             "SELECT count(*) FROM sharded HAVING count(*) > 0 LIMIT (SELECT 1)",
-            "cross-shard LIMIT is unsupported: \
-             LIMIT and OFFSET must be integer arithmetic over literals and parameters",
+            "cross-shard LIMIT and OFFSET must be integer literals, parameters, \
+             or +, - and * over them",
         ),
         (
             "SELECT count(*) FROM sharded HAVING string_agg(id::text, ',') <> ''",
@@ -39,7 +39,7 @@ async fn test_unsupported_aggregation_keeps_connection_usable() {
         (
             "SELECT value, count(*) FROM sharded GROUP BY value ORDER BY 2 \
              FETCH FIRST 1 ROWS WITH TIES",
-            "cross-shard LIMIT is unsupported: FETCH FIRST WITH TIES is unsupported",
+            "FETCH FIRST ... WITH TIES is not supported across shards",
         ),
     ] {
         for begin in [None, Some("BEGIN"), Some("BEGIN READ ONLY")] {

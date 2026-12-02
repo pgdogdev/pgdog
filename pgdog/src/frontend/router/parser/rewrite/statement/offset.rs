@@ -258,12 +258,14 @@ fn without_limit<'a>(node: Node<'_>, mem: make::MemoryToken<'a>) -> make::Unique
 pub(super) fn unsupported_limit(select: &nodes::SelectStmt) -> Option<&'static str> {
     // PgDog pages rows by position, without the sort keys to find ties.
     if select.limit_option == nodes::LimitOption::LIMIT_OPTION_WITH_TIES {
-        return Some("FETCH FIRST WITH TIES is unsupported");
+        return Some("FETCH FIRST ... WITH TIES is not supported across shards");
     }
     if !LimitClause::is_computable(select.limit_count())
         || !LimitClause::is_computable(select.limit_offset())
     {
-        return Some("LIMIT and OFFSET must be integer arithmetic over literals and parameters");
+        return Some(
+            "cross-shard LIMIT and OFFSET must be integer literals, parameters, or +, - and * over them",
+        );
     }
     None
 }
