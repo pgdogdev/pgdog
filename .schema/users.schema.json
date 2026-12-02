@@ -13,7 +13,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "default": null
     },
     "users": {
       "description": "Users and passwords.\n\n<https://docs.pgdog.dev/configuration/users.toml/users/>",
@@ -21,6 +22,14 @@
       "default": [],
       "items": {
         "$ref": "#/$defs/User"
+      }
+    },
+    "virtual_users": {
+      "description": "List of virtual users.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/VirtualUser"
       }
     }
   },
@@ -476,6 +485,44 @@
       "additionalProperties": false,
       "required": [
         "name"
+      ]
+    },
+    "VirtualUser": {
+      "type": "object",
+      "properties": {
+        "database": {
+          "description": "Actual connection pool database.",
+          "type": "string"
+        },
+        "name": {
+          "description": "User name provided by client at login.",
+          "type": "string"
+        },
+        "password": {
+          "description": "Password for the virtual user. If none set, the password\nof the real user is used.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "passwords": {
+          "description": "Passwords of the virtual user. If none set, passwords of the actual\nuser are used.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "virtual_of": {
+          "description": "Actual connection pool user.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "virtual_of",
+        "database"
       ]
     }
   }
