@@ -88,13 +88,21 @@ async fn test_offset_limit_no_offset_no_plan() {
 }
 
 #[tokio::test]
-async fn test_offset_limit_no_limit_no_plan() {
+async fn test_offset_without_limit() {
+    // Shards would each skip their own rows, so OFFSET alone is rewritten too.
     let offset = run_test(vec![ProtocolMessage::Query(Query::new(
         "SELECT * FROM test OFFSET 5",
     ))])
     .await;
 
-    assert!(offset.is_none());
+    let offset = offset.expect("expected OffsetPlan");
+    assert_eq!(
+        offset.limit,
+        Limit {
+            limit: None,
+            offset: Some(5)
+        }
+    );
 }
 
 #[tokio::test]

@@ -169,6 +169,7 @@ impl QueryEngine {
                     Err(
                         err @ (RewriteError::UnsupportedHaving(_)
                         | RewriteError::UnsupportedGroupBy(_)
+                        | RewriteError::UnsupportedLimit(_)
                         | RewriteError::UnsupportedDistinctOn(_)
                         | RewriteError::OrderByExpressionUnsupported),
                     ) => {
