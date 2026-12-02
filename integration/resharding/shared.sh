@@ -321,10 +321,31 @@ replace_copy_with_replicate() {
     echo "${table}.${column}: replace_copy updated ${updated} rows on source"
 }
 
+wait_for_source_writes() {
+    local deadline=$((SECONDS + 60))
+    local port count active
+    while true; do
+        active=0
+        for port in 15432 15433; do
+            count=$(pg_sql "${port}" "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND state = 'active' AND pid <> pg_backend_pid()") || return 1
+            active=$((active + count))
+        done
+        if [ "${active}" -eq 0 ]; then
+            return 0
+        fi
+        if [ "${SECONDS}" -ge "${deadline}" ]; then
+            echo "ERROR: ${active} queries still run on the source 60s after pgbench stopped"
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
 prepare_resharding_verification() {
     sleep 10
 
     stop_pgbench
+    wait_for_source_writes
 
     replace_copy_with_replicate tenants name
     replace_copy_with_replicate accounts full_name

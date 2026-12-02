@@ -1,7 +1,7 @@
 services:
   source_0:
     image: postgres:16
-    command: postgres -c wal_level=logical
+    command: postgres -c wal_level=logical -c max_prepared_transactions=100
     environment:
       POSTGRES_USER: pgdog
       POSTGRES_PASSWORD: pgdog
@@ -15,7 +15,7 @@ services:
 
   source_1:
     image: postgres:16
-    command: postgres -c wal_level=logical
+    command: postgres -c wal_level=logical -c max_prepared_transactions=100
     environment:
       POSTGRES_USER: pgdog
       POSTGRES_PASSWORD: pgdog
@@ -29,7 +29,7 @@ services:
 
   destination_0:
     image: postgres:16
-    command: postgres -c wal_level=logical
+    command: postgres -c wal_level=logical -c max_prepared_transactions=100
     environment:
       POSTGRES_USER: pgdog
       POSTGRES_PASSWORD: pgdog
@@ -41,7 +41,7 @@ services:
 
   destination_1:
     image: postgres:16
-    command: postgres -c wal_level=logical
+    command: postgres -c wal_level=logical -c max_prepared_transactions=100
     environment:
       POSTGRES_USER: pgdog
       POSTGRES_PASSWORD: pgdog

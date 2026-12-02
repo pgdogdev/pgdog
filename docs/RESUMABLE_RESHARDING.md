@@ -1,6 +1,6 @@
 # Resumable resharding — design
 
-This document describes the design for stoppable and resumable resharding. Stage 1 is implemented. The later stages are planned. For the current pipeline see [RESHARDING.md](./RESHARDING.md).
+This document describes the design for stoppable and resumable resharding. Stages 1 to 3 are implemented. The later stages are planned. For the current pipeline see [RESHARDING.md](./RESHARDING.md).
 
 The Overview gives a short picture of the design. Part 1 gives the plan. Part 2 gives the design that all stages share. Part 3 gives one section per implementation stage. Each stage describes the approach and the result, not the code changes.
 
@@ -9,15 +9,15 @@ The Overview gives a short picture of the design. Part 1 gives the plan. Part 2 
 |Stage|Status|
 |---|---|
 |1. State foundation and pause|Implemented.|
-|2. Replication resume|Implemented for REPLICATE runs and replicate-only RESHARD runs. Runs that copied data are refused until Stage 3.|
-|3. Copy and table sync resume|Planned.|
+|2. Replication resume|Implemented.|
+|3. Copy and table sync resume|Implemented.|
 |4. Schema phase resume|Planned.|
 |5. Cutover recovery|Planned.|
 |6. Operations|Planned.|
 
 # Overview
 
-This section gives a short picture of the design: the parts, how they connect, the run states, and the main tradeoffs. Stage 1 is implemented. The copy parts come with Stage 3. Part 2 and Part 3 give the details. The table copy is described in Stage 3.
+This section gives a short picture of the design: the parts, how they connect, the run states, and the main tradeoffs. Stages 1 to 3 are implemented. Part 2 and Part 3 give the details. The table copy is described in Stage 3.
 
 ## How it works
 
@@ -153,7 +153,7 @@ flowchart LR
 |Pre-data schema|no|no|no|yes|yes|
 |Slot creation|no|yes|yes|yes|yes|
 |Copy|no|no|yes|yes|yes|
-|Post-data schema|no|no|no|yes|yes|
+|Post-data schema|no|no|partly|yes|yes|
 |Table sync|no|no|yes|yes|yes|
 |Forward replication|no|REPLICATE only|yes|yes|yes|
 |Cutover|no|no|no|no|yes|
@@ -391,7 +391,12 @@ Abort and resume search shard 0 of the destination. A cutover deletes the row, s
 
 - Sharding changes during a pause are detected through the config snapshot. DDL changes are not detected.
 - A run with the default `cleanup_on_cancel true` that crashed keeps its row, slots and origins, and it can resume. A run with `cleanup_on_cancel true` that stopped normally deleted its row and cannot resume.
-- Only REPLICATE runs and replicate-only RESHARD runs (for example `data-sync --replicate-only`) resume. Other RESHARD and COPY_DATA runs are refused with "copied tables, and a copy cannot resume yet" until Stage 3.
+- A stop in post-data schema sync can leave an INVALID index after a crashed concurrent index build. A resume runs post-data again and does not detect it. Stage 4 fixes this.
+- If the state connection loses the lock while pgdog still runs, and another instance takes the lock, both can act on the same copy transactions.
+- A prepared copy transaction holds its locks on the destination until the next retry of its part, the resume, the abort or the run end. While pgdog runs, no background task finishes it.
+- Slot creation on a source can wait for a prepared copy transaction when the source and the destination are on one Postgres server.
+- Each destination shard must be its own database. Two destination shards in one database are not supported.
+- A copied table that was dropped and created again, or renamed, during a pause refuses the resume, because the part key holds the table OID and the name.
 - Each resharding needs its own slot name. Two reshardings with the same explicit slot name on one source share the slots: one run can consume changes the other needs, and abort or cleanup of one drops the slots of the other. Their origins also share names on a destination server, so they share apply progress. Generated slot names never collide.
 - `data-sync --abort` always aborts a RESHARD row. Abort a REPLICATE run with the admin command `REPLICATE ... WITH (abort)`.
 - Abort builds the slot and origin names from the current shard counts. If the shard count changed during a pause, drop the remaining slots and origins by hand.
@@ -498,7 +503,7 @@ A resume refuses a row in `initializing`. The stage `replication` is written onl
 - CLI `data-sync --resume`. It conflicts with `--abort` and `--cleanup-on-cancel`. Without `--replication-slot`, the stored slot is used.
 - Origins of resumable runs keep their progress across restarts.
 - The task definitions `reshard` and `replication` get the field `resumed`, the run id that the task continues. A missing field reads as empty.
-- New errors: `replication slot "…" lost its WAL and cannot be used`, and `resharding … copied tables, and a copy cannot resume yet; abort it with WITH (abort) and start again`.
+- New errors: `replication slot "…" lost its WAL and cannot be used`, and `resharding … copied tables, and a copy cannot resume yet; abort it with WITH (abort) and start again`. Stage 3 removes the second error.
 
 ### Rules
 
@@ -506,7 +511,7 @@ A resume refuses a row in `initializing`. The stage `replication` is written onl
 - Origin: must exist. Refuse if it is missing. A new empty origin has no progress, so a replay could apply changes twice or lose them. Never reset the progress of an existing origin.
 - Validator: the lock is free, the format version is known, the config snapshot has no critical mismatch, shard counts match, the stage is `replication`, all slots and origins exist. On failure, only abort is possible.
 
-A RESHARD run that copied data needs copy LSNs as watermarks. Stage 3 stores them. Until then, only REPLICATE runs and replicate-only RESHARD runs resume.
+A RESHARD run that copied data needs copy LSNs as watermarks. Stage 3 stores them. Before Stage 3, only REPLICATE runs and replicate-only RESHARD runs resumed.
 
 ### Tests
 
@@ -516,7 +521,7 @@ A RESHARD run that copied data needs copy LSNs as watermarks. Stage 3 stores the
 |5|Resume of a running run.|Refused with the lock holder. Covered by the Rust test `admin::resharding::resume`.|
 |6|Resume after a destination row was deleted during the pause.|The deleted row does not come back, so no change is applied twice. Covered by `admin::resharding::resume`.|
 
-Unit tests on a real Postgres: a resume loads the stored slots and all origins before replication, and keeps origin progress. A missing slot or origin refuses the resume and leaves the row unchanged. Runs that copied data are refused. A check without a slot takes the stored slot.
+Unit tests on a real Postgres: a resume loads the stored slots and all origins before replication, and keeps origin progress. A missing slot or origin refuses the resume and leaves the row unchanged. A check without a slot takes the stored slot.
 
 Result: forward replication resumes after stop or crash with no duplicates.
 
@@ -551,12 +556,15 @@ Goal: COPY_DATA and RESHARD survive a stop or crash during copy and table sync. 
 ### Interface changes
 
 - No new commands.
-- The copy always uses 2PC on a multi-shard destination, independent of the client 2PC setting. The destination needs `max_prepared_transactions > 0`.
-- The resumable copy runs `PREPARE TRANSACTION` and `COMMIT PREPARED` directly. It does not register with the 2PC `Manager`. The transaction name is `__pgdog_rsh_<run>_<part>_<attempt>_<shard>`. `Manager` recovery must not touch this prefix, and the resume rules must not touch `Manager` names.
-- A single-shard destination commits each copy with synchronous commit on.
+- The copy always uses 2PC, on every destination, also with one destination shard and when client 2PC is off. Every destination shard needs `max_prepared_transactions > 0`. A copy start refuses a shard with `0`.
+- The copy runs `PREPARE TRANSACTION` and `COMMIT PREPARED` itself. It does not use the 2PC `Manager` or its WAL. The transaction name is `__pgdog_rsh_<run>_<source shard>_<table oid>_<destination shard>`. These transactions are not in `SHOW TRANSACTIONS`.
 - Copy progress is stored in the table `pgdog.resharding_copy` on each destination shard (shard marker).
-- A start command with `WITH (resume)` accepts runs stopped in copy, table sync and replication, also RESHARD runs.
-- `WITH (abort)` also rolls back the prepared transactions of the run.
+- A start command with `WITH (resume)` accepts runs stopped in copy, post-data schema sync, table sync and replication, for all commands. A run at `initializing` is still refused.
+- `WITH (abort)` also finishes the prepared transactions of the run and deletes its markers.
+- A fresh copy into a destination table that has rows is refused before any data moves.
+- New errors: `max_prepared_transactions = 0` on a destination shard; a part lost on some shards; the publication changed after the copy; destination tables with rows that the run did not copy; a prepared transaction with the run prefix that pgdog did not create.
+- Removed errors: `resharding … copied tables, and a copy cannot resume yet`; the wait for the 2PC `Manager` cleanup after a failed copy commit.
+- `[resharding] two_pc_cleanup_timeout` is no longer used by the copy.
 
 ### Table copy
 
@@ -575,8 +583,8 @@ sequenceDiagram
     Src-->>P: COPY rows of the table
     P->>D0: rows routed to shard 0
     P->>D1: rows routed to shard 1
-    P->>D0: insert marker (table, source shard N, copy LSN)
-    P->>D1: insert marker (table, source shard N, copy LSN)
+    P->>D0: insert marker (source shard N, table OID, name, copy LSN)
+    P->>D1: insert marker (source shard N, table OID, name, copy LSN)
     P->>D0: PREPARE TRANSACTION
     P->>D1: PREPARE TRANSACTION
     Note over P,D1: all shards prepared: commit decision made
@@ -587,55 +595,46 @@ sequenceDiagram
 
 Every destination shard gets the transaction and the marker, also when it gets no rows. The marker commits or rolls back with the rows. A committed marker on any shard proves that all shards prepared, because the first commit starts only after all prepares.
 
-On resume, the copy reads the markers and the prepared transactions of the run on each destination shard, and gives each part one status before any copy starts:
+If a `PREPARE TRANSACTION` fails, the copy runs `ROLLBACK PREPARED` on the shards that prepared. If a `COMMIT PREPARED` fails, the copy opens new connections and runs `COMMIT PREPARED` again on the failed shards. A failure that is left goes to the retry of the part.
+
+The resolver finishes the prepared transactions of the run. It finds them by the name prefix `__pgdog_rsh_<run>_` in `pg_prepared_xacts` of the current database on each destination shard:
 
 ```mermaid
 flowchart TD
-    PART["Part: table T from source shard N"] --> MARK{"Committed marker<br/>on any shard?"}
-    MARK -- no --> ROLL["Roll back prepared transactions of the part.<br/>Copy the part again with a new copy LSN."]
-    MARK -- yes --> PREP{"Prepared transactions<br/>left on some shards?"}
-    PREP -- yes --> COMMIT["COMMIT PREPARED on those shards.<br/>Part done."]
-    PREP -- no --> ALL{"Marker on every shard?"}
-    ALL -- yes --> DONE["Part done. Skip it.<br/>Its copy LSN is the watermark<br/>for table sync and replication."]
-    ALL -- no --> LOST["Part lost on a shard (failover).<br/>Refuse. The operator decides."]
+    GID["Prepared transaction of the run<br/>for part P on shard S"] --> MARK{"Committed marker of P<br/>on any shard?"}
+    MARK -- yes --> COMMIT["COMMIT PREPARED"]
+    MARK -- no --> ROLL["ROLLBACK PREPARED"]
 ```
 
-A part copied again gets a later copy LSN. The forward slot was created before every copy, so replication still covers every change after each part's copy LSN. pgdog never truncates a destination table: a table with rows and no done part refuses resume.
+A name with the run prefix that does not parse as `<source shard>_<table oid>_<shard>` is an error, because pgdog did not create it. SQLSTATE `42704` (already finished) is ignored.
 
-### Marking a part complete
-
-To know what is done, resume needs these facts for each part (source publication table, source shard):
-
-|Data|Where|Written when|
-|---|---|---|
-|Part key: source table schema, source table name, source shard|Shard marker row|With the commit decision|
-|Copy LSN|Same row|Same time. It is the watermark for table sync and replication, and it identifies the attempt.|
-|Commit decision|A committed marker on any shard|After all shards prepare, before the first commit|
-|Prepared transactions|`pg_prepared_xacts` on each destination shard. The name holds the run, the part and the attempt.|By Postgres, at `PREPARE TRANSACTION`|
-
-Nothing else is stored per part. Row counts and attempts are in the logs only.
-
-Resume reads these facts and gives each part one status:
+After the resolver, the copy reads the markers and gives each part one status:
 
 |Status|Facts|Action|
 |---|---|---|
-|Done|Commit decision exists, no prepared transaction left|Skip. Use its copy LSN.|
-|Committing|Commit decision exists, prepared transactions left|`COMMIT PREPARED` on the remaining shards. Then done.|
-|Not done|No commit decision. Prepared transactions may exist.|`ROLLBACK PREPARED` on all shards. Copy again.|
-|Lost|Markers on some shards, none on others, no prepared transaction|A failover lost data. Refuse.|
+|Done|A marker on every destination shard, with one copy LSN|Skip. Use its copy LSN as the watermark.|
+|Not done|No marker|Copy the part.|
+|Lost|Markers on some shards only, or different copy LSNs|A failover lost data. Refuse.|
 
-A destination table with rows and no done part for any source table that maps to it has rows from outside the run. Refuse. The check runs per source relation, as the copy does today.
+A part copied again gets a later copy LSN. The forward slot was created before every copy, so replication still covers every change after each part's copy LSN.
 
-A part is one (source publication table, source shard). Child partitions of a partitioned table are separate parts, each with its own copy LSN, also when they map to one destination parent. Its rows come only from that source shard, so each part is its own redo unit. "Complete" must never be true while a shard lacks the data.
+### Marking a part complete
 
-Each part is one transaction per destination shard. All shards get the copy, also with no rows. The commit uses 2PC:
+|Data|Where|Written when|
+|---|---|---|
+|Part key: source shard, source table OID|Shard marker row (`source_shard`, `table_oid`)|With the commit decision|
+|Table schema and name|Same row|Same time. Only for messages and for the match with the publication.|
+|Copy LSN|Same row|Same time. It is the watermark for table sync and replication.|
+|Commit decision|A committed marker on any shard|After all shards prepare, before the first commit|
+|Prepared transactions|`pg_prepared_xacts` on each destination shard. The name holds the run, the part and the destination shard.|By Postgres, at `PREPARE TRANSACTION`|
 
-1. `PREPARE TRANSACTION` on all destination shards. The transaction name identifies the run, the part and the attempt.
-2. `COMMIT PREPARED` on all shards.
+Nothing else is stored per part. Row counts and attempts are in the logs only.
+
+The part key uses the table OID, not the name. Physical replicas of a source shard have the same OIDs, so a copy from a replica gives the same key. A table that was dropped and created again gets a new OID, so its old part does not count as done. The transaction name holds only numbers, so it needs no escaping.
+
+A part is one (source publication table, source shard). Child partitions of a partitioned table are separate parts, each with its own copy LSN, also when they map to one destination parent.
 
 Postgres flushes `PREPARE TRANSACTION` and `COMMIT PREPARED` to disk, also with `synchronous_commit = off`. So a committed part is complete and durable on every shard.
-
-Each shard inserts a marker (source table, source shard, copy LSN) in its copy transaction. A committed marker on any shard proves the commit decision, because `COMMIT PREPARED` starts only after all shards prepare. No state write happens between prepare and commit, so the commit depends on the destination only.
 
 |Failure|Destination|Action|
 |---|---|---|
@@ -647,47 +646,54 @@ Each shard inserts a marker (source table, source shard, copy LSN) in its copy t
 
 Without truncate, a part that a failover lost cannot be copied again, because its rows on other shards stay. Resume can only detect the loss and refuse. The operator then decides.
 
-The table `pgdog.resharding_copy` is a new object on each shard. Exclude it from the dump and from `FOR ALL TABLES` publications.
-
-Rules:
-
-- Resolve all prepared transactions of the run with the status table before any copy starts.
-- Each attempt has a new copy LSN.
-- Prepared transactions that a crash leaves behind hold locks and the transaction horizon on the destination until resume or abort.
+The table list of the publication and `pg_dump` in schema sync exclude `pgdog.resharding_copy`, as they exclude `pgdog.resharding`. A later run can use this destination as its source.
 
 ### Approach
 
-1. Check `max_prepared_transactions` on the destination shards.
-2. Resolve the prepared transactions of the run with the rules above.
-3. Load publication tables and copy progress. After the copy stage, refuse if a table has no progress or progress exists for a removed table.
-4. Check that tables with no complete part have no rows.
-5. Copy the parts with no progress. Commit each part with 2PC and record its progress.
-6. Give the copy LSNs of all complete parts to table sync and replication.
-7. Create missing origins. Write `table_sync`. Run table sync.
-8. A run stored at `replication` skips copy and table sync. It loads the copy LSNs from the markers and starts replication. The check that refuses a run that copied data uses the stored stage, not the `replicate_only` option. The command kind must still match.
+The copy runs these steps in order. Every check that can refuse the run comes before slot creation, so a refused fresh run creates nothing.
 
-A redone part gets a later copy LSN. The forward slot is older, so replay covers every change.
+1. Load the publication tables. Check the replica identity.
+2. Create `pgdog.resharding_copy` on every destination shard. Check `max_prepared_transactions` on every destination shard.
+3. Run the resolver for all parts of the run. It runs before slot creation, because a new logical slot waits for running transactions, and a prepared transaction counts as running when the source and the destination are on one server.
+4. Read the markers and give each part its status. Refuse lost parts.
+5. Refuse if the publication changed:
+   - a copied part is no longer in the publication;
+   - the stored stage is `replication`, and a current part is not done.
+6. Refuse if a destination table has rows and no done part from any source shard. pgdog never truncates. This check also runs on fresh runs.
+7. Create the forward slots only if the run has none. A resumed run already has its slots.
+8. Write the stage `copy_tables`. Copy only the parts that are not done.
+9. Give the copy LSN of every part, done or copied now, to table sync and replication.
 
-On stop, pgdog commits or rolls back its own prepared transactions. After a crash, the next resume or abort resolves them. Abort otherwise works as in Stage 1.
+A failed part copy retries. Each retry first runs the resolver for its part and reads its marker. If the marker exists, an earlier attempt committed, and the retry ends with that copy LSN.
+
+A resume runs the whole pipeline again:
+
+- The resume runs the resolver for all parts of the run before any task starts. A prepared copy transaction holds locks on its destination table, and pre-data schema sync waits for these locks.
+- Pre-data schema sync runs again and skips existing objects.
+- The copy follows the steps above, so it skips done parts.
+- Post-data schema sync, table sync and replication run again. Table sync reaches its targets at once if it already finished.
+- At `copy_tables`, the resume loads the slots only. The origins do not exist yet or have no progress, so replication creates them again. At `replication`, the resume loads the slots and the origins, as in Stage 2.
+
+The copy and the run end:
+
+- A stop or a crash leaves the prepared transactions and the markers on the destination. The next retry, resume, abort or cleanup resolves them.
+- Abort, and a cleanup on stop with `cleanup_on_cancel true`, resolve the prepared transactions of the run and delete its markers first. On an error, they keep the slots, origins and row, so that a later abort can finish.
+- The run end (cutover, or the end of a run without replication) deletes the row, then resolves the prepared transactions and deletes the markers. A failure there only logs a warning.
 
 ### Tests
 
 |#|Scenario|Expected result|
 |---|---|---|
-|6|STOP_TASK during copy. Resume.|Complete parts not copied again. No truncate. Data check passes.|
-|7|SIGKILL during copy. Restart. Resume.|As 6. No prepared transactions remain. The source slot count does not grow.|
-|8|Pause after copy. Add a table to the publication. Resume.|Refused.|
-|13|Kill pgdog after all shards prepare, before the first `COMMIT PREPARED`. Resume.|Rolled back and copied again. Data check passes.|
-|14|Kill pgdog after shard 0 commits, before shard 1. Resume.|Shard 1 committed. Part not copied again. Data check passes.|
-|15|Kill a destination Postgres right after a part commits. Restart it. Resume.|The part is still there. Data check passes.|
+|6|STOP_TASK during copy. Resume.|Complete parts not copied again. No truncate. Data check passes. Covered by `integration/resharding/resumable_copy.sh`.|
+|7|SIGKILL during copy. Restart. Resume.|As 6. No prepared transactions remain. The source slot count does not grow. Covered by `resumable_copy.sh`.|
+|8|Pause after copy. Add a table to the publication. Resume.|Refused. Covered by `resumable_copy.sh`.|
+|13|pgdog stops after all shards prepare, before the first `COMMIT PREPARED`. Resume.|Rolled back and copied again. Covered by the Rust test `run::copy::test::resolve_rolls_back_without_committed_marker` and by `integration/copy_data/commit_sync`.|
+|14|pgdog stops after shard 0 commits, before shard 1. Resume.|Shard 1 committed. Part not copied again. Covered by `run::copy::test::resolve_commits_after_one_shard_committed` and by `integration/copy_data/commit_sync`.|
+|15|Kill a destination Postgres right after a part commits. Restart it. Resume.|The part is still there. Data check passes. Covered by `resumable_copy.sh`.|
 
-Unit tests: the resolve rule for each mix of prepared, committed and missing shards. Shard markers commit and roll back with the data.
+Rust tests on a real Postgres also cover: a lost part; a prepared transaction with the run prefix that pgdog did not create; a PREPARE failure that rolls back the prepared shards; a retry that finds the commit of an earlier attempt; a copy that skips done parts; a fresh copy into a non-empty table; a copied part that left the publication; the release of markers and prepared transactions by abort, cleanup and run end; and a resume at `copy_tables` with slots and without origins.
 
-Result: a copy crash never copies complete parts again, never truncates, leaves no prepared transactions, and RESHARD runs resume in replication.
-
-### Open questions
-
-- Schema exclusion: the publication table list and `pg_dump` exclude `pgdog.resharding`. A `FOR ALL TABLES` publication still sends its changes, and apply skips them because the table is not in its list. Stage 3 must exclude `pgdog.resharding_copy` the same way.
+Result: a copy crash never copies complete parts again, never truncates, leaves no prepared transactions after the resume, and RESHARD runs resume in copy, table sync and replication.
 
 ## Stage 4. Schema phase resume
 

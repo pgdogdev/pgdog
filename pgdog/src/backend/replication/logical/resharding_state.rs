@@ -458,6 +458,11 @@ impl ReshardingState {
             }
         };
         let (slots, origins) = futures::try_join!(self.load_slots(&record.slot_name), origins)?;
+        // make sure we finish all the prepared transactions from previous runs
+        CopyMarkers::connect(&self.destination, record.id)
+            .await?
+            .resolve(None)
+            .await?;
         store
             .resume(
                 record.id,

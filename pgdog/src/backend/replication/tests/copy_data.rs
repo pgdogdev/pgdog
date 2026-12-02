@@ -137,6 +137,73 @@ async fn count(server: &mut Server, from: &str) -> Result<i64, Box<dyn std::erro
 }
 
 #[tokio::test]
+async fn resume_finishes_prepared_copy_transactions() -> Result<(), Box<dyn std::error::Error>> {
+    let schema = "copy_resume_resolves";
+    let destination = format!("{schema}_dest");
+    let original_config = config();
+    let mut admin = test_server().await;
+    let result = async {
+        setup_replication_test(&mut admin, schema, &destination).await?;
+        let (_server, mut dest_server) = create_tables(schema, &destination, 10).await?;
+        let state = |mode| {
+            ReshardingState::builder()
+                .source(schema)
+                .destination(&destination)
+                .publication(schema)
+                .maybe_replication_slot(Some(schema.into()))
+                .mode(mode)
+                .build()
+        };
+
+        let paused = state(RunMode::Run {
+            cleanup_on_cancel: false,
+        })?;
+        open_copy_run(&paused).await?;
+        paused.sync_tables().await?;
+        let run = paused.prepare_copy().await?.run;
+        paused.create_slots(&CancellationToken::new()).await?;
+        paused.set_stage(Stage::CopyTables).await?;
+        let main = paused
+            .tables()
+            .remove(&0)
+            .and_then(|tables| tables.into_iter().find(|table| table.table.name == "main"))
+            .expect("publication holds the main table");
+        let marker = CopyMarker {
+            run,
+            part: PartKey::new(&main, 0),
+            lsn: Lsn::from_u64(0x1_0000_0028),
+        };
+        dest_server
+            .execute_checked(format!(
+                "BEGIN; INSERT INTO {schema}.main VALUES (1, 'x'); PREPARE TRANSACTION '{}'",
+                marker.gid(0)
+            ))
+            .await?;
+        paused.cancel_run().await?;
+        let before = copy_left(&mut dest_server, run).await?;
+
+        let mut resumed = state(RunMode::Resume)?;
+        resumed.check_resume(CommandKind::Reshard, None).await?;
+        open_copy_run(&resumed).await?;
+        let after = copy_left(&mut dest_server, run).await?;
+        let main_rows = count(&mut dest_server, &format!("FROM {schema}.main")).await?;
+        resumed.complete_run().await?;
+
+        Ok::<_, Box<dyn std::error::Error>>((before, after, main_rows))
+    }
+    .await;
+
+    cleanup_replication_test(&mut admin, &original_config, [schema, &destination]).await?;
+
+    let (before, after, main_rows) = result?;
+    assert_eq!(before, (0, 1), "the pause keeps the prepared transaction");
+    assert_eq!(after, (0, 0), "the resume finishes it before any task runs");
+    assert_eq!(main_rows, 0, "a part without a marker rolls back");
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()
 -> Result<(), Box<dyn std::error::Error>> {
     let schema = "copy_data_table_error";
