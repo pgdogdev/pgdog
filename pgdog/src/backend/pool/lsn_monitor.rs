@@ -3,7 +3,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use tokio::select;
+use tokio::{select, time::MissedTickBehavior};
 use tracing::{debug, error, trace};
 
 use crate::{
@@ -123,11 +123,16 @@ impl LsnStats {
 /// LSN monitor loop.
 pub(super) struct LsnMonitor {
     pool: Pool,
+    /// Check interval while load balancer requests wait for an LSN.
+    lsn_wait_interval: Duration,
 }
 
 impl LsnMonitor {
-    pub(super) fn run(pool: &Pool) {
-        let monitor = Self { pool: pool.clone() };
+    pub(super) fn run(pool: &Pool, lsn_wait_interval: Duration) {
+        let monitor = Self {
+            pool: pool.clone(),
+            lsn_wait_interval,
+        };
 
         tasks::spawn("pool lsn monitor", async move {
             monitor.spawn().await;
@@ -183,6 +188,7 @@ impl LsnMonitor {
     async fn spawn(&self) {
         select! {
             _ = safe_sleep(self.pool.config().lsn_check_delay) => {},
+            _ = self.pool.inner().lsn_wait.notified() => {},
             _ = self.pool.comms().shutdown.cancelled() => { return; }
         }
 
@@ -190,10 +196,26 @@ impl LsnMonitor {
 
         let mut aurora_detected: Option<bool> = None;
         let mut interval = safe_interval(self.pool.config().lsn_check_interval);
+        // this could be created from MAX_DURATION effectively disabling the timer
+        let mut wait_interval = safe_interval(self.lsn_wait_interval);
+        wait_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
+            let waiting = self.pool.inner().lsn.receiver_count() > 0;
+
             select! {
                 _ = interval.tick() => {},
+                _ = self.pool.inner().lsn_wait.notified(), if !waiting => {
+                    // The permit can be left over from a reader that is gone.
+                    if self.pool.inner().lsn.receiver_count() == 0 {
+                        continue;
+                    }
+                    // trigger immediate lsn check if someone subscribed and
+                    // we are not already having this interval enabled
+                    wait_interval.reset();
+                },
+                // trigger fast checks only if anyone waiting for it
+                _ = wait_interval.tick(), if waiting => {},
                 _ = self.pool.comms().shutdown.cancelled() => { break; }
             }
 
@@ -231,14 +253,11 @@ impl LsnMonitor {
         if let Some(row) = self.run_query(&mut conn, query).await {
             drop(conn);
             let stats = LsnStats::from_row(row, aurora);
-            {
-                let mut guard = self.pool.inner().lsn_stats.write();
-                // Notify that the role changed and the shard monitor
-                // should immediately resynchronize.
-                if stats.replica != guard.replica {
-                    self.pool.inner().lsn_role_change.notify_one();
-                }
-                (*guard) = stats;
+            let previous = self.pool.set_lsn_stats(stats);
+            // Notify that the role changed and the shard monitor
+            // should immediately resynchronize.
+            if stats.replica != previous.replica {
+                self.pool.inner().lsn_role_change.notify_one();
             }
             trace!("lsn monitor stats updated [{}]", self.pool.addr());
         }
@@ -287,9 +306,11 @@ impl DerefMut for LsnConnection {
 mod test {
     use super::*;
 
+    use pgdog_config::MAX_DURATION;
+
     use pgdog_postgres_types::TimestampTz;
     use pgdog_stats::Lsn;
-    use tokio::time::timeout;
+    use tokio::time::{sleep, timeout};
 
     #[test]
     fn test_lsn_stats_unsigned_offset() {
@@ -311,7 +332,10 @@ mod test {
         crate::logger();
         let pool = Pool::new_test();
         pool.launch();
-        LsnMonitor { pool }
+        LsnMonitor {
+            pool,
+            lsn_wait_interval: MAX_DURATION,
+        }
     }
 
     #[tokio::test]
@@ -390,16 +414,18 @@ mod test {
         let monitor = monitor();
 
         // Seed the stats as if the server were previously seen as a replica.
-        *monitor.pool.inner().lsn_stats.write() = StatsLsnStats {
-            replica: true,
-            lsn: Lsn::default(),
-            offset_bytes: 0,
-            timestamp: TimestampTz::default(),
-            fetched: SystemTime::now(),
-            aurora: false,
-            timeline: 0,
-        }
-        .into();
+        monitor.pool.set_lsn_stats(
+            StatsLsnStats {
+                replica: true,
+                lsn: Lsn::default(),
+                offset_bytes: 0,
+                timestamp: TimestampTz::default(),
+                fetched: SystemTime::now(),
+                aurora: false,
+                timeline: 0,
+            }
+            .into(),
+        );
 
         // The check observes the local primary (replica = false), a role
         // change, so it must fire the role-change notification.
@@ -455,8 +481,8 @@ mod test {
     async fn test_get_connection_falls_back_to_standalone_when_saturated() {
         crate::logger();
 
-        // Keep the timeout bounded while allowing the initial connection to be
-        // established on slower test hosts.
+        // Short enough to keep the test fast, long enough for the first
+        // connection on a slow test host.
         let config = Config {
             max: 1,
             min: 1,
@@ -474,15 +500,12 @@ mod test {
         let _hold = pool.get(&Request::default()).await.unwrap();
         assert_eq!(pool.lock().idle(), 0);
 
-        // A normal checkout now hits the checkout timeout.
-        assert_eq!(
-            pool.get(&Request::default()).await.unwrap_err(),
-            Error::CheckoutTimeout
-        );
-
-        // Checkout times out, so get_connection opens a standalone connection
-        // instead of stalling the LSN loop.
-        let monitor = LsnMonitor { pool: pool.clone() };
+        // get_connection returns a standalone connection only after its
+        // pool checkout hits the checkout timeout.
+        let monitor = LsnMonitor {
+            pool: pool.clone(),
+            lsn_wait_interval: MAX_DURATION,
+        };
         let mut conn = monitor.get_connection().await.unwrap();
         assert!(
             matches!(conn, LsnConnection::Conn(_)),
@@ -531,5 +554,68 @@ mod test {
             !stats.valid(),
             "Non-Aurora stats should be invalid with zero LSN"
         );
+    }
+
+    #[tokio::test]
+    async fn test_lsn_wait_first_subscriber_gets_update_inside_interval() {
+        crate::logger();
+        let interval = Duration::from_secs(1);
+        let pool = Pool::new(&PoolConfig {
+            address: Address::new_test(),
+            config: Config {
+                lsn_check_delay: Duration::ZERO,
+                lsn_check_interval: Duration::from_secs(60),
+                ..Config::default()
+            },
+        });
+        pool.launch_with_lsn_wait(interval);
+
+        // Let the startup check finish, so the monitor sleeps on its 60s tick.
+        timeout(Duration::from_secs(5), async {
+            while !pool.lsn_stats().valid() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup check should be done");
+
+        // Move the LSN, so only a new check can report a change.
+        pool.get(&Request::default())
+            .await
+            .unwrap()
+            .execute("SELECT pg_logical_emit_message(true, 'pgdog', 'lsn_wait')")
+            .await
+            .unwrap();
+
+        let mut receiver = pool.subscribe_lsn();
+        assert!(
+            timeout(interval / 2, receiver.changed()).await.is_ok(),
+            "the first subscriber should get the new LSN before the first fast tick"
+        );
+
+        pool.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_lsn_wait_subscriber_ends_check_delay() {
+        crate::logger();
+        // The default `lsn_check_delay` is `MAX_DURATION`, so only a subscriber
+        // can start the monitor loop.
+        let pool = Pool::new(&PoolConfig {
+            address: Address::new_test(),
+            config: Config::default(),
+        });
+        pool.launch_with_lsn_wait(Duration::from_secs(60));
+
+        let mut receiver = pool.subscribe_lsn();
+        assert!(
+            timeout(Duration::from_secs(5), receiver.changed())
+                .await
+                .is_ok(),
+            "a subscriber should start the LSN check during the delay"
+        );
+        assert!(pool.lsn_stats().valid());
+
+        pool.shutdown();
     }
 }

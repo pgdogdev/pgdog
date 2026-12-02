@@ -1205,8 +1205,15 @@ const LABEL: &str = "reporting";
 const OTHER_LABEL: &str = "analytics";
 const REQUEST_LSN: u64 = 200;
 
+const LSN_WAIT_DISABLED: LsnWait = LsnWait {
+    enabled: None,
+    timeout: None,
+    interval: None,
+};
+
 const LSN_FALLBACK_ERROR: LoadBalancerConfig = LoadBalancerConfig {
     lsn_fallback: Some(LsnFallback::Error),
+    lsn_wait: LSN_WAIT_DISABLED,
 };
 
 #[derive(Clone, Copy)]
@@ -1227,7 +1234,10 @@ const READ: Request = Request {
     read_only: false,
     lsn: false,
     label: false,
-    config: LoadBalancerConfig { lsn_fallback: None },
+    config: LoadBalancerConfig {
+        lsn_fallback: None,
+        lsn_wait: LSN_WAIT_DISABLED,
+    },
 };
 const READ_ONLY: Request = Request {
     read_only: true,
@@ -1374,8 +1384,8 @@ fn sorted(mut names: Vec<&'static str>) -> Vec<&'static str> {
     names
 }
 
-#[test]
-fn test_select_cases() {
+#[tokio::test]
+async fn test_select_cases() {
     let mut failures = vec![];
 
     for case in CASES {
@@ -1401,7 +1411,7 @@ fn test_select_cases() {
                 ..Default::default()
             };
 
-            let actual = match lb.select(&request) {
+            let actual = match lb.select(&request).await {
                 Ok(selected) => Outcome::Candidates(names(&lb, case.targets, &selected)),
                 Err(err) => Outcome::Error(err),
             };

@@ -98,7 +98,7 @@ mod test {
             ..Default::default()
         }
         .into();
-        *pools[index].inner().lsn_stats.write() = stats;
+        pools[index].set_lsn_stats(stats);
     }
 
     #[test]

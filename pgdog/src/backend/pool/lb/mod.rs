@@ -9,6 +9,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use futures::stream::{FuturesUnordered, StreamExt};
+use pgdog_config::MAX_DURATION;
 use rand::seq::SliceRandom;
 use smallvec::SmallVec;
 use tokio::sync::watch;
@@ -316,7 +318,17 @@ impl LoadBalancer {
 
     /// Launch replica pools and start the monitor.
     pub(crate) fn launch(&self) {
-        self.targets.iter().for_each(|target| target.pool.launch());
+        let lsn_wait = self.config.lsn_wait;
+        let lsn_wait_interval = if lsn_wait.enabled() {
+            lsn_wait.interval()
+        } else {
+            // this will disable the fast lsn checks instead
+            MAX_DURATION
+        };
+
+        self.targets
+            .iter()
+            .for_each(|target| target.pool.launch_with_lsn_wait(lsn_wait_interval));
         Monitor::spawn(self);
     }
 
@@ -366,7 +378,7 @@ impl LoadBalancer {
                     from.role_detected.load(Ordering::Acquire),
                     Ordering::Release,
                 );
-                *to.pool.inner().lsn_stats.write() = from.pool.lsn_stats();
+                to.pool.set_lsn_stats(from.pool.lsn_stats());
                 to.ban.carry_manual_ban(&from.ban);
             }
         }
@@ -450,7 +462,7 @@ impl LoadBalancer {
     }
 
     /// Choose the read candidates for a request, before ban checks and strategy ordering.
-    fn select(&self, request: &LbRequest<'_>) -> Result<Targets<'_>, Error> {
+    async fn select(&self, request: &LbRequest<'_>) -> Result<Targets<'_>, Error> {
         let mut candidates: Targets = self
             .targets
             .iter()
@@ -474,6 +486,15 @@ impl LoadBalancer {
         let mut behind_lsn = false;
         if let Some(lsn) = request.lsn {
             let replicas_before_lsn_filter = has_replica(&candidates);
+            if replicas_before_lsn_filter
+                && self.config.lsn_wait.enabled()
+                && !candidates
+                    .iter()
+                    .any(|target| target.role() == Role::Replica && target.reached_lsn(lsn))
+            {
+                Box::pin(self.wait_lsn(&candidates, lsn)).await?;
+            }
+
             candidates.retain(|target| target.role() == Role::Primary || target.reached_lsn(lsn));
             behind_lsn = replicas_before_lsn_filter && !has_replica(&candidates);
         }
@@ -499,11 +520,32 @@ impl LoadBalancer {
         Ok(candidates)
     }
 
+    /// Wait until a replica in `candidates` reaches `lsn`, or the `lsn_wait` timeout passes.
+    ///
+    /// Returns [`Error::Offline`] if the load balancer shuts down, so the caller can reload its cluster.
+    async fn wait_lsn(&self, candidates: &[&Target], lsn: u64) -> Result<(), Error> {
+        let mut reached: FuturesUnordered<_> = candidates
+            .iter()
+            .filter(|target| target.role() == Role::Replica && !target.pool.lsn_stats().aurora)
+            .map(|target| {
+                let mut receiver = target.pool.subscribe_lsn();
+                async move {
+                    let _ = receiver.wait_for(|replica_lsn| *replica_lsn >= lsn).await;
+                }
+            })
+            .collect();
+
+        tokio::select! {
+            _ = safe_timeout(self.config.lsn_wait.timeout(), reached.next()) => Ok(()),
+            _ = self.maintenance.cancelled() => Err(Error::Offline),
+        }
+    }
+
     /// Check out a read connection using the configured load balancing strategy.
     async fn get_internal(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
         use LoadBalancingStrategy::*;
 
-        let candidates = self.select(request)?;
+        let candidates = self.select(request).await?;
 
         // Let labeled requests use banned targets when no unbanned replica remains.
         let ignore_ban = request.label.is_some() && !has_unbanned_replica(&candidates);

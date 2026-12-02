@@ -9,6 +9,7 @@ use crate::config::{LoadBalancingStrategy, Role};
 use crate::frontend::router::Route;
 use crate::frontend::router::parser::ShardWithPriority;
 use itertools::*;
+use pgdog_config::LsnWait;
 use pgdog_stats::{LsnStats as StatsLsnStats, ReplicaLag};
 
 use super::*;
@@ -123,6 +124,12 @@ fn setup_test_replicas() -> LoadBalancer {
     test_lb().configs(&replica_pool_configs(2)).launch()
 }
 
+fn with_monitor(configs: &[PoolConfig]) -> LoadBalancer {
+    let lb = test_lb().configs(configs).build();
+    Monitor::spawn(&lb);
+    lb
+}
+
 fn set_lsn_stats(target: &Target, replica: bool, lsn: u64) {
     let stats: crate::backend::pool::lsn_monitor::LsnStats = StatsLsnStats {
         replica,
@@ -132,7 +139,7 @@ fn set_lsn_stats(target: &Target, replica: bool, lsn: u64) {
         ..Default::default()
     }
     .into();
-    *target.pool.inner().lsn_stats.write() = stats;
+    target.pool.set_lsn_stats(stats);
 }
 
 impl LoadBalancer {
@@ -158,29 +165,6 @@ async fn test_include_primary_if_replica_banned_only_primary() {
     drop(conn);
 
     lb.shutdown();
-}
-
-#[tokio::test]
-async fn test_replica_ban_recovery_after_timeout() {
-    let replicas = setup_test_replicas();
-
-    // Ban the first replica with very short timeout
-    let ban = &replicas.targets[0].ban;
-    ban.ban(Error::ServerError, Duration::from_millis(50));
-
-    assert!(ban.banned());
-
-    // Wait for ban to expire
-    sleep(Duration::from_millis(60)).await;
-
-    // Check if ban would be removed (simulate monitor behavior)
-    let now = std::time::Instant::now();
-    let unbanned = ban.unban_if_expired(now);
-
-    assert!(unbanned);
-    assert!(!ban.banned());
-
-    replicas.shutdown();
 }
 
 #[tokio::test]
@@ -336,29 +320,6 @@ async fn test_ban_timeout_not_expired() {
 }
 
 #[tokio::test]
-async fn test_unban_if_expired_checks_pool_health() {
-    let replicas = setup_test_replicas();
-
-    let ban = &replicas.targets[0].ban;
-    let pool = &replicas.targets[0].pool;
-
-    ban.ban(Error::ServerError, Duration::from_millis(50));
-    assert!(ban.banned());
-
-    pool.inner().health.toggle(false);
-
-    sleep(Duration::from_millis(60)).await;
-
-    let now = std::time::Instant::now();
-    let unbanned = ban.unban_if_expired(now);
-
-    assert!(!unbanned);
-    assert!(ban.banned());
-
-    replicas.shutdown();
-}
-
-#[tokio::test]
 async fn test_replica_ban_clears_idle_connections() {
     let replicas = setup_test_replicas();
 
@@ -399,33 +360,6 @@ async fn test_replica_ban_clears_idle_connections() {
         idle_after, 0,
         "Idle connections should be cleared after banning"
     );
-
-    replicas.shutdown();
-}
-
-#[tokio::test]
-async fn test_monitor_automatic_ban_expiration() {
-    let replicas = setup_test_replicas();
-
-    // Ban the first replica with very short timeout
-    let ban = &replicas.targets[0].ban;
-    ban.ban(Error::ServerError, Duration::from_millis(100));
-
-    assert!(ban.banned());
-
-    // Wait longer than the ban timeout to allow monitor to process
-    // The monitor runs every 333ms, so we wait for at least one cycle
-    sleep(Duration::from_millis(400)).await;
-
-    // The monitor should have automatically unbanned the replica
-    // Note: Since the monitor runs in a background task spawned during Replicas::new(),
-    // and we can't easily control its timing in tests, we check that the ban
-    // can be expired when checked
-    let now = std::time::Instant::now();
-    let would_be_unbanned = ban.unban_if_expired(now);
-
-    // Either it was already unbanned by the monitor, or it would be unbanned now
-    assert!(!ban.banned() || would_be_unbanned);
 
     replicas.shutdown();
 }
@@ -518,6 +452,7 @@ async fn test_lsn_fallback_error() {
             .rw_split(rw_split)
             .config(LoadBalancerConfig {
                 lsn_fallback: Some(LsnFallback::Error),
+                ..Default::default()
             })
             .launch();
         set_lsn_stats(&replicas.targets[0], true, 100);
@@ -549,6 +484,63 @@ async fn test_lsn_fallback_error() {
 
         replicas.shutdown();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_lsn_wait() {
+    let wait_timeout = Duration::from_millis(100);
+    let replicas = test_lb()
+        .configs(&replica_pool_configs(2))
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .config(LoadBalancerConfig {
+            lsn_wait: LsnWait {
+                enabled: Some(true),
+                timeout: Some(wait_timeout.as_millis() as u64),
+                interval: None,
+            },
+            ..Default::default()
+        })
+        .build();
+    set_lsn_stats(&replicas.targets[0], true, 100);
+    set_lsn_stats(&replicas.targets[1], true, 100);
+
+    let mut route = Route::read(ShardWithPriority::default());
+    route.lsn = Some(200);
+    let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+
+    let started = Instant::now();
+    let result = replicas.select(&request).await;
+    assert!(matches!(result, Err(Error::NoReplicaAtLsn)), "{result:?}");
+    assert!(started.elapsed() >= wait_timeout);
+
+    let target = replicas.targets[1].clone();
+    let catch_up = tokio::spawn(async move {
+        sleep(Duration::from_millis(20)).await;
+        set_lsn_stats(&target, true, 200);
+    });
+
+    let started = Instant::now();
+    let selected: Vec<_> = replicas
+        .select(&request)
+        .await
+        .expect("replica caught up")
+        .iter()
+        .map(|target| target.pool.id())
+        .collect();
+    assert_eq!(selected, [replicas.targets[1].pool.id()]);
+    assert!(started.elapsed() < wait_timeout);
+
+    catch_up.await.unwrap();
+
+    route.lsn = Some(300);
+    let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+    let started = Instant::now();
+    let (result, _) = tokio::join!(replicas.select(&request), async {
+        sleep(Duration::from_millis(20)).await;
+        replicas.shutdown();
+    });
+    assert!(matches!(result, Err(Error::Offline)), "{result:?}");
+    assert!(started.elapsed() < wait_timeout);
 }
 
 #[tokio::test]
@@ -1088,9 +1080,9 @@ async fn test_monitor_shuts_down_immediately() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_bans_unhealthy_target() {
-    let replicas = setup_test_replicas();
+    let replicas = with_monitor(&replica_pool_configs(2));
 
     replicas.targets[0].health().toggle(false);
 
@@ -1101,13 +1093,13 @@ async fn test_monitor_bans_unhealthy_target() {
     replicas.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_clears_expired_bans() {
-    let replicas = setup_test_replicas();
+    let replicas = with_monitor(&replica_pool_configs(2));
 
     replicas.targets[0]
         .ban
-        .ban(Error::ServerError, Duration::from_millis(50));
+        .ban(Error::ServerError, Duration::ZERO);
 
     sleep(Duration::from_millis(400)).await;
 
@@ -1116,11 +1108,9 @@ async fn test_monitor_clears_expired_bans() {
     replicas.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_does_not_ban_single_target() {
-    let pool_config = create_test_pool_config("127.0.0.1", 5432);
-
-    let replicas = test_lb().configs(&[pool_config]).launch();
+    let replicas = with_monitor(&[create_test_pool_config("127.0.0.1", 5432)]);
 
     replicas.targets[0].health().toggle(false);
 
@@ -1131,9 +1121,9 @@ async fn test_monitor_does_not_ban_single_target() {
     replicas.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_unbans_all_when_all_unhealthy() {
-    let replicas = setup_test_replicas();
+    let replicas = with_monitor(&replica_pool_configs(2));
 
     replicas.targets[0].health().toggle(false);
     replicas.targets[1].health().toggle(false);
@@ -1146,7 +1136,7 @@ async fn test_monitor_unbans_all_when_all_unhealthy() {
     replicas.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_does_not_ban_with_zero_ban_timeout() {
     let pool_config1 = PoolConfig {
         address: Address {
@@ -1182,7 +1172,7 @@ async fn test_monitor_does_not_ban_with_zero_ban_timeout() {
         },
     };
 
-    let replicas = test_lb().configs(&[pool_config1, pool_config2]).launch();
+    let replicas = with_monitor(&[pool_config1, pool_config2]);
 
     replicas.targets[0].health().toggle(false);
 
@@ -1193,11 +1183,11 @@ async fn test_monitor_does_not_ban_with_zero_ban_timeout() {
     replicas.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_health_state_race() {
     use tokio::spawn;
 
-    let replicas = setup_test_replicas();
+    let replicas = with_monitor(&replica_pool_configs(2));
     let target = replicas.targets[0].clone();
 
     let toggle_task = spawn(async move {

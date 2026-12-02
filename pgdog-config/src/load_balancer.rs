@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use derive_more::Display;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,52 @@ pub enum LsnFallback {
     Error,
 }
 
+/// Hold reads in the load balancer until a replica reaches the LSN from their `pgdog_lsn` comment.
+#[derive(
+    Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[schemars(deny_unknown_fields)]
+pub struct LsnWait {
+    /// Wait for a replica to reach the LSN before `lsn_fallback` applies.
+    ///
+    /// _Default:_ `false`
+    pub enabled: Option<bool>,
+
+    /// How long a read waits for a replica to reach the LSN, in milliseconds.
+    ///
+    /// _Default:_ `1000`
+    pub timeout: Option<u64>,
+
+    /// How often the LSN monitor checks a replica while reads wait for it, in milliseconds.
+    ///
+    /// _Default:_ `10`
+    pub interval: Option<u64>,
+}
+
+impl LsnWait {
+    /// Merge settings together
+    pub fn or(&self, fallback: &Self) -> Self {
+        Self {
+            enabled: self.enabled.or(fallback.enabled),
+            timeout: self.timeout.or(fallback.timeout),
+            interval: self.interval.or(fallback.interval),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or_default()
+    }
+
+    pub fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout.unwrap_or(1_000))
+    }
+
+    pub fn interval(&self) -> Duration {
+        Duration::from_millis(self.interval.unwrap_or(10))
+    }
+}
+
 /// Load balancer settings.
 #[derive(
     Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, JsonSchema,
@@ -38,6 +86,10 @@ pub struct LoadBalancer {
     ///
     /// _Default:_ `primary`
     pub lsn_fallback: Option<LsnFallback>,
+
+    /// Hold reads until a replica reaches the LSN from their `pgdog_lsn` comment.
+    #[serde(default)]
+    pub lsn_wait: LsnWait,
 }
 
 impl LoadBalancer {
@@ -45,6 +97,7 @@ impl LoadBalancer {
     pub fn or(&self, fallback: &Self) -> Self {
         Self {
             lsn_fallback: self.lsn_fallback.or(fallback.lsn_fallback),
+            lsn_wait: self.lsn_wait.or(&fallback.lsn_wait),
         }
     }
 
@@ -155,7 +208,10 @@ lsn_fallbak = "error"
             name: "app".into(),
             database: "prod".into(),
             password: Some("secret".into()),
-            load_balancer: LoadBalancer { lsn_fallback: user },
+            load_balancer: LoadBalancer {
+                lsn_fallback: user,
+                ..Default::default()
+            },
             ..Default::default()
         });
         config
@@ -180,5 +236,42 @@ lsn_fallbak = "error"
                 "lsn_checks={lsn_checks} section={section:?} user={user:?}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_lsn_wait_user_override_merges_fields() {
+        let config = parse_toml::<Config>(
+            r#"
+[general]
+lsn_check_delay = 0
+
+[load_balancer.lsn_wait]
+enabled = true
+interval = 20
+"#,
+        )
+        .unwrap();
+        assert!(config.unknown_fields.is_empty());
+
+        let users = parse_toml::<Users>(
+            r#"
+[[users]]
+name = "app"
+database = "prod"
+
+[users.load_balancer.lsn_wait]
+timeout = 300
+"#,
+        )
+        .unwrap();
+        assert!(users.unknown_fields.is_empty());
+
+        let lsn_wait = users.value.users[0]
+            .load_balancer
+            .or(&config.value.load_balancer)
+            .lsn_wait;
+        assert!(lsn_wait.enabled());
+        assert_eq!(lsn_wait.timeout(), Duration::from_millis(300));
+        assert_eq!(lsn_wait.interval(), Duration::from_millis(20));
     }
 }

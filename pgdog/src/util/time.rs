@@ -140,11 +140,13 @@ pub(crate) async fn safe_sleep(duration: Duration) {
 
 /// [`tokio::time::interval`] that is disabled instead of arming a timer
 /// outside [`MAX_DURATION`], or panicking on a zero period.
+///
+/// [`MAX_DURATION`] means "disabled", so only a zero period is reported.
 #[track_caller]
 pub(crate) fn safe_interval(period: Duration) -> SafeInterval {
-    match armable(Some(period)).filter(|period| !period.is_zero()) {
-        Some(period) => SafeInterval(Some(tokio::time::interval(period))),
-        None => {
+    match armable(Some(period)) {
+        Some(period) if !period.is_zero() => SafeInterval(Some(tokio::time::interval(period))),
+        Some(_) => {
             warn!(
                 "{} is not a usable tick interval, timer disabled [{}]",
                 human_duration(period),
@@ -152,6 +154,7 @@ pub(crate) fn safe_interval(period: Duration) -> SafeInterval {
             );
             SafeInterval(None)
         }
+        None => SafeInterval(None),
     }
 }
 
@@ -174,6 +177,13 @@ impl SafeInterval {
     pub(crate) fn set_missed_tick_behavior(&mut self, behavior: tokio::time::MissedTickBehavior) {
         if let Some(interval) = self.0.as_mut() {
             interval.set_missed_tick_behavior(behavior);
+        }
+    }
+
+    /// Move the next tick one period from now.
+    pub(crate) fn reset(&mut self) {
+        if let Some(interval) = self.0.as_mut() {
+            interval.reset();
         }
     }
 }
