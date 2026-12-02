@@ -358,7 +358,7 @@ impl QueryParser {
             debug!("running multi-tenant check");
 
             MultiTenantCheck::new(
-                context.router_context.cluster.user(),
+                context.router_context.cluster.user_name(),
                 multi_tenant,
                 context.router_context.cluster.schema(),
                 stmt,
@@ -627,7 +627,7 @@ impl QueryParser {
             .and_then(|table| {
                 context.router_context.schema.table(
                     table,
-                    context.router_context.cluster.user(),
+                    context.router_context.cluster.user_name(),
                     context.router_context.parameter_hints.search_path,
                 )
             });
@@ -660,7 +660,7 @@ impl QueryParser {
         }
 
         let db_schema = context.router_context.schema;
-        let user = context.router_context.cluster.user();
+        let user = context.router_context.cluster.user_name();
         let search_path = context.router_context.parameter_hints.search_path;
 
         let Some(relation) = db_schema.table(table, user, search_path) else {
@@ -688,7 +688,7 @@ impl QueryParser {
     ) -> Result<Command, Error> {
         let schema_lookup = SchemaLookupContext {
             db_schema: context.router_context.schema,
-            user: context.router_context.cluster.user(),
+            user: context.router_context.cluster.user_name(),
             search_path: context.router_context.parameter_hints.search_path,
         };
 
@@ -710,7 +710,7 @@ impl QueryParser {
 
         let is_sharded = parser.is_sharded(
             context.router_context.schema,
-            context.router_context.cluster.user(),
+            context.router_context.cluster.user_name(),
             context.router_context.parameter_hints.search_path,
         );
         let shard = parser.shard()?;

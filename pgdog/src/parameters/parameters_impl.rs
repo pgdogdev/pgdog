@@ -97,6 +97,15 @@ impl Parameters {
             .unwrap_or(default)
     }
 
+    /// Get the startup user and database. The user defaults to `postgres`,
+    /// and the database defaults to the user.
+    pub(crate) fn user_database(&self) -> (&str, &str) {
+        let user = self.get_default("user", "postgres");
+        let database = self.get_default("database", user);
+
+        (user, database)
+    }
+
     /// The client's value for a parameter that pgdog syncs to the server.
     pub(crate) fn tracked_value(&self, name: &str) -> Option<&ParameterValue> {
         if is_untracked(name) {
@@ -173,6 +182,12 @@ impl Parameters {
         self.parameters
             .retain(|name, _| is_session_identity(name.as_str()));
         self.update_derived();
+    }
+
+    /// This role will be set on the server connection
+    /// with SET ROLE.
+    pub(crate) fn set_role(&mut self, value: &str) {
+        self.insert("role", value);
     }
 
     /// Copy parameters from other into self, recomputing the hash.

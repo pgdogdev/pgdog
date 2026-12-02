@@ -1,12 +1,13 @@
 //! A collection of replicas and a primary.
 
 use futures::future::try_join_all;
+use getset::{CloneGetters, CopyGetters, Getters};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use pgdog_config::AuthType;
 use pgdog_config::{
     LoadSchema, PreparedStatementsLevel, QueryParser, QueryParserLevel, Rewrite, RewriteMode,
-    users::PasswordKind,
+    users::PasswordKind, virtual_users::VirtualUser,
 };
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -35,271 +36,104 @@ use super::{
 use crate::config::LoadBalancingStrategy;
 use launch::Readiness;
 
-pub(crate) mod launch;
-pub(crate) mod schema_loader;
+mod config;
+mod launch;
+mod pool_config;
+mod schema_loader;
+mod shard_config;
+mod sharding_schema;
 
+pub(crate) use config::ClusterConfig;
+pub(crate) use pool_config::PoolConfig;
 pub(crate) use schema_loader::SchemaLoader;
-
-#[derive(Clone, Debug, Default)]
-/// Database configuration.
-pub(crate) struct PoolConfig {
-    /// Database address.
-    pub(crate) address: Address,
-    /// Pool settings.
-    pub(crate) config: Config,
-}
+pub(crate) use shard_config::ClusterShardConfig;
+pub(crate) use sharding_schema::ShardingSchema;
 
 /// A collection of sharded replicas and primaries
 /// belonging to the same database cluster.
 /// Mapped to a singular `User`, see "databases: HashMap<User, Cluster>" in backend/databases.rs
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, CloneGetters, CopyGetters, Getters)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Cluster {
+    #[getset(get_clone = "pub(crate)")]
     identifier: Arc<DatabaseUser>,
+    #[getset(get = "pub(crate)")]
     shards: Vec<Shard>,
     passwords: Vec<PasswordKind>,
+    /// Get pooler mode.
+    #[getset(get_copy = "pub(crate)")]
     pooler_mode: PoolerMode,
+    /// Get all data required for sharding.
+    #[getset(get = "pub(crate)")]
     sharding_schema: ShardingSchema,
+    /// Multi-tenant config.
+    #[getset(get = "pub(crate)")]
     multi_tenant: Option<MultiTenant>,
-    rw_strategy: ReadWriteStrategy,
+    #[getset(get = "pub(crate)")]
+    read_write_strategy: ReadWriteStrategy,
     rw_split: ReadWriteSplit,
+    /// This database/user pair is responsible for schema management.
+    #[getset(get_copy = "pub(crate)")]
     schema_admin: bool,
+    #[getset(get_clone = "pub(crate)")]
     stats: Arc<Mutex<ClusterMetrics>>,
+    /// Cross-shard queries disabled for this cluster.
+    #[getset(get_copy = "pub(crate)")]
     cross_shard_disabled: bool,
+    /// Two-phase commit enabled.
+    #[getset(get_copy = "pub(crate)")]
     two_phase_commit: bool,
     two_phase_commit_auto: bool,
     readiness: Arc<Readiness>,
+    #[getset(get = "pub(crate)")]
     prepared_statements: PreparedStatementsLevel,
+    #[getset(get_copy = "pub(crate)")]
     dry_run: bool,
+    #[getset(get_copy = "pub(crate)")]
     expanded_explain: bool,
+    #[getset(get_copy = "pub(crate)")]
     query_parser: QueryParserLevel,
+    #[getset(get = "pub(crate)")]
     client_connection_recovery: ConnectionRecovery,
     reload_schema_on_ddl: bool,
     load_schema: LoadSchema,
+    /// How many parallel COPY commands can we run to re-shard this cluster.
+    #[getset(get_copy = "pub(crate)")]
     resharding_parallel_copies: usize,
+    /// Maximum retries for a per-table copy during resharding.
+    #[getset(get_copy = "pub(crate)")]
     resharding_copy_retry_max_attempts: usize,
+    /// Base delay between table copy retry attempts. Doubles each attempt, capped at 32×.
+    #[getset(get = "pub(crate)")]
     resharding_copy_retry_min_delay: Duration,
+    /// Maximum consecutive replication-subscriber errors before the error is propagated.
+    /// `0` means retry indefinitely.
+    #[getset(get_copy = "pub(crate)")]
     resharding_replication_retry_max_attempts: usize,
+    /// Base delay between replication-subscriber retry attempts.
+    #[getset(get_copy = "pub(crate)")]
     resharding_replication_retry_min_delay: Duration,
+    /// How long a sharding key lookup query can run before the statement waiting on it fails.
+    #[getset(get_copy = "pub(crate)")]
     sharding_lookup_timeout: Duration,
     regex_parser: RegexParser,
+    #[getset(get = "pub(crate)")]
     identity: Option<String>,
+    /// This user must present a client TLS certificate when connecting over TLS.
+    #[getset(get_copy = "pub(crate)")]
     tls_client_certificate_required: bool,
     #[debug(skip)]
     schema_loader: Box<dyn SchemaLoader>,
     canonical_oids: Option<Arc<CanonicalOids>>,
     read_only: bool,
     failover_signal: ClusterFailoverSignalWatcher,
+    #[getset(get_clone = "pub(crate)")]
     cancellation_token: CancellationToken,
+    /// Get auth algorithm used by clients to connect.
+    #[getset(get = "pub(crate)")]
     auth_type: AuthType,
-}
-
-/// Bare test clusters carry the same defaults the config would apply,
-/// so settings like the lookup timeout come from `pgdog-config` in
-/// tests too, not from a zeroed field.
-#[cfg(test)]
-impl Default for Cluster {
-    fn default() -> Self {
-        use pgdog_config::General;
-
-        Self {
-            identifier: Default::default(),
-            shards: Default::default(),
-            passwords: Default::default(),
-            pooler_mode: Default::default(),
-            sharding_schema: Default::default(),
-            multi_tenant: Default::default(),
-            rw_strategy: Default::default(),
-            rw_split: Default::default(),
-            schema_admin: Default::default(),
-            stats: Default::default(),
-            cross_shard_disabled: Default::default(),
-            two_phase_commit: Default::default(),
-            two_phase_commit_auto: Default::default(),
-            readiness: Default::default(),
-            prepared_statements: Default::default(),
-            dry_run: Default::default(),
-            expanded_explain: Default::default(),
-            query_parser: Default::default(),
-            client_connection_recovery: Default::default(),
-            reload_schema_on_ddl: Default::default(),
-            load_schema: Default::default(),
-            resharding_parallel_copies: Default::default(),
-            resharding_copy_retry_max_attempts: Default::default(),
-            resharding_copy_retry_min_delay: Default::default(),
-            resharding_replication_retry_max_attempts: Default::default(),
-            resharding_replication_retry_min_delay: Default::default(),
-            sharding_lookup_timeout: Duration::from_millis(General::sharding_lookup_timeout()),
-            regex_parser: Default::default(),
-            identity: Default::default(),
-            tls_client_certificate_required: Default::default(),
-            schema_loader: Default::default(),
-            canonical_oids: Default::default(),
-            read_only: Default::default(),
-            failover_signal: ClusterFailoverSignalWatcher::default(),
-            cancellation_token: Default::default(),
-            auth_type: AuthType::default(),
-        }
-    }
-}
-
-/// Sharding configuration from the cluster.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ShardingSchema {
-    /// Number of shards.
-    pub(crate) shards: usize,
-    /// Sharded tables.
-    pub(crate) tables: ShardedTables,
-    /// Schemas.
-    pub(crate) schemas: ShardedSchemas,
-    /// Rewrite config.
-    pub(crate) rewrite: Rewrite,
-    pub(crate) log_min_duration_parse: Option<Duration>,
-    pub(crate) log_query_sample_length: usize,
-}
-
-impl ShardingSchema {
-    pub(crate) fn tables(&self) -> &ShardedTables {
-        &self.tables
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct ClusterShardConfig {
-    pub(crate) primary: Option<PoolConfig>,
-    pub(crate) replicas: Vec<PoolConfig>,
-}
-
-impl ClusterShardConfig {
-    pub(crate) fn pooler_mode(&self) -> PoolerMode {
-        // One of these will exist.
-
-        if let Some(ref primary) = self.primary {
-            return primary.config.pooler_mode;
-        }
-
-        self.replicas
-            .first()
-            .map(|replica| replica.config.pooler_mode)
-            .unwrap_or_default()
-    }
-}
-
-/// Cluster creation config.
-#[derive(Debug)]
-pub(crate) struct ClusterConfig<'a> {
-    name: &'a str,
-    shards: &'a [ClusterShardConfig],
-    lb_strategy: LoadBalancingStrategy,
-    user: &'a str,
-    passwords: Vec<PasswordKind>,
-    pooler_mode: PoolerMode,
-    sharded_tables: ShardedTables,
-    multi_tenant: &'a Option<MultiTenant>,
-    rw_strategy: ReadWriteStrategy,
-    rw_split: ReadWriteSplit,
-    schema_admin: bool,
-    cross_shard_disabled: bool,
-    two_pc: bool,
-    two_pc_auto: bool,
-    sharded_schemas: ShardedSchemas,
-    rewrite: &'a Rewrite,
-    prepared_statements: &'a PreparedStatementsLevel,
-    dry_run: bool,
-    expanded_explain: bool,
-    query_parser: QueryParserLevel,
-    log_min_duration_parse: Option<Duration>,
-    log_query_sample_length: usize,
-    client_connection_recovery: ConnectionRecovery,
-    lsn_check_interval: Duration,
-    reload_schema_on_ddl: bool,
-    load_schema: LoadSchema,
-    resharding_parallel_copies: usize,
-    resharding_copy_retry_max_attempts: usize,
-    resharding_copy_retry_min_delay: u64,
-    resharding_replication_retry_max_attempts: usize,
-    resharding_replication_retry_min_delay: u64,
-    sharding_lookup_timeout: u64,
-    regex_parser_limit: usize,
-    pub_sub_enabled: bool,
-    identity: &'a Option<String>,
-    tls_client_certificate_required: bool,
-    schema_cache: SchemaCache,
-    canonicalize_oids: bool,
-    read_only: bool,
-    auth_type: AuthType,
-}
-
-impl<'a> ClusterConfig<'a> {
-    /// Dependencies for creating a Cluster.
-    ///
-    /// TODO(lev): This is getting unruly. We may need a struct for a struct :)
-    ///
-    pub(crate) fn new(
-        config: &'a crate::config::Config,
-        user: &'a User,
-        shards: &'a [ClusterShardConfig],
-        sharded_tables: ShardedTables,
-        sharded_schemas: ShardedSchemas,
-        query_parser: QueryParser,
-        schema_cache: SchemaCache,
-    ) -> Self {
-        let general = &config.general;
-        let multi_tenant = config.multi_tenant();
-        let rewrite = &config.rewrite;
-
-        let pooler_mode = shards
-            .first()
-            .map(|shard| shard.pooler_mode())
-            .unwrap_or(user.pooler_mode.unwrap_or(general.pooler_mode));
-
-        Self {
-            name: &user.database,
-            passwords: user.passwords(),
-            user: &user.name,
-            pooler_mode,
-            lb_strategy: general.load_balancing_strategy,
-            shards,
-            sharded_tables,
-            multi_tenant,
-            rw_strategy: general.read_write_strategy,
-            rw_split: user.read_write_split.unwrap_or(general.read_write_split),
-            schema_admin: user.schema_admin,
-            cross_shard_disabled: user
-                .cross_shard_disabled
-                .unwrap_or(general.cross_shard_disabled),
-            two_pc: user.two_phase_commit.unwrap_or(general.two_phase_commit),
-            two_pc_auto: user
-                .two_phase_commit_auto
-                .unwrap_or(general.two_phase_commit_auto.unwrap_or(false)), // Disable by default.
-            sharded_schemas,
-            rewrite,
-            prepared_statements: &general.prepared_statements,
-            dry_run: general.dry_run,
-            expanded_explain: general.expanded_explain,
-            query_parser: query_parser.level,
-            log_min_duration_parse: general.log_min_duration_parse(),
-            log_query_sample_length: general.log_query_sample_length,
-            client_connection_recovery: general.client_connection_recovery,
-            lsn_check_interval: Duration::from_millis(general.lsn_check_interval),
-            reload_schema_on_ddl: general.reload_schema_on_ddl,
-            load_schema: general.load_schema,
-            resharding_parallel_copies: general.resharding_parallel_copies,
-            resharding_copy_retry_max_attempts: general.resharding_copy_retry_max_attempts,
-            sharding_lookup_timeout: general.sharding_lookup_timeout,
-            resharding_copy_retry_min_delay: general.resharding_copy_retry_min_delay,
-            resharding_replication_retry_max_attempts: general
-                .resharding_replication_retry_max_attempts,
-            resharding_replication_retry_min_delay: general.resharding_replication_retry_min_delay,
-            regex_parser_limit: general.regex_parser_limit,
-            pub_sub_enabled: general.pub_sub_enabled(),
-            identity: &user.identity,
-            tls_client_certificate_required: user.tls_client_certificate_required.unwrap_or(true),
-            schema_cache,
-            canonicalize_oids: general.canonicalize_type_information,
-            read_only: user.read_only.unwrap_or(false),
-            auth_type: user.auth_type.unwrap_or(general.auth_type),
-        }
-    }
+    #[getset(get = "pub(crate)")]
+    virtual_role: Option<String>,
 }
 
 impl Cluster {
@@ -314,7 +148,7 @@ impl Cluster {
             pooler_mode,
             sharded_tables,
             multi_tenant,
-            rw_strategy,
+            rw_strategy: read_write_strategy,
             rw_split,
             schema_admin,
             cross_shard_disabled,
@@ -393,7 +227,7 @@ impl Cluster {
                 log_query_sample_length,
             },
             multi_tenant: multi_tenant.clone(),
-            rw_strategy,
+            read_write_strategy,
             rw_split,
             schema_admin,
             stats,
@@ -425,11 +259,8 @@ impl Cluster {
             failover_signal,
             cancellation_token: Default::default(),
             auth_type,
+            virtual_role: None,
         }
-    }
-
-    pub(crate) fn get_cancellation_token(&self) -> CancellationToken {
-        self.cancellation_token.clone()
     }
 
     /// Terminates all active connections for the `Cluster`
@@ -509,11 +340,6 @@ impl Cluster {
         Ok(())
     }
 
-    /// Get all shards.
-    pub(crate) fn shards(&self) -> &[Shard] {
-        &self.shards
-    }
-
     /// The database's default `TimeZone`
     pub(crate) fn default_timezone(&self) -> Option<&ParameterValue> {
         self.shards
@@ -526,35 +352,22 @@ impl Cluster {
         &self.passwords
     }
 
-    /// Get user identity which should match the TLS certificate it provided
-    /// when connecting.
-    pub(crate) fn identity(&self) -> Option<&str> {
-        self.identity.as_deref()
-    }
-
-    /// This user must present a client TLS certificate when connecting over TLS.
-    pub(crate) fn tls_client_certificate_required(&self) -> bool {
-        self.tls_client_certificate_required
+    /// Share the parent's backend pools and apply any virtual-user password overrides.
+    pub(crate) fn for_virtual_user(&self, user: &VirtualUser, parent: &User) -> Self {
+        let mut cluster = self.clone();
+        cluster.passwords = user.hydrate(parent);
+        cluster.virtual_role = Some(user.name.clone());
+        cluster
     }
 
     /// User name.
-    pub(crate) fn user(&self) -> &str {
+    pub(crate) fn user_name(&self) -> &str {
         &self.identifier.user
     }
 
     /// Cluster name (database name).
-    pub(crate) fn name(&self) -> &str {
+    pub(crate) fn database_name(&self) -> &str {
         &self.identifier.database
-    }
-
-    /// Get unique cluster identifier.
-    pub(crate) fn identifier(&self) -> Arc<DatabaseUser> {
-        self.identifier.clone()
-    }
-
-    /// Get pooler mode.
-    pub(crate) fn pooler_mode(&self) -> PoolerMode {
-        self.pooler_mode
     }
 
     // Get sharded tables if any.
@@ -565,26 +378,6 @@ impl Cluster {
     /// Get query rewrite config.
     pub(crate) fn rewrite(&self) -> &Rewrite {
         &self.sharding_schema.rewrite
-    }
-
-    pub(crate) fn query_parser(&self) -> QueryParserLevel {
-        self.query_parser
-    }
-
-    pub(crate) fn prepared_statements(&self) -> &PreparedStatementsLevel {
-        &self.prepared_statements
-    }
-
-    pub(crate) fn client_connection_recovery(&self) -> &ConnectionRecovery {
-        &self.client_connection_recovery
-    }
-
-    pub(crate) fn dry_run(&self) -> bool {
-        self.dry_run
-    }
-
-    pub(crate) fn expanded_explain(&self) -> bool {
-        self.expanded_explain
     }
 
     /// A cluster is read_only if zero shards have a primary,
@@ -614,18 +407,9 @@ impl Cluster {
         true
     }
 
-    /// This database/user pair is responsible for schema management.
-    pub(crate) fn schema_admin(&self) -> bool {
-        self.schema_admin
-    }
-
     /// Change schema owner attribute.
     pub(crate) fn toggle_schema_admin(&mut self, owner: bool) {
         self.schema_admin = owner;
-    }
-
-    pub(crate) fn stats(&self) -> Arc<Mutex<ClusterMetrics>> {
-        self.stats.clone()
     }
 
     /// We'll need the query router to figure out
@@ -652,21 +436,11 @@ impl Cluster {
         }
     }
 
-    /// Multi-tenant config.
-    pub(crate) fn multi_tenant(&self) -> &Option<MultiTenant> {
-        &self.multi_tenant
+    pub(crate) fn reload_schema_on_ddl(&self) -> bool {
+        self.reload_schema_on_ddl && self.should_load_schema()
     }
 
-    /// Get all data required for sharding.
-    pub(crate) fn sharding_schema(&self) -> &ShardingSchema {
-        &self.sharding_schema
-    }
-
-    pub(crate) fn reload_schema(&self) -> bool {
-        self.reload_schema_on_ddl && self.load_schema()
-    }
-
-    pub(super) fn load_schema(&self) -> bool {
+    pub(super) fn should_load_schema(&self) -> bool {
         match self.load_schema {
             LoadSchema::On => true,
             LoadSchema::Off => false,
@@ -679,6 +453,11 @@ impl Cluster {
         self.loaded_schema().clone()
     }
 
+    /// Get schema from the first shard.
+    ///
+    /// N.B. This assumes that all shards have the same schema,
+    /// so the caller should be aware of that.
+    ///
     pub(crate) fn loaded_schema(&self) -> &Schema {
         static EMPTY: Lazy<Schema> = Lazy::new(Schema::default);
 
@@ -686,11 +465,6 @@ impl Cluster {
             .first()
             .and_then(|shard| shard.loaded_schema())
             .unwrap_or(&EMPTY)
-    }
-
-    /// Read/write strategy
-    pub(crate) fn read_write_strategy(&self) -> &ReadWriteStrategy {
-        &self.rw_strategy
     }
 
     /// Route queries to the primary by default unless an explicit role hint says otherwise.
@@ -703,58 +477,10 @@ impl Cluster {
         self.rw_split == ReadWriteSplit::ExcludePrimary
     }
 
-    /// Cross-shard queries disabled for this cluster.
-    pub(crate) fn cross_shard_disabled(&self) -> bool {
-        self.cross_shard_disabled
-    }
-
-    /// Two-phase commit enabled.
-    pub(crate) fn two_pc_enabled(&self) -> bool {
-        self.two_phase_commit
-    }
-
     /// Two-phase commit transactions started automatically
     /// for single-statement cross-shard writes.
     pub(crate) fn two_pc_auto_enabled(&self) -> bool {
-        self.two_phase_commit_auto && self.two_pc_enabled()
-    }
-
-    /// How many parallel COPY commands can we
-    /// run to re-shard this cluster.
-    pub(crate) fn resharding_parallel_copies(&self) -> usize {
-        self.resharding_parallel_copies
-    }
-
-    /// Maximum retries for a per-table copy during resharding.
-    pub(crate) fn resharding_copy_retry_max_attempts(&self) -> usize {
-        self.resharding_copy_retry_max_attempts
-    }
-
-    /// How long a sharding key lookup query can run before the
-    /// statement waiting on it fails.
-    pub(crate) fn sharding_lookup_timeout(&self) -> Duration {
-        self.sharding_lookup_timeout
-    }
-
-    /// Base delay between table copy retry attempts. Doubles each attempt, capped at 32×.
-    pub(crate) fn resharding_copy_retry_min_delay(&self) -> &Duration {
-        &self.resharding_copy_retry_min_delay
-    }
-
-    /// Maximum consecutive replication-subscriber errors before the error is propagated.
-    /// `0` means retry indefinitely.
-    pub(crate) fn resharding_replication_retry_max_attempts(&self) -> usize {
-        self.resharding_replication_retry_max_attempts
-    }
-
-    /// Base delay between replication-subscriber retry attempts.
-    pub(crate) fn resharding_replication_retry_min_delay(&self) -> Duration {
-        self.resharding_replication_retry_min_delay
-    }
-
-    /// Get auth algorithm used by clients to connect.
-    pub(crate) fn auth_type(&self) -> &AuthType {
-        &self.auth_type
+        self.two_phase_commit_auto && self.two_phase_commit()
     }
 
     /// Send a cancellation request for all running queries.
@@ -804,458 +530,4 @@ impl Cluster {
 }
 
 #[cfg(test)]
-mod test {
-    use parking_lot::Mutex;
-    use std::{sync::Arc, time::Duration};
-
-    use super::{ClusterMetrics, ShardingSchema};
-    use pgdog_config::{
-        ConfigAndUsers, OmnishardedTable, PoolerMode, QueryParserLevel, ShardedSchema,
-    };
-
-    use crate::backend::pool::cluster::SchemaLoader;
-    use crate::frontend::router::sharding::ShardedTable;
-    use crate::{
-        backend::{
-            Shard, ShardedTables,
-            pool::{Address, Config, PoolConfig, ShardConfig},
-            replication::ShardedSchemas,
-        },
-        config::{DataType, Hasher, MultiTenant, ReadWriteSplit, ReadWriteStrategy, Role, config},
-        frontend::ClientRequest,
-        net::Query,
-    };
-
-    use super::{Cluster, DatabaseUser};
-
-    impl Cluster {
-        pub(crate) fn new_test(config: &ConfigAndUsers) -> Self {
-            let identifier = Arc::new(DatabaseUser {
-                user: "pgdog".into(),
-                database: "pgdog".into(),
-            });
-            let primary = Some(&PoolConfig {
-                address: Address::new_test(),
-                config: Config::default(),
-            });
-            let replicas = &[PoolConfig {
-                address: Address {
-                    configured_role: Role::Replica,
-                    ..Address::new_test()
-                },
-                config: Config::default(),
-            }];
-
-            let shards = (0..2)
-                .map(|number| {
-                    Shard::new(ShardConfig {
-                        number,
-                        primary,
-                        replicas,
-                        identifier: identifier.clone(),
-                        lsn_check_interval: Duration::MAX,
-                        ..Default::default()
-                    })
-                })
-                .collect::<Vec<_>>();
-
-            let sharded_tables = ShardedTables::new(
-                vec![
-                    ShardedTable {
-                        database: "pgdog".into(),
-                        name: Some("sharded".into()),
-                        column: "id".into(),
-                        primary: true,
-                        centroids: vec![],
-                        data_type: DataType::Bigint,
-                        centroid_probes: 1,
-                        hasher: Hasher::Postgres,
-                        ..Default::default()
-                    },
-                    ShardedTable {
-                        database: "pgdog".into(),
-                        name: Some("posts".into()),
-                        column: "id".into(),
-                        primary: true,
-                        centroids: vec![],
-                        data_type: DataType::Bigint,
-                        centroid_probes: 1,
-                        hasher: Hasher::Postgres,
-                        ..Default::default()
-                    },
-                    // Duplicate-row table for FULL identity ctid-targeting tests.
-                    // No primary key on destination — allows identical rows.
-                    ShardedTable {
-                        database: "pgdog".into(),
-                        name: Some("full_dup_rows".into()),
-                        column: "id".into(),
-                        primary: true,
-                        centroids: vec![],
-                        data_type: DataType::Bigint,
-                        centroid_probes: 1,
-                        hasher: Hasher::Postgres,
-                        ..Default::default()
-                    },
-                ],
-                vec![
-                    OmnishardedTable {
-                        name: "sharded_omni".into(),
-                        sticky_routing: false,
-                    },
-                    OmnishardedTable {
-                        name: "sharded_omni_sticky".into(),
-                        sticky_routing: true,
-                    },
-                ],
-                config.config.general.omnisharded_sticky,
-                config.config.general.system_catalogs,
-            );
-            let stats = Arc::new(Mutex::new(ClusterMetrics {
-                lookup: sharded_tables.lookup_cache().stats().clone(),
-                ..Default::default()
-            }));
-
-            Cluster {
-                sharding_schema: ShardingSchema {
-                    shards: shards.len(),
-                    tables: sharded_tables,
-                    schemas: ShardedSchemas::new(vec![
-                        ShardedSchema {
-                            database: "pgdog".into(),
-                            name: Some("shard_0".into()),
-                            shard: 0,
-                            ..Default::default()
-                        },
-                        ShardedSchema {
-                            database: "pgdog".into(),
-                            name: Some("shard_1".into()),
-                            shard: 1,
-                            ..Default::default()
-                        },
-                    ]),
-                    rewrite: config.config.rewrite.clone(),
-                    ..Default::default()
-                },
-                stats,
-                shards,
-                identifier,
-                prepared_statements: config.config.general.prepared_statements,
-                dry_run: config.config.general.dry_run,
-                expanded_explain: config.config.general.expanded_explain,
-                query_parser: config.config.general.query_parser,
-                regex_parser: crate::frontend::RegexParser::new(
-                    config.config.general.regex_parser_limit,
-                    config.config.general.query_parser,
-                ),
-                two_phase_commit: config.config.general.two_phase_commit,
-                sharding_lookup_timeout: Duration::from_millis(
-                    config.config.general.sharding_lookup_timeout,
-                ),
-                two_phase_commit_auto: config.config.general.two_phase_commit_auto.unwrap_or(false),
-                canonical_oids: config
-                    .config
-                    .general
-                    .canonicalize_type_information
-                    .then(Default::default),
-                ..Default::default()
-            }
-        }
-
-        pub(crate) fn new_test_single_shard(config: &ConfigAndUsers) -> Cluster {
-            let mut cluster = Self::new_test(config);
-            cluster.shards.pop();
-            cluster.sharding_schema.shards = cluster.shards.len();
-
-            cluster
-        }
-
-        pub(crate) fn new_test_session_mode(config: &ConfigAndUsers) -> Cluster {
-            let mut cluster = Self::new_test(config);
-            cluster.pooler_mode = PoolerMode::Session;
-            cluster
-        }
-
-        pub(crate) fn new_test_single_primary(config: &ConfigAndUsers) -> Cluster {
-            let identifier = Arc::new(DatabaseUser {
-                user: "pgdog".into(),
-                database: "pgdog".into(),
-            });
-
-            Cluster {
-                shards: vec![Shard::new(ShardConfig {
-                    primary: Some(&PoolConfig {
-                        address: Address::new_test(),
-                        config: Config::default(),
-                    }),
-                    identifier: identifier.clone(),
-                    ..Default::default()
-                })],
-                prepared_statements: config.config.general.prepared_statements,
-                dry_run: config.config.general.dry_run,
-                expanded_explain: config.config.general.expanded_explain,
-                query_parser: config.config.general.query_parser,
-                regex_parser: crate::frontend::RegexParser::new(
-                    config.config.general.regex_parser_limit,
-                    config.config.general.query_parser,
-                ),
-                sharding_schema: ShardingSchema {
-                    shards: 1,
-                    rewrite: config.config.rewrite.clone(),
-                    ..Default::default()
-                },
-                two_phase_commit: config.config.general.two_phase_commit,
-                sharding_lookup_timeout: Duration::from_millis(
-                    config.config.general.sharding_lookup_timeout,
-                ),
-                two_phase_commit_auto: config.config.general.two_phase_commit_auto.unwrap_or(false),
-                ..Default::default()
-            }
-        }
-
-        pub(crate) fn new_test_single_replica(config: &ConfigAndUsers) -> Cluster {
-            let mut cluster = Self::new_test_single_shard(config);
-            let identifier = cluster.identifier.clone();
-            cluster.shards[0] = Shard::new(ShardConfig {
-                replicas: &[PoolConfig {
-                    address: Address {
-                        configured_role: Role::Replica,
-                        ..Address::new_test()
-                    },
-                    config: Config::default(),
-                }],
-                identifier,
-                ..Default::default()
-            });
-
-            cluster
-        }
-
-        pub(crate) fn set_read_write_strategy(&mut self, rw_strategy: ReadWriteStrategy) {
-            self.rw_strategy = rw_strategy;
-        }
-
-        pub(crate) fn set_sharded_tables(&mut self, sharded_tables: ShardedTables) {
-            self.stats.lock().lookup = sharded_tables.lookup_cache().stats().clone();
-            self.sharding_schema.tables = sharded_tables;
-        }
-
-        pub(crate) fn set_sharded_schemas(&mut self, sharded_schemas: ShardedSchemas) {
-            self.sharding_schema.schemas = sharded_schemas;
-        }
-
-        pub(crate) fn set_rw_split(&mut self, rw_split: ReadWriteSplit) {
-            self.rw_split = rw_split;
-        }
-    }
-
-    #[test]
-    fn test_load_schema_multiple_shards_empty_schemas_with_tables() {
-        let config = ConfigAndUsers::default();
-        let mut cluster = Cluster::new_test(&config);
-        cluster.sharding_schema.schemas = ShardedSchemas::default();
-
-        assert!(cluster.load_schema());
-    }
-
-    #[test]
-    fn test_load_schema_multiple_shards_with_schemas() {
-        let config = ConfigAndUsers::default();
-        let cluster = Cluster::new_test(&config);
-
-        // In Auto mode with multiple shards, load_schema returns true
-        assert!(cluster.load_schema());
-    }
-
-    #[test]
-    fn test_load_schema_multiple_shards_empty_tables() {
-        let config = ConfigAndUsers::default();
-        let mut cluster = Cluster::new_test(&config);
-        cluster.sharding_schema.schemas = ShardedSchemas::default();
-        cluster.sharding_schema.tables = ShardedTables::default();
-
-        // In Auto mode with multiple shards, load_schema returns true
-        // (sharded_schemas and sharded_tables no longer affect this decision)
-        assert!(cluster.load_schema());
-    }
-
-    #[test]
-    fn test_load_schema_single_shard() {
-        let config = ConfigAndUsers::default();
-        let mut cluster = Cluster::new_test_single_shard(&config);
-        cluster.sharding_schema.schemas = ShardedSchemas::default();
-
-        assert!(!cluster.load_schema());
-    }
-
-    #[test]
-    fn test_load_schema_with_multi_tenant() {
-        let config = ConfigAndUsers::default();
-        let mut cluster = Cluster::new_test_single_shard(&config);
-        cluster.multi_tenant = Some(MultiTenant {
-            column: "tenant_id".into(),
-        });
-
-        assert!(cluster.load_schema());
-    }
-
-    #[test]
-    fn test_load_schema_multi_tenant_overrides_other_conditions() {
-        let config = ConfigAndUsers::default();
-        let mut cluster = Cluster::new_test(&config);
-        cluster.sharding_schema.tables = ShardedTables::default();
-        cluster.multi_tenant = Some(MultiTenant {
-            column: "tenant_id".into(),
-        });
-
-        assert!(cluster.load_schema());
-    }
-
-    #[tokio::test]
-    async fn test_launch_sets_online() {
-        let config = ConfigAndUsers::default();
-        let cluster = Cluster::new_test(&config);
-
-        assert!(!cluster.online());
-        cluster.launch();
-        assert!(cluster.online());
-    }
-
-    #[tokio::test]
-    async fn test_shutdown_sets_offline() {
-        let config = ConfigAndUsers::default();
-        let cluster = Cluster::new_test(&config);
-
-        cluster.launch();
-        assert!(cluster.online());
-        cluster.shutdown();
-        assert!(!cluster.online());
-    }
-
-    #[tokio::test]
-    async fn test_launch_marks_ready() {
-        let config = ConfigAndUsers::default();
-        let cluster = Cluster::new_test(&config);
-
-        assert!(!cluster.ready());
-        cluster.launch();
-        cluster.wait_ready().await;
-        assert!(cluster.ready());
-    }
-
-    #[tokio::test]
-    async fn test_shutdown_releases_readiness_waiters() {
-        use tokio::time::{Duration, timeout};
-
-        let config = ConfigAndUsers::default();
-        let cluster = Cluster::new_test(&config);
-
-        assert!(!cluster.ready());
-
-        let waiter = cluster.clone();
-        let handle = tokio::spawn(async move {
-            waiter.wait_ready().await;
-        });
-
-        cluster.shutdown();
-
-        let result = timeout(Duration::from_millis(200), handle).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_launch_schema_loading_idempotent() {
-        use tokio::time::{Duration, sleep};
-
-        let config = ConfigAndUsers::default();
-        let mut cluster = Cluster::new_test(&config);
-        cluster.sharding_schema.schemas = ShardedSchemas::default();
-
-        assert!(cluster.load_schema());
-
-        cluster.launch();
-        cluster.wait_ready().await;
-
-        // Second launch must be safe: per-shard OnceCell prevents any reload.
-        cluster.launch();
-        sleep(Duration::from_millis(50)).await;
-        cluster.wait_ready().await;
-    }
-
-    #[tokio::test]
-    async fn test_wait_ready_waits_for_schema_notification() {
-        use futures::poll;
-
-        #[derive(Clone)]
-        struct ManuallyLoad;
-
-        impl SchemaLoader for ManuallyLoad {
-            fn launch_schema_sync(&self, _: &Cluster) {}
-        }
-
-        let config = ConfigAndUsers::default();
-        let cluster = Cluster {
-            schema_loader: Box::new(ManuallyLoad),
-            ..Cluster::new_test(&config)
-        };
-
-        cluster.launch();
-
-        // Schemas not loaded yet, readiness is pending.
-        assert!(!cluster.ready());
-
-        let mut cluster_ready = std::pin::pin!(cluster.wait_ready());
-
-        // Finish loading on all but one shard
-        for shard in &cluster.shards[1..] {
-            shard.schema_not_needed();
-        }
-
-        tokio::task::yield_now().await;
-        assert!(poll!(cluster_ready.as_mut()).is_pending());
-
-        cluster.shards[0].schema_not_needed();
-
-        tokio::task::yield_now().await;
-        assert!(poll!(cluster_ready.as_mut()).is_ready());
-        assert!(cluster.ready());
-    }
-
-    #[tokio::test]
-    async fn test_wait_ready_returns_immediately_when_schema_not_needed() {
-        let config = ConfigAndUsers::default();
-        let cluster = Cluster::new_test_single_shard(&config);
-
-        // load_schema() returns false for single shard without multi_tenant
-        assert!(!cluster.load_schema());
-
-        cluster.launch();
-
-        // Should return without waiting: no schema to load.
-        cluster.wait_ready().await;
-        assert!(cluster.ready());
-    }
-
-    #[test]
-    fn test_use_query_parser_set() {
-        let mut cluster = Cluster::new_test(&config());
-        let req = ClientRequest::from(vec![Query::new("SET statement_timeout TO 1").into()]);
-
-        for level in [QueryParserLevel::Auto, QueryParserLevel::On] {
-            cluster.query_parser = level;
-            assert!(cluster.use_query_parser(&req));
-        }
-
-        cluster.query_parser = QueryParserLevel::Off;
-        assert!(!cluster.use_query_parser(&req));
-
-        let mut cluster = Cluster::new_test_single_primary(&config());
-
-        for level in [QueryParserLevel::Auto, QueryParserLevel::On] {
-            cluster.query_parser = level;
-            assert!(cluster.use_query_parser(&req));
-        }
-
-        cluster.query_parser = QueryParserLevel::Off;
-        assert!(!cluster.use_query_parser(&req));
-    }
-}
+mod test;

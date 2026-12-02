@@ -73,7 +73,7 @@ impl QueryEngine {
         }
 
         // 2pc is used for cross-shard writes and is not needed for rollbacks.
-        let two_pc = cluster.two_pc_enabled()
+        let two_pc = cluster.two_phase_commit()
             && client_request.route().is_write()
             && !rollback
             && context.transaction().map(|t| t.write()).unwrap_or(false)

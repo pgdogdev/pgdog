@@ -132,7 +132,15 @@ pub(super) async fn check_db(user: &User, callback: impl FnOnce() -> Result<(), 
 async fn check_password(user: &User, config: &Config) -> Result<bool, Error> {
     // We're okay using an empty schema cache here because we won't be fetching the schema
     // on cluster startup.
-    let cluster = if let Some((_, cluster)) = new_pool(user, config, SchemaCache::default()) {
+    let cluster = if let Some((_, cluster)) = new_pool(
+        user,
+        config,
+        SchemaCache::default(),
+        &config.omnisharded_tables(),
+        &config.sharded_mappings(),
+        &config.sharded_schemas(),
+        &config.databases(),
+    ) {
         ClusterShutdown { cluster }
     } else {
         return Ok(false);
@@ -158,8 +166,8 @@ async fn check_password(user: &User, config: &Config) -> Result<bool, Error> {
         Err(_) | Ok(Err(_)) => {
             error!(
                 r#"user "{}" could not connect to database "{}" to validate passthrough auth"#,
-                cluster.user(),
-                cluster.name(),
+                cluster.user_name(),
+                cluster.database_name(),
             );
             Ok(false)
         }

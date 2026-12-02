@@ -21,8 +21,6 @@ use std::ops::ControlFlow;
 use std::{env, future::Future, future::ready};
 use tokio::task::{JoinError, spawn_blocking};
 
-use crate::net::Parameters; // 0.8
-
 /// Compare two byte slices in constant time with respect to their contents.
 ///
 /// The running time depends only on the input lengths, never on the byte
@@ -133,25 +131,6 @@ pub(crate) fn number_human(n: u64) -> String {
         result.push(c);
     }
     result.chars().rev().collect()
-}
-
-/// Get user and database parameters.
-///
-/// These parameters are standard and defined by the Postgres protocol.
-///
-/// # Arguments
-///
-/// - `params`: Client parameters extracted from the [`crate::net::Startup`] message.
-///
-/// # Return
-///
-/// Tuple of (user, database).
-///
-pub(crate) fn user_database_from_params(params: &Parameters) -> (&str, &str) {
-    let user = params.get_default("user", "postgres");
-    let database = params.get_default("database", user);
-
-    (user, database)
 }
 
 /// Truncate `s` to at most `limit` bytes, rounding down to the nearest UTF-8

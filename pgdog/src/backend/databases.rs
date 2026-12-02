@@ -1,6 +1,7 @@
 //! Databases behind pgDog.
 
-pub(crate) mod to_user;
+pub(crate) mod user_key;
+mod user_ref;
 
 use arc_swap::ArcSwap;
 use futures::future::try_join_all;
@@ -11,9 +12,9 @@ use parking_lot::{Mutex, RawMutex};
 use pgdog_config::pool::ShardNodes;
 use pgdog_config::util::normalize_identifier;
 use pgdog_config::{
-    AuthType, EnumeratedDatabase, QueryParser, ShardedMappingConfig, ShardedMappingKey,
-    ShardedMappingKeyRef, ShardedMappingKindDeprecated, ShardedMappingList, ShardedMappingRange,
-    ShardedTableConfig,
+    AuthType, EnumeratedDatabase, OmnishardedTable, QueryParser, ShardedMappingConfig,
+    ShardedMappingKey, ShardedMappingKeyRef, ShardedMappingKindDeprecated, ShardedMappingList,
+    ShardedMappingRange, ShardedSchema, ShardedTableConfig,
 };
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -40,7 +41,8 @@ use super::{
     reload_notify,
 };
 
-use to_user::ToUser;
+use user_key::UserKey;
+use user_ref::UserRef;
 
 static DATABASES: Lazy<ArcSwap<Databases>> =
     Lazy::new(|| ArcSwap::from_pointee(Databases::default()));
@@ -234,37 +236,39 @@ pub(crate) async fn cutover(source: &str, destination: &str) -> Result<ConfigAnd
 /// Databases.
 #[derive(Default, Clone)]
 pub(crate) struct Databases {
+    /// Map of users to their cluster.
     databases: HashMap<User, Cluster>,
+    /// Map of virtual users to the clusters of their parent user.
+    virtual_databases: HashMap<User, Cluster>,
+    /// Map of users to their mirror clusters.
     mirrors: HashMap<User, Vec<Cluster>>,
-    mirror_configs: HashMap<(String, String), crate::config::MirrorConfig>,
+    /// Map of (source, destination) database mirror connections to the mirror configuration.
+    mirror_configs: HashMap<(String, String), pgdog_config::MirrorConfig>,
 }
 
 impl Databases {
     /// Get a configured auth type for this user, if the user exists.
-    pub(crate) fn auth_type(&self, user: impl ToUser) -> Option<AuthType> {
+    pub(crate) fn auth_type(&self, user: impl UserKey) -> Option<AuthType> {
         self.databases
-            .get(&user.to_user())
+            .get(UserRef::new(&user).as_ref())
             .map(|cluster| *cluster.auth_type())
     }
 
     /// Get a cluster for the user/database pair if it's configured.
-    pub(crate) fn cluster(&self, user: impl ToUser) -> Result<Cluster, Error> {
-        let user = user.to_user();
-        if let Some(cluster) = self.databases.get(&user) {
-            Ok(cluster.clone())
-        } else {
-            Err(Error::NoDatabase(user.clone()))
-        }
+    pub(crate) fn cluster(&self, user: impl UserKey) -> Result<Cluster, Error> {
+        let user = UserRef::new(&user);
+        self.databases
+            .get(user.as_ref())
+            .or_else(|| self.virtual_databases.get(user.as_ref()))
+            .cloned()
+            .ok_or_else(|| Error::NoDatabase(user.into()))
     }
 
     /// Check if the cluster is configured and ready to be used.
-    pub(crate) fn passthrough_cluster_ready(&self, user: impl ToUser) -> bool {
-        let user = user.to_user();
-        if let Some(cluster) = self.databases.get(&user) {
-            !cluster.passwords().is_empty()
-        } else {
-            false
-        }
+    pub(crate) fn passthrough_cluster_ready(&self, user: impl UserKey) -> bool {
+        self.databases
+            .get(UserRef::new(&user).as_ref())
+            .is_some_and(|cluster| !cluster.passwords().is_empty())
     }
 
     /// Get the schema owner for this database.
@@ -288,20 +292,18 @@ impl Databases {
 
         for cluster in self.databases.values() {
             if cluster.schema_admin() {
-                schema_owners.insert(cluster.name().to_string(), cluster.clone());
+                schema_owners.insert(cluster.database_name().to_string(), cluster.clone());
             }
         }
 
         schema_owners.into_values().collect()
     }
 
-    pub(crate) fn mirrors(&self, user: impl ToUser) -> Result<Option<&[Cluster]>, Error> {
-        let user = user.to_user();
-        if self.databases.contains_key(&user) {
-            Ok(self.mirrors.get(&user).map(|m| m.as_slice()))
-        } else {
-            Err(Error::NoDatabase(user.clone()))
-        }
+    /// Get mirror connections for this connection pool.
+    pub(crate) fn mirrors(&self, user: impl UserKey) -> Option<&[Cluster]> {
+        self.mirrors
+            .get(UserRef::new(&user).as_ref())
+            .map(Vec::as_slice)
     }
 
     /// Get precomputed mirror configuration.
@@ -361,8 +363,8 @@ impl Databases {
                 for mirror_cluster in mirror_clusters {
                     info!(
                         r#"enabling mirroring of database "{}" into "{}""#,
-                        source_cluster.name(),
-                        mirror_cluster.name(),
+                        source_cluster.database_name(),
+                        mirror_cluster.database_name(),
                     );
                 }
             }
@@ -376,8 +378,8 @@ impl Databases {
             {
                 warn!(
                     r#"disabling pool for user "{}" and database "{}", password not set"#,
-                    cluster.user(),
-                    cluster.name()
+                    cluster.user_name(),
+                    cluster.database_name()
                 );
                 // No boot-time maintenance will run, don't block
                 // readiness waiters. Checkouts will fail instead.
@@ -389,8 +391,8 @@ impl Databases {
             if cluster.pooler_mode() == PoolerMode::Session && cluster.router_needed() {
                 warn!(
                     r#"user "{}" for database "{}" requires transaction mode to route queries"#,
-                    cluster.user(),
-                    cluster.name()
+                    cluster.user_name(),
+                    cluster.database_name()
                 );
             }
         }
@@ -468,27 +470,29 @@ fn resolve_table_mapping_deprecated(
     )
 }
 
-// Create new Cluster from user and databases in `pgdog.toml`.
-//
-// # Arguments
-//
-// - `user`: `[[users]]` entry in `users.toml`
-// - `config`: all of `pgdog.toml`
-// - `schema_cache`: A cache of database tables, shared between all clusters. This is passed here
-//                   to ensure all clusters share the same schema cache, and to make sure a new one
-//                   is created on each config reload.
+/// Build a cluster for a user and database. Returns `None` if the database is missing.
+///
+/// # Arguments
+///
+/// - `user` specifies the user settings and the target database.
+/// - `config` supplies the settings from `pgdog.toml`.
+/// - `schema_cache` is shared by all clusters built during the same config load.
+/// - `omnisharded_tables` indexes omnisharded tables by database name.
+/// - `sharded_mappings` indexes legacy shard mappings by database, column, and table.
+/// - `sharded_schemas` indexes sharded schemas by database name.
+/// - `databases_by_name` groups database entries by name and shard number.
+///
 pub(super) fn new_pool(
     user: &crate::config::User,
     config: &crate::config::Config,
     schema_cache: SchemaCache,
+    omnisharded_tables: &HashMap<String, Vec<OmnishardedTable>>,
+    sharded_mappings: &IndexMap<ShardedMappingKey, Vec<ShardedMappingDeprecated>>,
+    sharded_schemas: &HashMap<String, Vec<ShardedSchema>>,
+    databases_by_name: &HashMap<String, Vec<Vec<EnumeratedDatabase>>>,
 ) -> Option<(User, Cluster)> {
-    let omnisharded_tables = config.omnisharded_tables();
-    let sharded_mappings = config.sharded_mappings();
-    let sharded_schemas = config.sharded_schemas();
     let general = &config.general;
-    let databases = config.databases();
-
-    let shards = databases.get(&user.database)?;
+    let shards = databases_by_name.get(&user.database)?;
 
     let shard_configs: Vec<ClusterShardConfig> = shards
         .iter()
@@ -515,7 +519,7 @@ pub(super) fn new_pool(
         .sharded_tables
         .iter()
         .filter(|t| t.database == user.database)
-        .map(|t| resolve_sharded_table(t, &sharded_mappings, shard_configs.len()))
+        .map(|t| resolve_sharded_table(t, sharded_mappings, shard_configs.len()))
         .collect();
     let sharded_schemas = sharded_schemas
         .get(&user.database)
@@ -568,6 +572,10 @@ pub(crate) fn from_config(config: &ConfigAndUsers) -> Databases {
     let mut databases = HashMap::new();
     // The schema cache is shared between all databases.
     let schema_cache = SchemaCache::default();
+    let omnisharded_tables = config.config.omnisharded_tables();
+    let sharded_mappings = config.config.sharded_mappings();
+    let sharded_schemas = config.config.sharded_schemas();
+    let databases_by_name = config.config.databases();
 
     for user in &config.users.users {
         for database in config.config.user_databases(user) {
@@ -577,7 +585,15 @@ pub(crate) fn from_config(config: &ConfigAndUsers) -> Databases {
             user.databases.clear();
             user.database = database;
 
-            if let Some((user, cluster)) = new_pool(&user, &config.config, schema_cache.clone()) {
+            if let Some((user, cluster)) = new_pool(
+                &user,
+                &config.config,
+                schema_cache.clone(),
+                &omnisharded_tables,
+                &sharded_mappings,
+                &sharded_schemas,
+                &databases_by_name,
+            ) {
                 databases.insert(user, cluster);
             }
         }
@@ -606,7 +622,7 @@ pub(crate) fn from_config(config: &ConfigAndUsers) -> Databases {
     let get_database_users = |db_name: &str| -> std::collections::HashSet<&String> {
         databases
             .iter()
-            .filter(|(_, cluster)| cluster.name() == db_name)
+            .filter(|(_, cluster)| cluster.database_name() == db_name)
             .map(|(user, _)| &user.user)
             .collect()
     };
@@ -637,14 +653,15 @@ pub(crate) fn from_config(config: &ConfigAndUsers) -> Databases {
 
         // Check if this database is a source in any valid mirroring configuration
         for mirror in &config.config.mirroring {
-            if mirror.source_db == source_cluster.name()
+            if mirror.source_db == source_cluster.database_name()
                 && valid_mirrors
                     .contains(&(mirror.source_db.clone(), mirror.destination_db.clone()))
             {
                 // Find the destination cluster for this user
                 if let Some((_dest_user, dest_cluster)) =
                     databases.iter().find(|(user, cluster)| {
-                        user.user == source_user.user && cluster.name() == mirror.destination_db
+                        user.user == source_user.user
+                            && cluster.database_name() == mirror.destination_db
                     })
                 {
                     mirror_clusters_with_config.push(dest_cluster.clone());
@@ -677,8 +694,27 @@ pub(crate) fn from_config(config: &ConfigAndUsers) -> Databases {
         }
     }
 
+    let virtual_users = config
+        .users
+        .virtual_users
+        .iter()
+        .filter_map(|user| {
+            let parent = (&user.virtual_of, &user.database);
+            let cluster = databases.get(UserRef::new(&parent).as_ref())?;
+            let parent_config = config.users.users.iter().find(|parent| {
+                parent.name == user.virtual_of && parent.has_database(&user.database)
+            })?;
+            let key = User {
+                user: user.name.clone(),
+                database: user.database.clone(),
+            };
+            Some((key, cluster.for_virtual_user(user, parent_config)))
+        })
+        .collect();
+
     Databases {
         databases,
+        virtual_databases: virtual_users,
         mirrors,
         mirror_configs,
     }
@@ -757,17 +793,17 @@ mod tests {
             ..Default::default()
         });
 
-        let alice_mirrors = databases.mirrors(("alice", "db1")).unwrap().unwrap_or(&[]);
-        let bob_mirrors = databases.mirrors(("bob", "db1")).unwrap().unwrap_or(&[]);
+        let alice_mirrors = databases.mirrors(("alice", "db1")).unwrap_or(&[]);
+        let bob_mirrors = databases.mirrors(("bob", "db1")).unwrap_or(&[]);
 
         // Each user should get their own mirror cluster (but same destination database)
         assert_eq!(alice_mirrors.len(), 1);
-        assert_eq!(alice_mirrors[0].user(), "alice");
-        assert_eq!(alice_mirrors[0].name(), "db1_mirror");
+        assert_eq!(alice_mirrors[0].user_name(), "alice");
+        assert_eq!(alice_mirrors[0].database_name(), "db1_mirror");
 
         assert_eq!(bob_mirrors.len(), 1);
-        assert_eq!(bob_mirrors[0].user(), "bob");
-        assert_eq!(bob_mirrors[0].name(), "db1_mirror");
+        assert_eq!(bob_mirrors[0].user_name(), "bob");
+        assert_eq!(bob_mirrors[0].database_name(), "db1_mirror");
     }
 
     #[test]
@@ -832,15 +868,15 @@ mod tests {
         });
 
         // Mirrors should be empty due to user mismatch
-        let user1_mirrors = databases.mirrors(("user1", "source_db")).unwrap();
-        let user2_mirrors = databases.mirrors(("user2", "source_db")).unwrap();
+        let user1_mirrors = databases.mirrors(("user1", "source_db")).unwrap_or(&[]);
+        let user2_mirrors = databases.mirrors(("user2", "source_db")).unwrap_or(&[]);
 
         assert!(
-            user1_mirrors.is_none() || user1_mirrors.unwrap().is_empty(),
+            user1_mirrors.is_empty(),
             "Expected no mirrors for user1 due to user mismatch"
         );
         assert!(
-            user2_mirrors.is_none() || user2_mirrors.unwrap().is_empty(),
+            user2_mirrors.is_empty(),
             "Expected no mirrors for user2 due to user mismatch"
         );
     }
@@ -1483,7 +1519,15 @@ mod tests {
             ..Default::default()
         };
 
-        let result = new_pool(&user, &config, SchemaCache::default());
+        let result = new_pool(
+            &user,
+            &config,
+            SchemaCache::default(),
+            &config.omnisharded_tables(),
+            &config.sharded_mappings(),
+            &config.sharded_schemas(),
+            &config.databases(),
+        );
         assert!(
             result.is_none(),
             "new_pool should return None when database doesn't exist"

@@ -1,0 +1,10 @@
+[[users]]
+name = "pgdog"
+password = "pgdog"
+database = "pgdog"
+
+[[virtual_users]]
+name = "pgdog1"
+database = "pgdog"
+password = "pgdog1"
+virtual_of = "pgdog"

@@ -17,11 +17,11 @@ use tracing::{Level as LogLevel, debug, enabled, error, info, trace, warn};
 use super::{ClientRequest, Error, PreparedStatements};
 use crate::auth::{AUTH_TOKEN_CACHE, AuthResult, md5, scram::Server};
 use crate::backend::pool::stats::MemoryStats;
+use crate::backend::{Cluster, maintenance_mode, passthrough_auth};
 use crate::backend::{
     databases,
     pool::{Connection, LbRequest},
 };
-use crate::backend::{maintenance_mode, passthrough_auth};
 use crate::config::convert::user_from_params;
 use crate::config::{self, AuthType, ConfigAndUsers, config};
 use crate::frontend::ClientComms;
@@ -33,7 +33,7 @@ use crate::net::{MessageBuffer, ParameterStatus, ProtocolMessage, Stream};
 use crate::parameters::{ParameterStore, Parameters};
 use crate::state::State;
 use crate::stats::memory::MemoryUsage;
-use crate::util::{random_string, safe_timeout, user_database_from_params};
+use crate::util::{random_string, safe_timeout};
 
 pub(crate) mod query_engine;
 pub(crate) mod sticky;
@@ -65,12 +65,6 @@ pub(crate) struct Client {
     comms: ClientComms,
     // Client is connected to the admin database.
     admin: bool,
-    // Client is streaming data via replication, and not running
-    // regular queries. We skip all the fancy stuff here, i.e.,
-    // no query parsing, routing, etc.
-    //
-    // Don't expect sharding to work if this is what the client is doing.
-    streaming: bool,
     // Client prepared statements cache.
     prepared_statements: PreparedStatements,
     // Client transaction state.
@@ -279,8 +273,8 @@ impl Client {
             return Ok(None);
         }
 
-        let (user, database) = user_database_from_params(&params);
-        let database = database.to_string();
+        let (user, database) = params.user_database();
+        let database = database.to_owned();
         let admin = database == config.config.admin.name && config.config.admin.user == user;
         let admin_password = &config.config.admin.password;
         let auth_type = databases::databases()
@@ -290,16 +284,12 @@ impl Client {
         let id = FrontendPid::new();
         let key = BackendKeyData::new_frontend(protocol_version, id);
         let comms = ClientComms::new(id);
+        let mut loaded_cluster: Option<Cluster> = None;
         let log_connections = config.config.general.log_connections;
         // Without a client CA, no certificate is ever requested, so requiring one
         // could never be satisfied.
         let client_ca_configured = config.config.general.tls_client_ca_certificate.is_some();
 
-        // Check if we need to ask the client for its password in plaintext
-        // because we don't actually have it configured.
-        //
-        // This is likely because passthrough authentication is enabled.
-        //
         let auth_result = if admin {
             // The admin database is virtual and never present in the cluster
             // map, so authenticate directly against the configured admin password.
@@ -329,6 +319,8 @@ impl Client {
         } else {
             match databases::databases().cluster((user, database.as_str())) {
                 Ok(cluster) => {
+                    loaded_cluster = Some(cluster.clone());
+
                     if let Some(identity) = cluster.identity() {
                         // mTLS authentication: the client certificate identity
                         // must match the configured user identity.
@@ -446,6 +438,12 @@ impl Client {
             user, params, addr
         );
 
+        if let Some(cluster) = loaded_cluster
+            && let Some(virtual_role) = cluster.virtual_role()
+        {
+            params.set_role(virtual_role);
+        }
+
         params.set_server_defaults(&server_params);
 
         for (name, value) in server_params.iter() {
@@ -469,7 +467,6 @@ impl Client {
             key,
             comms,
             admin,
-            streaming: false,
             params: ParameterStore::new(params).with_server_reported(server_params),
             prepared_statements: PreparedStatements::new(),
             transaction: None,
@@ -509,7 +506,6 @@ impl Client {
             addr: SocketAddr::from(([127, 0, 0, 1], 1234)),
             key,
             comms: ClientComms::new(id),
-            streaming: false,
             prepared_statements,
             admin: false,
             transaction: None,
@@ -534,7 +530,7 @@ impl Client {
         match Box::pin(self.run()).await {
             Ok(_) => {
                 if config().config.general.log_disconnections {
-                    let (user, database) = user_database_from_params(&self.params);
+                    let (user, database) = self.params.user_database();
                     info!(
                         r#"client "{}" disconnected from database "{}" [{}]"#,
                         user, database, self.addr
@@ -547,7 +543,7 @@ impl Client {
                     .fatal(ErrorResponse::from_client_err(&err))
                     .await;
                 if config().config.general.log_disconnections {
-                    let (user, database) = user_database_from_params(&self.params);
+                    let (user, database) = self.params.user_database();
                     error!(
                         r#"client "{}" disconnected from database "{}" with error [{}]: {}"#,
                         user, database, self.addr, err
@@ -741,7 +737,8 @@ impl Client {
                     return Ok(BufferEvent::DisconnectAbrupt);
                 }
 
-                Ok(Ok(message)) => message.stream(self.streaming).frontend(),
+                // Identify this message as coming from a client.
+                Ok(Ok(message)) => message.frontend(),
 
                 Ok(Err(err)) => {
                     if let Some(response) = err.as_fatal_error_response() {

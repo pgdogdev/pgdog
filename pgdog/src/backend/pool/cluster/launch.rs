@@ -107,7 +107,7 @@ impl Cluster {
 
     /// Wait for the schema to load on all shards.
     async fn wait_schema_loaded(&self) {
-        if !self.load_schema() {
+        if !self.should_load_schema() {
             return;
         }
 

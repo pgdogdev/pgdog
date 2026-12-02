@@ -308,7 +308,7 @@ impl CopySubscriber {
         // committed before it stay committed and the rest roll back on connection close.
         // The validate_destination_has_rows() guard in the table copy retry loop then
         // stops the retry.
-        if self.cluster.two_pc_enabled() {
+        if self.cluster.two_phase_commit() {
             self.commit_two_pc(cancel).await?;
         } else {
             for (shard, server) in self.connections.iter_mut().enumerate() {

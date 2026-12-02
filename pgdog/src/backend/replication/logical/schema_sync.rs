@@ -94,7 +94,7 @@ impl SchemaSync {
             "syncing schema into shard {} [{}, {}]",
             shard,
             primary.addr(),
-            self.destination.name()
+            self.destination.database_name()
         );
 
         Ok(ShardRestore { primary })

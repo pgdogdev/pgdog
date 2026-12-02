@@ -19,7 +19,7 @@ pub(super) struct FromServer;
 
 impl SchemaLoader for FromServer {
     fn launch_schema_sync(&self, cluster: &Cluster) {
-        if !cluster.load_schema() {
+        if !cluster.should_load_schema() {
             for shard in cluster.shards() {
                 shard.schema_not_needed();
             }

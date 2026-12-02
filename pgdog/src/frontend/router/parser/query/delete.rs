@@ -13,7 +13,7 @@ impl QueryParser {
 
         let is_sharded = parser.is_sharded(
             context.router_context.schema,
-            context.router_context.cluster.user(),
+            context.router_context.cluster.user_name(),
             context.router_context.parameter_hints.search_path,
         );
         let shard = parser.shard()?;

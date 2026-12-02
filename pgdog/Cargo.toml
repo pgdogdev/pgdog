@@ -25,6 +25,7 @@ tracing-throttle = "0.4"
 parking_lot.workspace = true
 thiserror = "2"
 derive_more = { workspace = true, features = ["debug", "error", "from_str"] }
+getset = "0.1"
 bytes.workspace = true
 clap = { version = "4", features = ["derive"] }
 serde.workspace = true
