@@ -87,11 +87,11 @@ impl Mirror {
         let params = Parameters::from(vec![
             Parameter {
                 name: "user".into(),
-                value: cluster.user().into(),
+                value: cluster.user_name().into(),
             },
             Parameter {
                 name: "database".into(),
-                value: cluster.name().into(),
+                value: cluster.database_name().into(),
             },
         ]);
 

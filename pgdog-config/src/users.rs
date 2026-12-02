@@ -9,6 +9,7 @@ use tracing::warn;
 use super::core::Config;
 use super::pooling::PoolerMode;
 use crate::util::random_string;
+use crate::virtual_users::VirtualUser;
 use crate::{AuthType, ReadWriteSplit, RoleConfig};
 use schemars::JsonSchema;
 
@@ -37,14 +38,17 @@ pub struct Plugin {
 /// <https://docs.pgdog.dev/configuration/users.toml/users/>
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
+#[serde(default)]
 pub struct Users {
     /// Admin database configuration.
     pub admin: Option<Admin>,
     /// Users and passwords.
     ///
     /// <https://docs.pgdog.dev/configuration/users.toml/users/>
-    #[serde(default)]
     pub users: Vec<User>,
+
+    /// List of virtual users.
+    pub virtual_users: Vec<VirtualUser>,
 }
 
 impl WithUnknownFields for Users {

@@ -186,7 +186,7 @@ impl<'a> UpdateMulti<'a> {
         let schema = cluster.schema();
         let table = self.rewrite.target_table();
 
-        let Some(relation) = schema.table(table, cluster.user(), context.params.search_path())
+        let Some(relation) = schema.table(table, cluster.user_name(), context.params.search_path())
         else {
             return Ok(false);
         };

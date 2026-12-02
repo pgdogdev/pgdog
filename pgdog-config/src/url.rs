@@ -129,7 +129,10 @@ impl ConfigAndUsers {
             .into_iter()
             .collect::<Vec<_>>();
 
-        self.users = Users { users, admin: None };
+        self.users = Users {
+            users,
+            ..Default::default()
+        };
         self.config.databases = databases;
 
         Ok(self)

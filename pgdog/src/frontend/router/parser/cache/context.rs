@@ -34,7 +34,7 @@ impl<'a> AstContext<'a> {
         Self {
             sharding_schema: cluster.sharding_schema(),
             db_schema: cluster.loaded_schema(),
-            user: cluster.user(),
+            user: cluster.user_name(),
             search_path: params.get_known(KnownParameter::SearchPath),
             timezone: params
                 .get_known(KnownParameter::TimeZone)

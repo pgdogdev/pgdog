@@ -235,7 +235,7 @@ impl PgDump {
             "loading tables from publication \"{}\" on {} shards [{}]",
             self.publication,
             self.source.shards().len(),
-            self.source.name(),
+            self.source.database_name(),
         );
 
         for (num, shard) in self.source.shards().iter().enumerate() {
@@ -248,7 +248,7 @@ impl PgDump {
                     "shard {} tables are different [{}, {}]",
                     num,
                     server.addr(),
-                    self.source.name()
+                    self.source.database_name()
                 );
             }
         }

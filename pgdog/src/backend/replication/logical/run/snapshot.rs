@@ -21,7 +21,7 @@ pub(crate) struct ClusterSnapshot {
 
 impl ClusterSnapshot {
     pub(crate) fn capture(cluster: &Cluster, config: &pgdog_config::Config) -> Result<Self, Error> {
-        let name = cluster.name();
+        let name = cluster.database_name();
         Ok(Self {
             shards: cluster.shards().len(),
             sharded_tables: sorted_rules(

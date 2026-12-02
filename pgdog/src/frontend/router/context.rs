@@ -68,7 +68,7 @@ impl<'a> RouterContext<'a> {
             transaction,
             copy_mode,
             executable: buffer.is_executable(),
-            two_pc: cluster.two_pc_enabled(),
+            two_pc: cluster.two_phase_commit(),
             sticky,
             query,
             ast: buffer.ast.as_deref(),

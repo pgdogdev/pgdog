@@ -482,7 +482,7 @@ impl QueryEngine {
                 && self
                     .backend
                     .cluster()
-                    .map(|cluster| cluster.reload_schema())
+                    .map(|cluster| cluster.reload_schema_on_ddl())
                     .unwrap_or_default()
             {
                 info!(

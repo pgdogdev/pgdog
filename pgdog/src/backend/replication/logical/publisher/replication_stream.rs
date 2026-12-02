@@ -37,7 +37,7 @@ impl ReplicationStream {
         updater: ReplicationProgressShardUpdater,
     ) -> Self {
         Self {
-            source_name: source.name().to_owned(),
+            source_name: source.database_name().to_owned(),
             dest_cluster: dest.clone(),
             updater,
             stop: watch::Sender::new(None),
@@ -103,7 +103,7 @@ impl ReplicationStream {
             warn!(
                 "replication {} => {} has missing rows: {}",
                 self.source_name,
-                self.dest_cluster.name(),
+                self.dest_cluster.database_name(),
                 missed
             );
         }

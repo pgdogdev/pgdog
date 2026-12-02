@@ -82,7 +82,7 @@ impl ClusterConnection {
 
         let cluster = databases::databases().cluster(self.identity())?;
         self.cluster = Some(cluster);
-        self.query_cancellation = self.cluster()?.get_cancellation_token().child_token();
+        self.query_cancellation = self.cluster()?.cancellation_token().child_token();
         self.reloads += 1;
 
         self.init_mirrors()?;
@@ -232,19 +232,21 @@ impl ClusterConnection {
         let databases = databases::databases();
 
         self.mirrors = databases
-            .mirrors(self.identity())?
+            .mirrors(self.identity())
             .unwrap_or(&[])
             .iter()
             .map(|dest_cluster| {
-                let mirror_config =
-                    databases.mirror_config(self.cluster()?.name(), dest_cluster.name());
-                Mirror::spawn(self.cluster()?.name(), dest_cluster, mirror_config)
+                let mirror_config = databases.mirror_config(
+                    self.cluster()?.database_name(),
+                    dest_cluster.database_name(),
+                );
+                Mirror::spawn(self.cluster()?.database_name(), dest_cluster, mirror_config)
             })
             .collect::<Result<Vec<_>, Error>>()?;
 
         debug!(
             r#"database "{}" has {} mirrors"#,
-            self.cluster()?.name(),
+            self.cluster()?.database_name(),
             self.mirrors.len()
         );
 

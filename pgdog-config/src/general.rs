@@ -1481,9 +1481,7 @@ impl General {
         64 * 1024 * 1024
     }
 
-    /// Default for [`Self::sharding_lookup_timeout`]. Public so the
-    /// value has a single source of truth: `Cluster` falls back to it
-    /// when built without config (tests).
+    /// Default sharding lookup timeout in milliseconds.
     pub fn sharding_lookup_timeout() -> u64 {
         5_000
     }

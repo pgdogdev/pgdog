@@ -4,7 +4,7 @@ use super::QueryEngineContext;
 use crate::config::config;
 use crate::frontend::ClientRequest;
 use crate::net::ProtocolMessage;
-use crate::util::{sanitize_log_sample, user_database_from_params};
+use crate::util::sanitize_log_sample;
 
 pub(super) fn log_query_stdout(context: &QueryEngineContext<'_>, client_request: &ClientRequest) {
     let size_limit = context.query_size_limit;
@@ -36,7 +36,7 @@ pub(super) fn log_query_stdout(context: &QueryEngineContext<'_>, client_request:
     );
     let one_line = one_line.trim();
 
-    let (user, database) = user_database_from_params(context.params);
+    let (user, database) = context.params.user_database();
 
     if let Some(size) = oversize
         && let Some(size_limit) = size_limit
