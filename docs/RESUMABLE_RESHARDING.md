@@ -110,7 +110,7 @@ A crash in `initializing` also leaves a paused row. Abort then drops every slot 
 - Adds pgdog tables to the user's destination shards.
 - The lock gives no fencing: between a lost connection and the relock, another instance can take the lock.
 - A paused run keeps its slots, and the slots hold source WAL until resume or abort.
-- The resumable copy needs 2PC on the destination (`max_prepared_transactions > 0`).
+- Every table copy needs 2PC on the destination, also with `cleanup_on_cancel true`. `max_prepared_transactions` on each destination shard must be at least the number of parallel table copies. The Postgres default of 0 refuses every copy.
 
 # Part 1. Plan
 
@@ -176,9 +176,9 @@ Facts that drive the design:
 - Sharded tables replay with a plain insert. Without origins and watermarks, a replay gives duplicate key errors.
 - Every stop or error runs a cleanup that drops slots and origins.
 - The cutover drops the forward slots before the config swap. The swap is in memory only.
-- Each part copy runs in one transaction per destination shard. A failure before the commit rolls back every shard. Without 2PC, a failure between shard commits leaves the part on some shards only.
-- Copy connections use `synchronous_commit = off`. A destination crash shortly after a copy commit can lose the copy with no error.
-- When the cluster enables 2PC, the copy commits through the 2PC `Manager`. The `Manager` keeps its own WAL and runs its own recovery at startup. Its transaction names carry the instance id, not the run.
+- Before Stage 3, each part copy ran in one transaction per destination shard. A failure before the commit rolled back every shard. Without 2PC, a failure between shard commits left the part on some shards only.
+- Copy connections use `synchronous_commit = off`. Before Stage 3, a destination crash shortly after a copy commit could lose the copy with no error.
+- Before Stage 3, the copy committed through the 2PC `Manager` when the cluster enabled 2PC. The `Manager` keeps its own WAL and runs its own recovery at startup. Its transaction names carry the instance id, not the run. Stage 3 replaces this path, see "Table copy".
 
 ## Stored data
 
@@ -225,7 +225,7 @@ SM2 needs Raft enabled in the control plane. Raft is off by default, and without
 |Copy commit with a state mark|One local row write between prepare and commit|One Raft commit between prepare and commit. Blocks while the control plane is down.|
 |Copy commit with a shard marker|No state write|No state write|
 
-Both modes rely on 2PC for copy durability. Neither mode detects a part lost by a destination failover, unless Stage 3 selects the shard marker.
+Both modes rely on 2PC for copy durability. The shard marker of Stage 3 detects a part that a destination failover lost.
 
 Why SM2 was rejected:
 
@@ -275,10 +275,11 @@ erDiagram
   }
   RESHARDING_COPY {
     uuid resharding_id PK
-    text table_schema PK
-    text table_name PK
     int source_shard PK
-    text copy_lsn
+    oid table_oid PK
+    text table_schema
+    text table_name
+    pg_lsn copy_lsn
   }
 ```
 
@@ -342,7 +343,7 @@ flowchart LR
 |---|---|
 |Take the lock, check the key, insert the row|The first step of the reshard or replication task takes the lock and refuses a key with a row. Then it inserts the row with stage `initializing`. The start command replies with the task id first, so a duplicate key fails the task with `ReshardingExists`, visible in `SHOW TASKS`. The task puts the resumable state into the shared run state.|
 |Hold the lock and the state connection|The shared run state. The lock lives until the run ends or pauses, not until the last copy of the state is dropped.|
-|Skip finished phases|Stage 3: the resharding pipeline reads the stored stage. Today it chooses its phases from the command options only. A row at `copy_tables` cannot resume until copy progress exists (Stage 3).|
+|Skip finished phases|A resume does not skip phases by the stored stage. It runs every phase again, and each phase skips its finished work: the copy skips done parts (Stage 3). Stage 4 adds stage values for the schema phases.|
 |Adopt slots, keep origins|Before it takes the row, the resume loads the stored slots and their origins into the shared run state. Replication then finds them and creates nothing.|
 |Stop, error or lock loss → pause|The existing cleanup paths check the resumable state (Stage 1).|
 |Validation|The command checks the row, the command kind, the slot and the lock before it registers the task, so errors return at once. The task then validates again under the lock: the full command, the slot, the config snapshot, the stage, every slot and every origin.|
@@ -366,7 +367,7 @@ flowchart TD
   B -- yes --> G{Stage}
   C[copy_tables: copy, post-data, table sync] --> G1
   G -- initializing --> XI[Refused: abort only]
-  G -- copy_tables --> X[Refused until Stage 3]
+  G -- copy_tables --> C
   G -- replication --> G1[S2: forward replication] --> H[Cutover in one go]
   H --> R[Reverse replication, not recorded]
 ```
@@ -402,6 +403,10 @@ Abort and resume search shard 0 of the destination. A cutover deletes the row, s
 - Abort builds the slot and origin names from the current shard counts. If the shard count changed during a pause, drop the remaining slots and origins by hand.
 - A hard crash inside cutover, after the row delete, can leave slots with no row. Drop them by hand.
 - A failed forward slot or origin drop in cutover does not stop the cutover. The remaining forward slots keep source WAL until the operator drops them by hand.
+- A new run after `WITH (abort)` is refused while a destination table holds copied rows. Truncate or drop the copied destination tables first.
+- If the release of the table copy fails at the run end, markers and prepared transactions can stay with no row. Remove them by hand, see Stage 3.
+- A stop with `cleanup_on_cancel true`, an abort and a resume connect to every destination shard, also for REPLICATE runs. One unreachable destination shard makes them fail. A failed cleanup keeps the slots, the origins and the row.
+- The check for rows before a copy reads each source child partition by its name on the destination. A destination with another partition layout is refused.
 - The reverse phase after a cutover is not resumable. A stop or an error in the reverse phase drops the reverse slots and origins, also with `cleanup_on_cancel false`. To replicate in the reverse direction again, start REPLICATE.
 
 # Part 3. Stages
@@ -483,7 +488,7 @@ How resume rebuilds the run:
 
 1. The command builds the run state in resume mode. Before it registers the task, it reads the row and checks the command kind, the slot and the lock. A held lock refuses with the lock owner. Without a slot argument, the run takes the stored slot.
 2. The task takes the lock and reads the row again. It validates the full command, the slot, the config snapshot and the stage.
-3. It loads the slots and the origins in parallel. Every slot must exist and still have its WAL. Every origin must exist. The resume never creates a slot or an origin, and never resets origin progress.
+3. It loads the slots and the origins in parallel. Every slot must exist and still have its WAL. At stage `replication`, every origin must exist. The resume never creates a slot, and never resets origin progress. At `copy_tables`, the resume loads the slots only, see Stage 3.
 4. Only after these checks, the task writes the new owner and `resumed_at`. A failed check leaves the row unchanged and releases the lock.
 5. The loaded slots and origins go into the shared run state. Replication finds them and skips creation. A resumed run is always resumable: a stop or an error keeps its slots, origins and row.
 6. A REPLICATE run has no copy, so its table watermarks start at zero. A replicate-only RESHARD run runs its pre-data and post-data schema sync again. Both skip existing objects.
@@ -509,7 +514,7 @@ A resume refuses a row in `initializing`. The stage `replication` is written onl
 
 - Slot: must exist. Refuse if it is missing or its WAL is lost (`wal_status = lost`). Abort still drops a slot that lost its WAL.
 - Origin: must exist. Refuse if it is missing. A new empty origin has no progress, so a replay could apply changes twice or lose them. Never reset the progress of an existing origin.
-- Validator: the lock is free, the format version is known, the config snapshot has no critical mismatch, shard counts match, the stage is `replication`, all slots and origins exist. On failure, only abort is possible.
+- Validator: the lock is free, the format version is known, the config snapshot has no critical mismatch, shard counts match, the stage is `copy_tables` or `replication`, all slots exist. At `replication`, all origins also exist. On failure, only abort is possible.
 
 A RESHARD run that copied data needs copy LSNs as watermarks. Stage 3 stores them. Before Stage 3, only REPLICATE runs and replicate-only RESHARD runs resumed.
 
@@ -517,7 +522,7 @@ A RESHARD run that copied data needs copy LSNs as watermarks. Stage 3 stores the
 
 |#|Scenario|Expected result|
 |---|---|---|
-|4|SIGKILL during REPLICATE replication. Restart. Resume.|Paused before resume. No duplicate keys. Data check passes. Covered by `integration/resharding/resumable.sh`.|
+|4|SIGTERM and SIGKILL of a replicate-only `data-sync`. Resume.|Paused before resume. No duplicate keys. Data check passes. Covered by `integration/replication/resume/run.sh`.|
 |5|Resume of a running run.|Refused with the lock holder. Covered by the Rust test `admin::resharding::resume`.|
 |6|Resume after a destination row was deleted during the pause.|The deleted row does not come back, so no change is applied twice. Covered by `admin::resharding::resume`.|
 
@@ -556,13 +561,14 @@ Goal: COPY_DATA and RESHARD survive a stop or crash during copy and table sync. 
 ### Interface changes
 
 - No new commands.
-- The copy always uses 2PC, on every destination, also with one destination shard and when client 2PC is off. Every destination shard needs `max_prepared_transactions > 0`. A copy start refuses a shard with `0`.
+- The copy always uses 2PC, on every destination, also with one destination shard, when client 2PC is off, and with `cleanup_on_cancel true`. Each parallel table copy holds one prepared transaction on every destination shard. A copy start refuses a destination shard if `max_prepared_transactions` is less than the number of parallel copies: the sum, over the source shards, of the resharding replicas × `resharding_parallel_copies`. The Postgres default of 0 refuses every copy. The check leaves no room for client 2PC or for a second run on the same destination server.
 - The copy runs `PREPARE TRANSACTION` and `COMMIT PREPARED` itself. It does not use the 2PC `Manager` or its WAL. The transaction name is `__pgdog_rsh_<run>_<source shard>_<table oid>_<destination shard>`. These transactions are not in `SHOW TRANSACTIONS`.
 - Copy progress is stored in the table `pgdog.resharding_copy` on each destination shard (shard marker).
+- Every run kind creates `pgdog.resharding_copy` on every destination shard when it touches copy state: the copy, a resume, an abort, a cleanup after `initializing` and the run end. This includes REPLICATE runs that copy nothing. The destination role needs CREATE on every destination shard, and every destination shard must be reachable for these steps.
 - A start command with `WITH (resume)` accepts runs stopped in copy, post-data schema sync, table sync and replication, for all commands. A run at `initializing` is still refused.
 - `WITH (abort)` also finishes the prepared transactions of the run and deletes its markers.
-- A fresh copy into a destination table that has rows is refused before any data moves.
-- New errors: `max_prepared_transactions = 0` on a destination shard; a part lost on some shards; the publication changed after the copy; destination tables with rows that the run did not copy; a prepared transaction with the run prefix that pgdog did not create.
+- A fresh copy into a destination table that has rows is refused before any data moves. Abort keeps the copied rows and deletes the markers, so a new run after an abort is refused until the operator truncates or drops the copied destination tables.
+- New errors: `max_prepared_transactions` below the number of parallel copies on a destination shard; a part lost on some shards; the publication changed after the copy; destination tables with rows that the run did not copy; a prepared transaction with the run prefix that pgdog did not create.
 - Removed errors: `resharding … copied tables, and a copy cannot resume yet`; the wait for the 2PC `Manager` cleanup after a failed copy commit.
 - `[resharding] two_pc_cleanup_timeout` is no longer used by the copy.
 
@@ -595,7 +601,7 @@ sequenceDiagram
 
 Every destination shard gets the transaction and the marker, also when it gets no rows. The marker commits or rolls back with the rows. A committed marker on any shard proves that all shards prepared, because the first commit starts only after all prepares.
 
-If a `PREPARE TRANSACTION` fails, the copy runs `ROLLBACK PREPARED` on the shards that prepared. If a `COMMIT PREPARED` fails, the copy opens new connections and runs `COMMIT PREPARED` again on the failed shards. A failure that is left goes to the retry of the part.
+If a `PREPARE TRANSACTION` fails, the copy runs `ROLLBACK PREPARED` on the shards that prepared, and the part retries. If a `COMMIT PREPARED` fails, the copy opens new connections and runs `COMMIT PREPARED` again on the failed shards. Then it reads the markers of the part. If a shard has no marker, the copy fails with `CopyPartLost`. This error does not retry, so the run stops. Any other failure goes to the retry of the part.
 
 The resolver finishes the prepared transactions of the run. It finds them by the name prefix `__pgdog_rsh_<run>_` in `pg_prepared_xacts` of the current database on each destination shard:
 
@@ -630,9 +636,9 @@ A part copied again gets a later copy LSN. The forward slot was created before e
 
 Nothing else is stored per part. Row counts and attempts are in the logs only.
 
-The part key uses the table OID, not the name. Physical replicas of a source shard have the same OIDs, so a copy from a replica gives the same key. A table that was dropped and created again gets a new OID, so its old part does not count as done. The transaction name holds only numbers, so it needs no escaping.
+The database key of a marker is (run, source shard, table OID). The match with the publication also compares the schema and the table name. Physical replicas of a source shard have the same OIDs, so a copy from a replica gives the same key. A table that was dropped and created again gets a new OID, and a renamed table gets a new name. In both cases, the resume refuses with `ReshardingPublicationChanged`. The transaction name holds the run UUID and numbers only, so it needs no escaping.
 
-A part is one (source publication table, source shard). Child partitions of a partitioned table are separate parts, each with its own copy LSN, also when they map to one destination parent.
+A part is one (source publication table, source shard). Child partitions of a partitioned table are separate parts, each with its own copy LSN, also when they map to one destination parent. The copy writes the rows of a child partition through the destination parent. The check for rows in step 6 reads the destination table with the name of the source child partition. So the destination must have the same partition layout as the source. Otherwise the check fails with an undefined table error.
 
 Postgres flushes `PREPARE TRANSACTION` and `COMMIT PREPARED` to disk, also with `synchronous_commit = off`. So a committed part is complete and durable on every shard.
 
@@ -644,7 +650,7 @@ Postgres flushes `PREPARE TRANSACTION` and `COMMIT PREPARED` to disk, also with 
 |F4: connection lost during `COMMIT PREPARED`|Unknown on one shard|Resolved as F3|
 |F5: failover to an async standby after commit|Part can be missing on one shard|Markers missing on that shard. Refuse.|
 
-Without truncate, a part that a failover lost cannot be copied again, because its rows on other shards stay. Resume can only detect the loss and refuse. The operator then decides.
+Without truncate, a part that a failover lost cannot be copied again, because its rows on other shards stay. Resume can only detect the loss and refuse. The operator then aborts the run, truncates or drops the copied destination tables, and starts a new run.
 
 The table list of the publication and `pg_dump` in schema sync exclude `pgdog.resharding_copy`, as they exclude `pgdog.resharding`. A later run can use this destination as its source.
 
@@ -653,7 +659,7 @@ The table list of the publication and `pg_dump` in schema sync exclude `pgdog.re
 The copy runs these steps in order. Every check that can refuse the run comes before slot creation, so a refused fresh run creates nothing.
 
 1. Load the publication tables. Check the replica identity.
-2. Create `pgdog.resharding_copy` on every destination shard. Check `max_prepared_transactions` on every destination shard.
+2. Create `pgdog.resharding_copy` on every destination shard. Check that `max_prepared_transactions` on every destination shard is at least the number of parallel copies.
 3. Run the resolver for all parts of the run. It runs before slot creation, because a new logical slot waits for running transactions, and a prepared transaction counts as running when the source and the destination are on one server.
 4. Read the markers and give each part its status. Refuse lost parts.
 5. Refuse if the publication changed:
@@ -678,18 +684,22 @@ The copy and the run end:
 
 - A stop or a crash leaves the prepared transactions and the markers on the destination. The next retry, resume, abort or cleanup resolves them.
 - Abort, and a cleanup on stop with `cleanup_on_cancel true`, resolve the prepared transactions of the run and delete its markers first. On an error, they keep the slots, origins and row, so that a later abort can finish.
-- The run end (cutover, or the end of a run without replication) deletes the row, then resolves the prepared transactions and deletes the markers. A failure there only logs a warning.
+- The run end has two paths:
+  - `finish_run` (cutover, the end of COPY_DATA, the end of a RESHARD run without replication) deletes the row first, then resolves the prepared transactions and deletes the markers. A failure there only logs a warning. Markers and prepared transactions can then stay with no row, and `WITH (abort)` fails with `NoResharding`. Remove them by hand: `DELETE FROM pgdog.resharding_copy WHERE resharding_id = '<run>'` and `ROLLBACK PREPARED` for each `__pgdog_rsh_<run>_*` transaction, on every destination shard.
+  - `complete_run` (the end of a REPLICATE run) releases the copy first. A failure there keeps the slots, the origins and the row, so a later abort can finish.
 
 ### Tests
 
 |#|Scenario|Expected result|
 |---|---|---|
-|6|STOP_TASK during copy. Resume.|Complete parts not copied again. No truncate. Data check passes. Covered by `integration/resharding/resumable_copy.sh`.|
-|7|SIGKILL during copy. Restart. Resume.|As 6. No prepared transactions remain. The source slot count does not grow. Covered by `resumable_copy.sh`.|
-|8|Pause after copy. Add a table to the publication. Resume.|Refused. Covered by `resumable_copy.sh`.|
-|13|pgdog stops after all shards prepare, before the first `COMMIT PREPARED`. Resume.|Rolled back and copied again. Covered by the Rust test `run::copy::test::resolve_rolls_back_without_committed_marker` and by `integration/copy_data/commit_sync`.|
-|14|pgdog stops after shard 0 commits, before shard 1. Resume.|Shard 1 committed. Part not copied again. Covered by `run::copy::test::resolve_commits_after_one_shard_committed` and by `integration/copy_data/commit_sync`.|
-|15|Kill a destination Postgres right after a part commits. Restart it. Resume.|The part is still there. Data check passes. Covered by `resumable_copy.sh`.|
+|6|STOP_TASK during copy. Resume.|Complete parts not copied again. No truncate. Data check passes. Covered by `integration/copy_data/resume/run.sh`.|
+|7|SIGKILL during copy. Resume.|As 6. No prepared transactions remain. Covered by `integration/copy_data/resume/run.sh`.|
+|8|Pause during copy. Drop a copied table. Resume.|Refused. Covered by the Rust test `tests::copy_data::copy_refuses_a_copied_part_outside_the_publication`.|
+|13|pgdog stops after all shards prepare, before the first `COMMIT PREPARED`. Resume.|Rolled back and copied again. Covered by the Rust test `run::copy::test::resolve_rolls_back_without_committed_marker`.|
+|14|pgdog stops after shard 0 commits, before shard 1. Resume.|Shard 1 committed. Part not copied again. Covered by `run::copy::test::resolve_commits_after_one_shard_committed`.|
+|15|Kill a destination Postgres right after a part commits. Restart it. Resume.|The part is still there. Not covered by an automatic test.|
+|16|The link to one destination shard breaks during `PREPARE TRANSACTION` or `COMMIT PREPARED`, while pgdog runs.|The prepared shards roll back and the part retries, or the failed shards commit on new connections. Each shard holds its rows once, and no prepared transaction stays. Covered by `integration/copy_data/commit_sync`.|
+|17|One COPY_DATA run is stopped and resumed in the copy and in the replication, with SIGKILL and STOP_TASK, while pgbench writes. Then cutover.|Every resume continues the run. A resume is refused before the run, while it runs and after the cutover. All data is on the destination. Covered by `integration/resharding/resume.sh`.|
 
 Rust tests on a real Postgres also cover: a lost part; a prepared transaction with the run prefix that pgdog did not create; a PREPARE failure that rolls back the prepared shards; a retry that finds the commit of an earlier attempt; a copy that skips done parts; a fresh copy into a non-empty table; a copied part that left the publication; the release of markers and prepared transactions by abort, cleanup and run end; and a resume at `copy_tables` with slots and without origins.
 

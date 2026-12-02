@@ -765,6 +765,8 @@ mod test {
         let dest = crate::backend::databases::databases()
             .cluster(("pgdog", Some("pgdog")))
             .unwrap();
+        crate::backend::replication::logical::run::copy::test::rollback_copy_transactions(&dest)
+            .await;
         let run = ReshardingId::generate();
         let mut markers = CopyMarkers::connect(&dest, run).await.unwrap();
         let table = |oid: u32, name: &str| Table {

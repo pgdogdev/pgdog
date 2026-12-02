@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use super::super::ReshardingKey;
 use super::{Cluster, Error, Lsn, PartKey, ReshardingId, Table};
 use crate::backend::replication::logical::data_sync::shards_with_rows;
-use crate::backend::replication::publisher::PublicationTable;
 
 #[derive(Debug)]
 pub(crate) struct CopyParts {
@@ -80,16 +79,19 @@ impl CopyParts {
     }
 
     async fn check_empty(&self, dest: &Cluster) -> Result<(), Error> {
-        let mut copied: HashSet<&PublicationTable> = HashSet::new();
-        for table in self.done.values().flatten() {
-            copied.insert(&table.table);
-        }
+        let copied: HashSet<_> = self
+            .done
+            .values()
+            .flatten()
+            .map(|table| (&table.table.schema, &table.table.name))
+            .collect();
 
         let mut checked = HashSet::new();
         let mut not_empty = vec![];
         for table in self.pending.values().flatten() {
             let table = &table.table;
-            if copied.contains(table) || !checked.insert(table) {
+            let key = (&table.schema, &table.name);
+            if copied.contains(&key) || !checked.insert(key) {
                 continue;
             }
             let shards = shards_with_rows(dest, table).await?;

@@ -7,7 +7,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::publisher::{Permanent, ReplicationSlot, Table, permanent_slot_name};
+use super::publisher::{
+    Permanent, ReplicationSlot, Table, permanent_slot_name, resolve_resharding_replicas,
+};
 use super::run::copy::{CopyMarkers, CopyParts};
 use super::run::{
     ConfigSnapshot, FORMAT_VERSION, ReshardingCommand, ReshardingKey, ReshardingRecord,
@@ -597,7 +599,9 @@ impl ReshardingState {
     pub(crate) async fn prepare_copy(&self) -> Result<CopyParts, Error> {
         let (run, finished) = self.run_and_stage()?;
         let mut markers = CopyMarkers::connect(&self.destination, run).await?;
-        markers.require_prepared_transactions().await?;
+        markers
+            .require_prepared_transactions(self.parallel_copies())
+            .await?;
         markers.resolve(None).await?;
         let copied = markers.done(None).await?;
 
@@ -617,6 +621,15 @@ impl ReshardingState {
             Some(run) => Ok((run.id, run.stage >= Stage::Replication)),
             None => Err(Error::NoResharding(self.run_key().to_string())),
         }
+    }
+
+    fn parallel_copies(&self) -> usize {
+        let per_replica = self.destination.resharding_parallel_copies().max(1);
+        self.source
+            .shards()
+            .iter()
+            .map(|shard| resolve_resharding_replicas(shard).len() * per_replica)
+            .sum()
     }
 
     pub(crate) async fn set_stage(&self, stage: Stage) -> Result<(), Error> {
@@ -805,7 +818,8 @@ async fn release_copy(destination: &Cluster, run: ReshardingId) -> Result<(), Er
 /// Release the table copy, drop the slots and origins, then the run's row, and release its lock.
 async fn close(run: Option<RecordedRun>, slots: Slots, origins: Origins) -> Result<(), Error> {
     let result = async {
-        if let Some(run) = &run {
+        // A run at initializing has no copy to release.
+        if let Some(run) = run.as_ref().filter(|run| run.stage > Stage::Initializing) {
             release_copy(&run.destination, run.id).await?;
         }
         remove_objects(slots, origins).await?;

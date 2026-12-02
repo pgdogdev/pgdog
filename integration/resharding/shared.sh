@@ -4,7 +4,7 @@ DEFAULT_BIN="${SCRIPT_DIR}/../../target/debug/pgdog"
 PGDOG_BIN=${PGDOG_BIN:-$DEFAULT_BIN}
 PGDOG_PID=""
 PGBENCH_PID=""
-MIGRATION_PID=""
+RESHARDING_PID=""
 PGDOG_ARGS=(--config "${SCRIPT_DIR}/pgdog.toml" --users "${SCRIPT_DIR}/users.toml")
 SYNC_ARGS=(--from-database source --to-database destination --publication pgdog)
 
@@ -37,7 +37,7 @@ cleanup() {
         echo ""
     fi
 
-    kill -TERM "${MIGRATION_PID:-}" 2>/dev/null || true
+    kill -TERM "${RESHARDING_PID:-}" 2>/dev/null || true
     kill -TERM "${PGBENCH_PID:-}" 2>/dev/null || true
     kill -TERM "${PGDOG_PID:-}" 2>/dev/null || true
     (cd "${SCRIPT_DIR}" && docker compose down -v) || true
@@ -113,13 +113,13 @@ start_pgbench() {
 
 start_data_sync() {
     run_logged "${DATA_SYNC_LOG:-}" "${PGDOG_BIN}" "${PGDOG_ARGS[@]}" data-sync "${SYNC_ARGS[@]}" "$@"
-    MIGRATION_PID="$!"
+    RESHARDING_PID="$!"
 }
 
 stop_data_sync() {
-    kill "-${1:-TERM}" "${MIGRATION_PID}" 2>/dev/null || true
-    wait "${MIGRATION_PID}" 2>/dev/null || true
-    MIGRATION_PID=""
+    kill "-${1:-TERM}" "${RESHARDING_PID}" 2>/dev/null || true
+    wait "${RESHARDING_PID}" 2>/dev/null || true
+    RESHARDING_PID=""
 }
 
 stop_pgbench() {
@@ -315,37 +315,21 @@ replace_copy_with_replicate() {
     local column="$2"
 
     # Capture `UPDATE N` from psql so we can log how many -copy rows were cleaned up.
+    # The lock waits for INSERTs that pgbench sent before it stopped.
     local tag
-    tag=$(psql source -c "UPDATE ${table} SET ${column} = regexp_replace(${column}, '-copy\$', '-replicate') WHERE ${column} LIKE '%-copy';" | grep -E '^UPDATE')
+    tag=$(psql source -v ON_ERROR_STOP=1 \
+        -c 'BEGIN' \
+        -c "LOCK TABLE ${table} IN SHARE ROW EXCLUSIVE MODE" \
+        -c "UPDATE ${table} SET ${column} = regexp_replace(${column}, '-copy\$', '-replicate') WHERE ${column} LIKE '%-copy'" \
+        -c 'COMMIT' | grep -E '^UPDATE')
     local updated="${tag#UPDATE }"
     echo "${table}.${column}: replace_copy updated ${updated} rows on source"
-}
-
-wait_for_source_writes() {
-    local deadline=$((SECONDS + 60))
-    local port count active
-    while true; do
-        active=0
-        for port in 15432 15433; do
-            count=$(pg_sql "${port}" "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND state = 'active' AND pid <> pg_backend_pid()") || return 1
-            active=$((active + count))
-        done
-        if [ "${active}" -eq 0 ]; then
-            return 0
-        fi
-        if [ "${SECONDS}" -ge "${deadline}" ]; then
-            echo "ERROR: ${active} queries still run on the source 60s after pgbench stopped"
-            return 1
-        fi
-        sleep 0.1
-    done
 }
 
 prepare_resharding_verification() {
     sleep 10
 
     stop_pgbench
-    wait_for_source_writes
 
     replace_copy_with_replicate tenants name
     replace_copy_with_replicate accounts full_name
@@ -389,8 +373,8 @@ wait_for_replication_catchup() {
         if [ "${#missing[@]}" -eq 0 ]; then
             break
         fi
-        if [ -n "${MIGRATION_PID}" ] && ! kill -0 "${MIGRATION_PID}" 2>/dev/null; then
-            echo "ERROR: migration process exited before replication caught up"
+        if [ -n "${RESHARDING_PID}" ] && ! kill -0 "${RESHARDING_PID}" 2>/dev/null; then
+            echo "ERROR: resharding process exited before replication caught up"
             return 1
         fi
         if ! kill -0 "${PGDOG_PID}" 2>/dev/null; then
@@ -590,4 +574,69 @@ verify() {
         wait_for_replication_catchup &&
         pgdog_cli schema-sync --validation &&
         verify_resharding_data
+}
+
+NO_RESHARDING='no unfinished resharding source -> destination (pgdog)'
+RESHARDING_LOCKED='is owned by another session'
+
+assert_eq() {
+    if [ "$1" != "$2" ]; then
+        echo "$3: got '$1', expected '$2'" >&2
+        return 1
+    fi
+}
+
+wait_until() {
+    local seconds="$1"
+    shift
+    local deadline=$((SECONDS + seconds))
+    until "$@"; do
+        if [ "${SECONDS}" -ge "${deadline}" ]; then
+            echo "$* is not true within ${seconds}s"
+            psql admin -c 'SHOW TASKS'
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
+resharding_stage() {
+    local rows
+    rows=$(psql admin -tAc 'SHOW RESHARDING') || return 1
+    grep '^source|destination|' <<< "${rows}" | cut -d'|' -f5 || true
+}
+
+cli_fails_with() {
+    local expected="$1"
+    local command="$2"
+    local output
+    shift 2
+    if output=$(timeout 120 "${PGDOG_BIN}" "${PGDOG_ARGS[@]}" "${command}" "${SYNC_ARGS[@]}" "$@" 2>&1); then
+        echo "pgdog ${command} $* must fail, returned:" >&2
+        tail -n 20 <<< "${output}" >&2
+        return 1
+    fi
+    if [[ "${output}" != *"${expected}"* ]]; then
+        echo "pgdog ${command} $* failed without '${expected}':" >&2
+        tail -n 20 <<< "${output}" >&2
+        return 1
+    fi
+}
+
+create_bulk_table() {
+    pg_sql 15432 "CREATE TABLE $1 (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, payload TEXT NOT NULL)" > /dev/null
+    pg_sql 15433 "CREATE TABLE $1 (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, payload TEXT NOT NULL)" > /dev/null
+    pg_sql 15432 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(1, 300000) g" > /dev/null
+    pg_sql 15433 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(300001, 600000) g" > /dev/null
+}
+
+bulk_copy_running() {
+    local port count
+    for port in 15432 15433; do
+        count=$(pg_sql "${port}" "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE 'COPY %$1%'") || return 1
+        if [ "${count}" -gt 0 ]; then
+            return 0
+        fi
+    done
+    return 1
 }

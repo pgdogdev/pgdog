@@ -1,5 +1,6 @@
 [general]
 resharding_replication_retry_min_delay = 100
+resharding_parallel_copies = 4
 
 [[databases]]
 name = "source"

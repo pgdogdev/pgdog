@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-use super::super::run::copy::{CopyMarker, finish_prepared};
+use super::super::run::copy::{CopyMarker, CopyMarkers, finish_prepared};
 use super::super::{CopyStatement, Error};
 use super::connect_primary;
 
@@ -311,6 +311,7 @@ impl CopySubscriber {
             .copied()
             .filter(|shard| failed.iter().all(|(other, _)| other != shard))
             .collect();
+
         if let Some((_, error)) = failed.into_iter().next() {
             let kept = self
                 .two_pc_on_shards(&prepared, "ROLLBACK PREPARED", marker)
@@ -332,6 +333,7 @@ impl CopySubscriber {
             .into_iter()
             .map(|(shard, _)| shard)
             .collect();
+
         if retry.is_empty() {
             return Ok(());
         }
@@ -345,7 +347,23 @@ impl CopySubscriber {
         }))
         .await
         .into_iter()
-        .collect()
+        .collect::<Result<(), Error>>()?;
+
+        // after finishing the transactions, verify we have all the copy markers present,
+        // since we treat non-existing transactions as success in finish_prepared
+        let mut markers = CopyMarkers::connect(cluster, marker.run).await?;
+        if markers
+            .done(Some(marker.part.id))
+            .await?
+            .contains_key(&marker.part)
+        {
+            Ok(())
+        } else {
+            Err(Error::CopyPartLost {
+                part: marker.part.to_string(),
+                shards: shards.to_vec(),
+            })
+        }
     }
 
     async fn two_pc_on_shards(
@@ -427,6 +445,7 @@ mod test {
         backend::{
             databases::databases,
             pool::LbRequest,
+            replication::logical::run::copy::test::rollback_copy_transactions,
             replication::logical::run::copy::{CopyMarkers, PartId, PartKey},
             replication::publisher::{Lsn, PublicationTable},
             server::test::test_server,
@@ -520,6 +539,7 @@ mod test {
     async fn test_subscriber() {
         crate::logger();
         let cluster = cluster();
+        rollback_copy_transactions(&cluster).await;
         let run = ReshardingId::generate();
         let mut markers = CopyMarkers::connect(&cluster, run).await.unwrap();
         let marker = marker(run, 2001, "sharded");
@@ -552,6 +572,7 @@ mod test {
     async fn prepare_failure_rolls_back_prepared_shards() {
         crate::logger();
         let cluster = cluster();
+        rollback_copy_transactions(&cluster).await;
         let run = ReshardingId::generate();
         let mut markers = CopyMarkers::connect(&cluster, run).await.unwrap();
         let marker = marker(run, 2002, "copy_prepare_failure");

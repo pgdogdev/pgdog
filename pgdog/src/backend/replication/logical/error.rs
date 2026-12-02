@@ -302,9 +302,13 @@ pub(crate) enum Error {
     NoResharding(String),
 
     #[error(
-        "destination shard {0} has max_prepared_transactions = 0; the table copy needs prepared transactions"
+        "destination shard {shard} has max_prepared_transactions = {max}; the table copy needs at least {required}"
     )]
-    PreparedTransactionsDisabled(usize),
+    PreparedTransactionsTooFew {
+        shard: usize,
+        max: i64,
+        required: usize,
+    },
 
     #[error(
         "copy of {part} is lost on destination shards {shards:?}; abort the resharding with WITH (abort) and start again"

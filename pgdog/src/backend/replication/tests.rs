@@ -32,7 +32,7 @@ use crate::{
         server::test::test_server,
     },
     config::{config, set},
-    util::sync::WorkerPool,
+    util::{sql::quote_literal, sync::WorkerPool},
 };
 use pgdog_stats::{
     ReplicationStatus, ReshardStatus, ReshardingId, TaskDefinitionKind, TaskProgress, TaskStatus,
@@ -253,6 +253,7 @@ async fn reset_test_database(
              WHERE datname = '{database}' AND pid <> pg_backend_pid()"
         ))
         .await?;
+    rollback_test_prepared_transactions(admin, database).await?;
     drop_test_slots(admin, database).await?;
 
     let mut server = Server::connect(
@@ -277,6 +278,36 @@ async fn reset_test_database(
              CREATE SCHEMA public",
         )
         .await?;
+    Ok(())
+}
+
+async fn rollback_test_prepared_transactions(
+    admin: &mut Server,
+    database: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let gids: Vec<String> = admin
+        .fetch_all(format!(
+            "SELECT gid FROM pg_prepared_xacts WHERE database = '{database}'"
+        ))
+        .await?;
+    if gids.is_empty() {
+        return Ok(());
+    }
+    let mut server = Server::connect(
+        &Address {
+            database_name: database.into(),
+            ..Address::new_test()
+        },
+        ServerOptions::default(),
+        ConnectReason::Resharding,
+        Default::default(),
+    )
+    .await?;
+    for gid in gids {
+        server
+            .execute_checked(format!("ROLLBACK PREPARED {}", quote_literal(&gid)))
+            .await?;
+    }
     Ok(())
 }
 

@@ -30,6 +30,21 @@ async fn shard(dest: &Cluster, number: usize) -> Server {
     connect_primary(&dest.shards()[number]).await.unwrap()
 }
 
+pub(crate) async fn rollback_copy_transactions(dest: &Cluster) {
+    for (number, shard) in dest.shards().iter().enumerate() {
+        let mut server = connect_primary(shard).await.unwrap();
+        let gids = server
+            .fetch_all::<String>(PreparedTransactions::request(GID_PREFIX))
+            .await
+            .unwrap();
+        for gid in gids {
+            finish_prepared(&mut server, &gid, number, false)
+                .await
+                .unwrap();
+        }
+    }
+}
+
 async fn prepare(dest: &Cluster, marker: &CopyMarker) {
     for number in 0..dest.shards().len() {
         let mut server = shard(dest, number).await;
@@ -82,6 +97,7 @@ fn gid_parses_back() {
 #[tokio::test]
 async fn resolve_rolls_back_without_committed_marker() {
     let dest = cluster();
+    rollback_copy_transactions(&dest).await;
     let run = ReshardingId::generate();
     let mut markers = CopyMarkers::connect(&dest, run).await.unwrap();
     let marker = marker(run, 1001, "copy_resolve_rollback");
@@ -98,6 +114,7 @@ async fn resolve_rolls_back_without_committed_marker() {
 #[tokio::test]
 async fn resolve_commits_after_one_shard_committed() {
     let dest = cluster();
+    rollback_copy_transactions(&dest).await;
     let run = ReshardingId::generate();
     let mut markers = CopyMarkers::connect(&dest, run).await.unwrap();
     let marker = marker(run, 1002, "copy_resolve_commit");
@@ -122,6 +139,7 @@ async fn resolve_commits_after_one_shard_committed() {
 #[tokio::test]
 async fn resolve_keeps_other_parts_and_runs() {
     let dest = cluster();
+    rollback_copy_transactions(&dest).await;
     let run = ReshardingId::generate();
     let other_run = ReshardingId::generate();
     let mut markers = CopyMarkers::connect(&dest, run).await.unwrap();
@@ -148,6 +166,7 @@ async fn resolve_keeps_other_parts_and_runs() {
 #[tokio::test]
 async fn marker_on_some_shards_is_lost() {
     let dest = cluster();
+    rollback_copy_transactions(&dest).await;
     let run = ReshardingId::generate();
     let mut markers = CopyMarkers::connect(&dest, run).await.unwrap();
     let marker = marker(run, 1005, "copy_part_lost");
@@ -172,6 +191,7 @@ async fn marker_on_some_shards_is_lost() {
 #[tokio::test]
 async fn resolve_refuses_unknown_gid() {
     let dest = cluster();
+    rollback_copy_transactions(&dest).await;
     let run = ReshardingId::generate();
     let mut markers = CopyMarkers::connect(&dest, run).await.unwrap();
     let gid = format!("{}not_ours", run_prefix(run));

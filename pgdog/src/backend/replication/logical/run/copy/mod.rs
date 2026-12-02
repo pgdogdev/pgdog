@@ -21,7 +21,7 @@ use crate::util::sql::quote_literal;
 mod parts;
 mod queries;
 #[cfg(test)]
-mod test;
+pub(crate) mod test;
 
 pub(crate) use parts::CopyParts;
 
@@ -111,16 +111,24 @@ impl CopyMarkers {
         Ok(Self { run, shards })
     }
 
-    pub(crate) async fn require_prepared_transactions(&mut self) -> Result<(), Error> {
+    pub(crate) async fn require_prepared_transactions(
+        &mut self,
+        required: usize,
+    ) -> Result<(), Error> {
         let maxima = join_all(
             self.shards
                 .iter_mut()
                 .map(|server| server.fetch_all::<i64>(MaxPreparedTransactions::request(()))),
         )
         .await;
-        for (number, max) in maxima.into_iter().enumerate() {
-            if max?.first().is_none_or(|max| *max == 0) {
-                return Err(Error::PreparedTransactionsDisabled(number));
+        for (shard, max) in maxima.into_iter().enumerate() {
+            let max = max?.first().copied().unwrap_or_default();
+            if usize::try_from(max).unwrap_or_default() < required {
+                return Err(Error::PreparedTransactionsTooFew {
+                    shard,
+                    max,
+                    required,
+                });
             }
         }
         Ok(())
