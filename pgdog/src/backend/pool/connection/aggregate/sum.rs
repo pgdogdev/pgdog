@@ -81,7 +81,7 @@ impl Sum {
 fn add_integer(sum: &mut i128, value: i128, data_type: DataType) -> Result<(), TypeError> {
     *sum = sum
         .checked_add(value)
-        .ok_or(TypeError::NumericOutOfRange(data_type))?;
+        .ok_or_else(|| TypeError::NumericOutOfRange(data_type))?;
     Ok(())
 }
 

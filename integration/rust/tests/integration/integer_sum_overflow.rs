@@ -42,22 +42,24 @@ async fn integer_sum_bounds_across_shards() -> Result<(), Box<dyn std::error::Er
                         .await?;
                 }
 
-                let query =
-                    format!("SELECT SUM(amount)::{sql_type} FROM integer_sum_overflow_test");
-                let reference = format!(
-                    "SELECT SUM(amount)::{sql_type}
-                     FROM (VALUES ('{left}'::bigint), ('{right}'::bigint)) AS sample(amount)"
-                );
                 for binary in [false, true] {
+                    // These queries interpolate only a fixed type name and integer fixtures.
+                    let query = unsafe_sql!(
+                        "SELECT SUM(amount)::{sql_type} FROM integer_sum_overflow_test"
+                    );
+                    let reference = unsafe_sql!(
+                        "SELECT SUM(amount)::{sql_type}
+                         FROM (VALUES ('{left}'::bigint), ('{right}'::bigint)) AS sample(amount)"
+                    );
                     let actual = if binary {
-                        sqlx::query(&query).fetch_one(sharded).await
+                        sqlx::query(query).fetch_one(sharded).await
                     } else {
-                        sharded.fetch_one(query.as_str()).await
+                        sharded.fetch_one(query).await
                     };
                     let postgres = if binary {
-                        sqlx::query(&reference).fetch_one(&direct).await
+                        sqlx::query(reference).fetch_one(&direct).await
                     } else {
-                        direct.fetch_one(reference.as_str()).await
+                        direct.fetch_one(reference).await
                     };
                     for row in [postgres, actual] {
                         if let Some(expected) = expected {
