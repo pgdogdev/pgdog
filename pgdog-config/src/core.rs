@@ -11,9 +11,9 @@ use tracing::{error, info, warn};
 use crate::sharding::ShardedSchema;
 use crate::util::random_string;
 use crate::{
-    EnumeratedDatabase, Memory, OmnishardedTable, PassthroughAuth, PreparedStatementsLevel,
-    QueryParser, QueryParserLevel, ReadWriteSplit, RewriteMode, Role, ShardedMappingKey,
-    ShardedTableConfig, SystemCatalogsBehavior, system_catalogs,
+    EnumeratedDatabase, LoadBalancer, LsnFallback, Memory, OmnishardedTable, PassthroughAuth,
+    PreparedStatementsLevel, QueryParser, QueryParserLevel, ReadWriteSplit, RewriteMode, Role,
+    ShardedMappingKey, ShardedTableConfig, SystemCatalogsBehavior, system_catalogs,
 };
 
 use super::database::Database;
@@ -124,6 +124,7 @@ impl ConfigAndUsers {
         self.users.check(&self.config);
         self.validate_server_auth()?;
         self.validate_database_tls()?;
+        self.validate_lsn_fallback()?;
         Ok(())
     }
 
@@ -141,6 +142,35 @@ impl ConfigAndUsers {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Without LSN checks every replica stays at LSN 0, so `lsn_fallback = "error"`
+    /// would fail every read that has a `pgdog_lsn` comment.
+    fn validate_lsn_fallback(&self) -> Result<(), Error> {
+        if self.config.general.lsn_checks_enabled() {
+            return Ok(());
+        }
+
+        let section = &self.config.load_balancer;
+        if section.lsn_fallback() == LsnFallback::Error {
+            return Err(Error::ParseError(
+                "\"load_balancer.lsn_fallback\" is \"error\" but LSN checks are disabled; set \"lsn_check_delay\" to enable them".into(),
+            ));
+        }
+
+        if let Some(user) = self
+            .users
+            .users
+            .iter()
+            .find(|user| user.load_balancer.or(section).lsn_fallback() == LsnFallback::Error)
+        {
+            return Err(Error::ParseError(format!(
+                "user \"{}\": \"load_balancer.lsn_fallback\" is \"error\" but LSN checks are disabled; set \"lsn_check_delay\" to enable them",
+                user.name,
+            )));
+        }
+
         Ok(())
     }
 
@@ -344,6 +374,10 @@ pub struct Config {
     /// <https://docs.pgdog.dev/configuration/pgdog.toml/otel/>
     #[serde(default)]
     pub otel: Otel,
+
+    /// Load balancer settings.
+    #[serde(default)]
+    pub load_balancer: LoadBalancer,
 
     /// HashiCorp Vault settings, required for users configured with `server_auth = "vault"`.
     pub vault: Option<Vault>,
@@ -688,6 +722,13 @@ impl Config {
         if self.general.query_parser_enabled {
             warn!(r#""query_parser_enabled" is deprecated, use "query_parser" = "on" instead"#);
             self.general.query_parser = QueryParserLevel::On;
+        }
+
+        #[allow(deprecated)]
+        if self.general.read_write_split == ReadWriteSplit::IncludePrimaryIfReplicaLag {
+            warn!(
+                r#""read_write_split" = "include_primary_if_replica_lag" is deprecated, use "load_balancer.lsn_fallback" to choose what happens when no replica has reached the requested LSN"#
+            );
         }
 
         if !self.sharded_mappings.is_empty() {

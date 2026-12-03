@@ -9,7 +9,7 @@ use tracing::warn;
 use super::core::Config;
 use super::pooling::PoolerMode;
 use crate::util::random_string;
-use crate::{AuthType, ReadWriteSplit, RoleConfig};
+use crate::{AuthType, LoadBalancer, ReadWriteSplit, RoleConfig};
 use schemars::JsonSchema;
 
 /// Plugins are dynamically loaded at PgDog startup. These settings control which plugins are loaded.
@@ -89,6 +89,14 @@ impl Users {
                         }
                     }
                 }
+            }
+
+            #[allow(deprecated)]
+            if user.read_write_split == Some(ReadWriteSplit::IncludePrimaryIfReplicaLag) {
+                warn!(
+                    r#"user "{}" (database "{}"): "read_write_split" = "include_primary_if_replica_lag" is deprecated, use "load_balancer.lsn_fallback" to choose what happens when no replica has reached the requested LSN"#,
+                    user.name, user.database
+                );
             }
 
             if user.server_password.is_none()
@@ -453,6 +461,10 @@ pub struct User {
 
     /// Read-write split algorithm to use for this user.
     pub read_write_split: Option<ReadWriteSplit>,
+
+    /// Load balancer settings for this user. Keys set here win over `[load_balancer]`.
+    #[serde(default)]
+    pub load_balancer: LoadBalancer,
 
     /// Keys that no field of this struct recognized.
     #[serde(flatten)]

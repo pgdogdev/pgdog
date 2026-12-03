@@ -146,6 +146,7 @@ impl Error {
                 PoolError::CheckoutTimeout
                     | PoolError::AllReplicasDown
                     | PoolError::NoReplicaWithLabel
+                    | PoolError::NoReplicaAtLsn
             )
         )
     }

@@ -10,13 +10,14 @@ use std::{
 };
 
 use rand::seq::SliceRandom;
+use smallvec::SmallVec;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{config::config, net::messages::FrontendPid};
 use crate::{
-    config::{LoadBalancingStrategy, ReadWriteSplit, Role},
+    config::{LoadBalancerConfig, LoadBalancingStrategy, LsnFallback, ReadWriteSplit, Role},
     net::Parameters,
 };
 
@@ -37,36 +38,40 @@ pub(crate) use target_health::*;
 #[cfg(test)]
 mod test;
 
-/// Read target state that decides if the primary can serve a read.
-trait Candidate {
-    fn role(&self) -> Role;
-    fn banned(&self) -> bool;
-}
+/// Read targets selected for one request.
+type Targets<'a> = SmallVec<[&'a Target; 32]>;
 
-impl Candidate for &Target {
-    fn role(&self) -> Role {
-        Target::role(self)
-    }
-
-    fn banned(&self) -> bool {
-        self.ban.banned()
-    }
-}
-
-fn has_unbanned_replica(candidates: &[impl Candidate]) -> bool {
+fn has_replica(candidates: &[&Target]) -> bool {
     candidates
         .iter()
-        .any(|target| target.role() == Role::Replica && !target.banned())
+        .any(|target| target.role() == Role::Replica)
+}
+
+fn has_unbanned_replica(candidates: &[&Target]) -> bool {
+    candidates
+        .iter()
+        .any(|target| target.role() == Role::Replica && !target.ban.banned())
 }
 
 /// Decide if the primary stays in `candidates` for a read.
 ///
-/// `candidates` must already exclude resharding-only targets and replicas
-/// behind the requested LSN.
+/// `candidates` must already exclude resharding-only targets, targets without
+/// the requested label, and replicas behind the requested LSN.
 ///
 #[doc = include_str!("primary_reads.md")]
-fn primary_reads(rw_split: ReadWriteSplit, read_only: bool, candidates: &[impl Candidate]) -> bool {
+fn primary_reads(
+    rw_split: ReadWriteSplit,
+    read_only: bool,
+    candidates: &[&Target],
+    strict_lsn: bool,
+) -> bool {
     use ReadWriteSplit::*;
+
+    // No replica reached the LSN and the fallback is disabled:
+    // only a primary that takes normal reads may serve.
+    if strict_lsn {
+        return rw_split == IncludePrimary && !read_only;
+    }
 
     let has_unbanned_replica = || has_unbanned_replica(candidates);
 
@@ -75,19 +80,18 @@ fn primary_reads(rw_split: ReadWriteSplit, read_only: bool, candidates: &[impl C
         IncludePrimary => !(read_only && has_unbanned_replica()),
         // Include primary only if all replicas have been eliminated by the replica
         // lag filter or are banned.
+        #[allow(deprecated)]
         IncludePrimaryIfReplicaLag => !has_unbanned_replica(),
         IncludePrimaryIfReplicaBanned => {
             !(read_only && has_unbanned_replica())
                 && (candidates
                     .iter()
-                    .any(|target| target.role() == Role::Replica && target.banned())
+                    .any(|target| target.role() == Role::Replica && target.ban.banned())
                     || candidates.len() == 1) // The second condition is for when there is only the primary (just one target, doesn't matter what role it is).
         }
         // Read from primary only if there is no replicas at all.
         // If replicas are banned that will lead to [`Error::AllReplicasDown`]
-        ExcludePrimary => !candidates
-            .iter()
-            .any(|target| target.role() == Role::Replica),
+        ExcludePrimary => !has_replica(candidates),
         // We read from the primary anyway if we have no available replicas.
         // PreferPrimary makes all queries writes. If a query lands here,
         // it's because of pgdog.role=replica.
@@ -165,6 +169,8 @@ pub(crate) struct LoadBalancer {
     pub(super) elected_primary: Arc<watch::Sender<Option<Pool>>>,
     /// Read/write split.
     pub(super) rw_split: ReadWriteSplit,
+    /// Load balancer settings from `[load_balancer]`, user override applied.
+    pub(super) config: LoadBalancerConfig,
 }
 
 impl LoadBalancer {
@@ -172,21 +178,21 @@ impl LoadBalancer {
     pub(crate) fn new(
         primary: &Option<Pool>,
         addrs: &[PoolConfig],
+        lb_config: LoadBalancerConfig,
+        // TODO: migrate parameters below to the lb_config
         lb_strategy: LoadBalancingStrategy,
         rw_split: ReadWriteSplit,
         oids: Arc<Oids>,
     ) -> LoadBalancer {
-        let checkout_timeout = primary
+        let first_config = primary
             .as_ref()
-            .map(|pool| pool.config().checkout_timeout)
-            .unwrap_or(
-                addrs
-                    .first()
-                    .map(|addr| addr.config.checkout_timeout)
-                    .unwrap_or(Duration::from_millis(
-                        config().config.general.checkout_timeout,
-                    )),
-            );
+            .map(|pool| *pool.config())
+            .or_else(|| addrs.first().map(|addr| addr.config));
+        let checkout_timeout = first_config
+            .map(|config| config.checkout_timeout)
+            .unwrap_or(Duration::from_millis(
+                config().config.general.checkout_timeout,
+            ));
 
         let mut targets: Vec<_> = addrs
             .iter()
@@ -215,6 +221,7 @@ impl LoadBalancer {
             maintenance: CancellationToken::new(),
             elected_primary: Arc::new(watch::Sender::new(None)),
             rw_split,
+            config: lb_config,
         }
     }
 
@@ -423,23 +430,13 @@ impl LoadBalancer {
         self.wait_primary().await?.get(request).await
     }
 
-    /// Check out a read connection using the configured load balancing strategy.
-    async fn get_internal(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
-        use LoadBalancingStrategy::*;
-        use smallvec::SmallVec;
-
-        let mut candidates: SmallVec<[&Target; 32]> = self
+    /// Choose the read candidates for a request, before ban checks and strategy ordering.
+    fn select(&self, request: &LbRequest<'_>) -> Result<Targets<'_>, Error> {
+        let mut candidates: Targets = self
             .targets
             .iter()
             .filter(|target| !target.pool.config().resharding_only) // Don't let reads on resharding-only replicas.
             .collect();
-
-        // Remove any replicas that are behind the requested LSN.
-        if let Some(lsn) = request.lsn {
-            candidates.retain(|target| {
-                target.role() == Role::Primary || target.pool.lsn_stats().lsn.lsn >= lsn
-            });
-        }
 
         if let Some(label) = request.label {
             candidates.retain(|target| {
@@ -454,25 +451,48 @@ impl LoadBalancer {
             candidates.retain(|target| !target.pool.addr().label_required);
         }
 
-        let primary_reads = primary_reads(self.rw_split, request.read_only, &candidates);
+        // Remove any replicas that are behind the requested LSN.
+        let mut behind_lsn = false;
+        if let Some(lsn) = request.lsn {
+            let replicas_before_lsn_filter = has_replica(&candidates);
+            candidates.retain(|target| {
+                target.role() == Role::Primary || target.pool.lsn_stats().lsn.lsn >= lsn
+            });
+            behind_lsn = replicas_before_lsn_filter && !has_replica(&candidates);
+        }
+
+        let strict_lsn = behind_lsn && self.config.lsn_fallback() == LsnFallback::Error;
+        let primary_reads =
+            primary_reads(self.rw_split, request.read_only, &candidates, strict_lsn);
 
         if !primary_reads {
             candidates.retain(|target| target.role() == Role::Replica);
         }
 
         if candidates.is_empty() {
-            return Err(if request.label.is_some() {
+            return Err(if behind_lsn {
+                Error::NoReplicaAtLsn
+            } else if request.label.is_some() {
                 Error::NoReplicaWithLabel
             } else {
                 Error::AllReplicasDown
             });
         }
 
+        Ok(candidates)
+    }
+
+    /// Check out a read connection using the configured load balancing strategy.
+    async fn get_internal(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
+        use LoadBalancingStrategy::*;
+
+        let candidates = self.select(request)?;
+
         // Let labeled requests use banned targets when no unbanned replica remains.
         let ignore_ban = request.label.is_some() && !has_unbanned_replica(&candidates);
 
         // Exclude banned targets from balancing unless they are needed as a fallback.
-        let mut healthy: SmallVec<[&Target; 32]> = candidates
+        let mut healthy: Targets = candidates
             .iter()
             .copied()
             .filter(|target| !target.ban.banned() || ignore_ban)

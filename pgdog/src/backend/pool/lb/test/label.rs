@@ -11,6 +11,7 @@ fn labeled_replicas() -> LoadBalancer {
     let replicas = LoadBalancer::new(
         &None,
         &[reporting, analytics, backup],
+        Default::default(),
         LoadBalancingStrategy::RoundRobin,
         ReadWriteSplit::ExcludePrimary,
         Default::default(),
@@ -39,6 +40,7 @@ async fn test_label_required() {
     let replicas = LoadBalancer::new(
         &None,
         &[reporting, analytics],
+        Default::default(),
         LoadBalancingStrategy::RoundRobin,
         ReadWriteSplit::ExcludePrimary,
         Default::default(),

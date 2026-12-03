@@ -16,8 +16,8 @@ use monitor::Monitor;
 
 mod label;
 mod least_active_connections;
-mod primary_reads;
 mod role_detection;
+mod select;
 
 fn create_test_pool_config(host: &str, port: u16) -> PoolConfig {
     create_test_pool_config_with_db_num(host, port, Default::default())
@@ -79,9 +79,17 @@ fn test_lb<'a>(
     configs: &'a [PoolConfig],
     #[builder(default)] strategy: LoadBalancingStrategy,
     #[builder(default)] rw_split: ReadWriteSplit,
+    #[builder(default)] config: LoadBalancerConfig,
     #[builder(default)] bans: &'a [usize],
 ) -> LoadBalancer {
-    let lb = LoadBalancer::new(&primary, configs, strategy, rw_split, Default::default());
+    let lb = LoadBalancer::new(
+        &primary,
+        configs,
+        config,
+        strategy,
+        rw_split,
+        Default::default(),
+    );
     for &idx in bans {
         lb.targets[idx].ban.ban(Error::ManualBan, Duration::MAX);
     }
@@ -495,6 +503,56 @@ async fn test_lsn_filtering() {
 }
 
 #[tokio::test]
+async fn test_lsn_fallback_error() {
+    for (rw_split, read_only, primary_serves) in [
+        (ReadWriteSplit::ExcludePrimary, false, false),
+        (ReadWriteSplit::IncludePrimary, true, false),
+        // The primary takes normal reads in this mode, so it is not a fallback.
+        (ReadWriteSplit::IncludePrimary, false, true),
+    ] {
+        let primary = Pool::new(&create_test_pool_config("127.0.0.1", 5432));
+        let primary_id = primary.id();
+        let replicas = test_lb()
+            .primary(primary)
+            .configs(&replica_pool_configs(2))
+            .rw_split(rw_split)
+            .config(LoadBalancerConfig {
+                lsn_fallback: Some(LsnFallback::Error),
+            })
+            .launch();
+        set_lsn_stats(&replicas.targets[0], true, 100);
+        set_lsn_stats(&replicas.targets[1], true, 200);
+
+        let mut route = Route::read(ShardWithPriority::default());
+        route.lsn = Some(200);
+        let request = LbRequest::new(Default::default(), &route, read_only, Instant::now());
+        let conn = replicas.get(&request).await.expect("caught-up replica");
+        assert_ne!(
+            conn.pool.id(),
+            replicas.targets[0].pool.id(),
+            "{rw_split}, read_only={read_only}: replica behind the LSN must not serve"
+        );
+        drop(conn);
+
+        route.lsn = Some(201);
+        let request = LbRequest::new(Default::default(), &route, read_only, Instant::now());
+        let result = replicas.get(&request).await;
+        if primary_serves {
+            let conn = result.expect("primary takes normal reads");
+            assert_eq!(conn.pool.id(), primary_id);
+        } else {
+            assert!(
+                matches!(result, Err(Error::NoReplicaAtLsn)),
+                "{rw_split}, read_only={read_only}: {result:?}"
+            );
+        }
+
+        replicas.shutdown();
+    }
+}
+
+#[tokio::test]
+#[allow(deprecated)]
 async fn test_include_primary_if_replica_lag() {
     let primary = Pool::new(&create_test_pool_config("127.0.0.1", 5432));
     let primary_id = primary.id();
