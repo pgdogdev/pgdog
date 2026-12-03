@@ -29,44 +29,31 @@ static MAX_C_STRING_LEN: usize = 4096;
 /// will read up to `MAX_C_STRING_LEN` bytes.
 ///
 /// UTF-8 encoding is expected and no other encoding is supported.
-///
 pub(crate) async fn c_string(stream: &mut (impl AsyncRead + Unpin)) -> Result<String, Error> {
-    let mut buf = String::new();
-    let mut max = MAX_C_STRING_LEN;
+    let mut raw_bytes = Vec::new();
 
-    while let Ok(c) = stream.read_u8().await {
-        if c != 0 {
-            buf.push(c as char);
-        } else {
-            break;
-        }
-
-        max -= 1;
-        if max < 1 {
-            break;
+    while raw_bytes.len() < MAX_C_STRING_LEN {
+        match stream.read_u8().await {
+            Ok(0) | Err(_) => break,
+            Ok(b) => raw_bytes.push(b),
         }
     }
 
-    Ok(buf)
+    Ok(String::from_utf8_lossy(&raw_bytes).into_owned())
 }
 
 /// Read a C-Style String from the buffer.
 ///
 /// See [`c_string`] for how this works.
 pub(crate) fn c_string_buf(buf: &mut Bytes) -> String {
-    let len = c_string_buf_len(&buf[..]);
-    let mut result = String::with_capacity(len);
-    while buf.remaining() > 0 {
-        let c = buf.get_u8();
-
-        if c != 0 {
-            result.push(c as char);
-        } else {
-            break;
-        }
+    let null_terminator = buf.iter().position(|&b| b == 0);
+    let raw_bytes = buf.split_to(null_terminator.unwrap_or(buf.len()));
+    // Consume the null terminator if present.
+    if null_terminator.is_some() {
+        buf.advance(1);
     }
 
-    result
+    String::from_utf8_lossy(&raw_bytes).into_owned()
 }
 
 /// Get the length of a C-String including terminating NULL.
