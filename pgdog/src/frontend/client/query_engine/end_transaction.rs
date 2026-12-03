@@ -1,3 +1,5 @@
+use tokio::time::Instant;
+
 use crate::net::NoticeResponse;
 
 use super::fake::{FakeCommand, FakeResponse};
@@ -9,7 +11,6 @@ impl QueryEngine {
         context: &mut QueryEngineContext<'_>,
         client_request: &ClientRequest,
         rollback: bool,
-        _extended: bool,
     ) -> Result<(), Error> {
         let executable = client_request.is_executable();
 
@@ -45,7 +46,6 @@ impl QueryEngine {
         // FIXME(sage): Remove mut
         client_request: &mut ClientRequest,
         rollback: bool,
-        extended: bool,
     ) -> Result<(), Error> {
         self.backend.transaction_complete(rollback);
         let cluster = self.backend.cluster()?;
@@ -58,14 +58,15 @@ impl QueryEngine {
             self.backend.execute("ROLLBACK").await?;
 
             // Update stats.
-            self.stats.query();
-            self.stats.transaction(true);
+            let now = Instant::now();
+            self.stats.query(now);
+            self.stats.transaction(true, now);
 
             // Disconnect from servers.
             self.cleanup_backend(context).await?;
 
             // Tell client we finished the transaction.
-            self.end_not_connected(context, client_request, true, extended)
+            self.end_not_connected(context, client_request, true)
                 .await?;
 
             return Ok(());
@@ -84,14 +85,15 @@ impl QueryEngine {
             self.end_two_pc(false).await?;
 
             // Update stats.
-            self.stats.query();
-            self.stats.transaction(true);
+            let now = Instant::now();
+            self.stats.query(now);
+            self.stats.transaction(true, now);
 
             // Disconnect from servers.
             self.cleanup_backend(context).await?;
 
             // Tell client we finished the transaction.
-            self.end_not_connected(context, client_request, false, extended)
+            self.end_not_connected(context, client_request, false)
                 .await?;
         } else {
             if rollback {
@@ -110,6 +112,7 @@ impl QueryEngine {
         if rollback {
             self.backend.execute("ROLLBACK").await?;
             self.backend.end_transaction();
+            self.two_pc.reset();
             return Ok(());
         }
 
@@ -163,7 +166,7 @@ mod tests {
         client_request.messages.push(Query::new("COMMIT").into());
 
         let result = engine
-            .end_not_connected(&mut context, client_request, false, false)
+            .end_not_connected(&mut context, client_request, false)
             .await;
         assert!(result.is_ok(), "end_transaction should succeed");
 

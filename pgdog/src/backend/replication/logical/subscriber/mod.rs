@@ -1,11 +1,12 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::{
     backend::{
-        ConnectReason, Error as BackendError, Server, ServerOptions,
-        pool::{Address, Pool, Shard},
+        ConnectReason, Error as BackendError, Oids, Server, ServerOptions,
+        pool::{Address, Error as PoolError, Pool, Shard},
     },
-    config::Role,
+    config::{Role, config},
+    util::safe_timeout,
 };
 
 use super::Error;
@@ -31,43 +32,58 @@ fn primary(shard: &Shard) -> Result<Pool, Error> {
         .into_iter()
         .find(|(role, _)| role == &Role::Primary)
         .map(|(_, pool)| pool)
-        .ok_or(Error::NoPrimary)
+        .ok_or_else(|| Error::NoPrimary)
 }
 
-async fn connect_primary(shard: &Shard) -> Result<Server, Error> {
+pub(crate) async fn connect_resharding(
+    address: &Address,
+    options: ServerOptions,
+    oids: Arc<Oids>,
+) -> Result<Server, Error> {
+    let limit = Duration::from_millis(config().config.general.connect_timeout);
+    let server = safe_timeout(
+        limit,
+        Box::pin(Server::connect(
+            address,
+            options,
+            ConnectReason::Resharding,
+            oids,
+        )),
+    )
+    .await
+    .map_err(|_| BackendError::Pool(PoolError::ConnectTimeout))??;
+    Ok(server)
+}
+
+pub(super) async fn connect_primary(shard: &Shard) -> Result<Server, Error> {
     let primary = primary(shard)?;
-    match Box::pin(Server::connect(
+    let mut server = connect_resharding(
         primary.addr(),
         ServerOptions::new_resharding(primary.config()),
-        ConnectReason::Resharding,
         Arc::clone(primary.oids()),
-    ))
-    .await
+    )
+    .await?;
+
+    // This can't be set via startup parameters on some of the cloud providers due to error
+    // `failed: Resharding connection denied for user "user" on database "db":
+    // FATAL: 42501 permission denied to set parameter "session_replication_role".`
+    // But it works fine if we set the runtime parameter.
+    match server
+        .execute_checked("SET session_replication_role TO replica")
+        .await
     {
-        Ok(server) => Ok(server),
-        Err(error)
-            if matches!(
-                &error,
-                BackendError::ConnectionError(response) | BackendError::ExecutionError(response)
-                    if response.code == "42501"
-            ) =>
-        {
+        Ok(_) => Ok(server),
+        Err(BackendError::ExecutionError(response)) if response.code == "42501" => {
             Err(Error::ReshardingPermissionDenied {
                 user: primary.addr().user.clone(),
                 database: primary.addr().database_name.clone(),
-                source: Box::new(error),
+                source: Box::new(BackendError::ExecutionError(response)),
             })
         }
         Err(error) => Err(error.into()),
     }
 }
 
-async fn connect_address(address: &Address) -> Result<Server, Error> {
-    Ok(Box::pin(Server::connect(
-        address,
-        ServerOptions::default(),
-        ConnectReason::Resharding,
-        Default::default(),
-    ))
-    .await?)
+pub(crate) async fn connect_address(address: &Address) -> Result<Server, Error> {
+    connect_resharding(address, ServerOptions::default(), Default::default()).await
 }

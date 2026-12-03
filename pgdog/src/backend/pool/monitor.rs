@@ -340,7 +340,7 @@ impl Monitor {
                 let server = Box::new(conn);
                 let mut guard = self.pool.lock();
                 if guard.online {
-                    guard.put(server, now)?;
+                    guard.put(server, now);
                 }
                 Ok(true)
             }
@@ -507,6 +507,18 @@ mod test {
 
         assert!(result.is_err());
         assert!(!pool.inner().health.healthy());
+    }
+
+    #[tokio::test]
+    async fn test_dump_idle_stops_minimum_replenishment() {
+        let pool = pool();
+        drop(pool.get(&Request::default()).await.unwrap());
+        assert_eq!(pool.dump_idle(), 1);
+        assert!(!pool.lock().should_create().yes());
+
+        assert_eq!(pool.lock().idle(), 0);
+
+        let _connection = pool.get(&Request::default()).await.unwrap();
     }
 
     #[tokio::test]

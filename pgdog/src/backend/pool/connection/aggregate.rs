@@ -6,19 +6,24 @@ use std::mem;
 use crate::{
     frontend::router::parser::{
         Aggregate, AggregateFunction, AggregateTarget,
-        rewrite::statement::{aggregate::HelperKind, projection::ProjectionRewritePlan},
+        rewrite::statement::{
+            aggregate::HelperKind,
+            projection::{Positions, ProjectionRewritePlan},
+        },
     },
     net::{
         Decoder,
         messages::{DataRow, Datum},
     },
 };
-use pgdog_postgres_types::Error as TypeError;
+use pgdog_postgres_types::{DataType, Error as TypeError};
 
 pub(crate) use error::Error;
 
 mod avg;
+mod bit;
 mod cmp;
+mod distinct;
 mod error;
 mod sum;
 mod variance;
@@ -32,16 +37,27 @@ struct Grouping {
 }
 
 impl Grouping {
-    fn new(row: &DataRow, group_by: &[usize], decoder: &Decoder) -> Result<Self, Error> {
+    fn new(row: &DataRow, group_by: &[usize], decoder: &Decoder) -> Self {
         let mut columns = vec![];
         for idx in group_by {
-            let column = row.get_column(*idx, decoder)?;
-            if let Some(column) = column {
-                columns.push((*idx, column.value));
+            let value = match row.get_column(*idx, decoder) {
+                Ok(column) => column.map(|column| column.value),
+                // Equal keys have identical output text, so a key PgDog can't
+                // decode (e.g. timestamptz with a +05:30 offset) groups by its bytes.
+                Err(_) => row.get_raw(*idx).map(|data| {
+                    if data.is_null {
+                        Datum::Null
+                    } else {
+                        Datum::Unknown(data.data.clone())
+                    }
+                }),
+            };
+            if let Some(value) = value {
+                columns.push((*idx, value));
             }
         }
 
-        Ok(Self { columns })
+        Self { columns }
     }
 }
 
@@ -59,6 +75,7 @@ impl<'a> Accumulator<'a> {
     pub(crate) fn from_aggregate(
         aggregate: &'a Aggregate,
         helpers: &HashMap<usize, HelperColumns>,
+        disjoint_distinct: Positions,
     ) -> Result<Vec<Self>, Error> {
         aggregate
             .targets()
@@ -68,7 +85,7 @@ impl<'a> Accumulator<'a> {
 
                 let accumulator = Accumulator {
                     target,
-                    state: State::new(target, helper)?,
+                    state: State::new(target, helper, disjoint_distinct.contains(target.column()))?,
                 };
 
                 Ok(accumulator)
@@ -89,9 +106,11 @@ impl<'a> Accumulator<'a> {
 #[derive(Debug)]
 enum State {
     Avg(avg::Avg),
+    Bit(bit::Bit),
     Cmp(cmp::Cmp),
     /// Ah ah aaaaaaah
     Count(von::Count),
+    Distinct(distinct::DistinctValues),
     Sum(sum::Sum),
     Variance(variance::Variance),
 }
@@ -99,20 +118,54 @@ enum State {
 impl State {
     /// Construct a new aggregate state based on the function provided
     /// Errors if the function is not one we support.
-    fn new(target: &AggregateTarget, helper: HelperColumns) -> Result<Self, Error> {
-        match (target.function(), target.is_distinct()) {
-            (AggregateFunction::Avg, false) => Ok(Self::Avg(avg::Avg::new(
-                target.column(),
-                helper.count.ok_or_else(|| Error::UnsupportedAggregation {
-                    function: String::from("avg"),
-                    reason: String::from(
-                        "internal count helper was missing (this is a bug in pgdog)",
-                    ),
-                })?,
-            ))),
+    ///
+    /// `disjoint_distinct` is set for a `DISTINCT` aggregate over the sharding
+    /// key: shards never share a key, so it merges like the plain aggregate.
+    fn new(
+        target: &AggregateTarget,
+        helper: HelperColumns,
+        disjoint_distinct: bool,
+    ) -> Result<Self, Error> {
+        match (
+            target.function(),
+            target.is_distinct() && !disjoint_distinct,
+        ) {
+            (AggregateFunction::Avg, false) => {
+                let (Some(count), Some(sum)) = (helper.count, helper.sum) else {
+                    return Err(Error::UnsupportedAggregation {
+                        function: String::from("avg"),
+                        reason: String::from(
+                            "internal count or sum helper was missing (this is a bug in pgdog)",
+                        ),
+                    });
+                };
+                Ok(Self::Avg(avg::Avg::new(target.column(), count, sum)))
+            }
             (AggregateFunction::Count, false) => Ok(Self::Count(von::Count::new(target.column()))),
+            (
+                function @ (AggregateFunction::Count
+                | AggregateFunction::Sum
+                | AggregateFunction::Avg),
+                true,
+            ) if let Some(values_column) = helper.distinct_values => {
+                let column = target.column();
+                Ok(Self::Distinct(match function {
+                    AggregateFunction::Count => {
+                        distinct::DistinctValues::count(column, values_column)
+                    }
+                    AggregateFunction::Sum => distinct::DistinctValues::sum(column, values_column),
+                    _ => distinct::DistinctValues::avg(column, values_column),
+                }))
+            }
             (AggregateFunction::Max, _) => Ok(Self::Cmp(cmp::Cmp::max(target.column()))),
             (AggregateFunction::Min, _) => Ok(Self::Cmp(cmp::Cmp::min(target.column()))),
+            // false < true, so all shards agree when the smallest answer is true
+            // and any shard agrees when the largest one is. DISTINCT changes
+            // nothing for these or the bitwise aggregates.
+            (AggregateFunction::BoolAnd, _) => Ok(Self::Cmp(cmp::Cmp::min(target.column()))),
+            (AggregateFunction::BoolOr, _) => Ok(Self::Cmp(cmp::Cmp::max(target.column()))),
+            (AggregateFunction::BitAnd, _) => Ok(Self::Bit(bit::Bit::and(target.column()))),
+            (AggregateFunction::BitOr, _) => Ok(Self::Bit(bit::Bit::or(target.column()))),
             (AggregateFunction::Sum, false) => Ok(Self::Sum(sum::Sum::new(target.column()))),
             (AggregateFunction::Sum, true) => Err(Error::UnsupportedAggregation {
                 function: String::from("sum"),
@@ -178,13 +231,17 @@ impl State {
     fn accumulate(&mut self, row: &DataRow, decoder: &Decoder) -> Result<(), Error> {
         match self {
             State::Avg(state) => {
-                let value = row.get_column_checked(state.column, decoder)?.value;
-                let weight = row
+                let count = row
                     .get_column_checked(state.count_helper, decoder)?
                     .value
                     .as_i64()?;
-                state.accumulate(value, weight);
-                Ok(())
+                let value = row
+                    .get_column_checked(state.value_column(decoder), decoder)?
+                    .value;
+                state.accumulate(value, count)
+            }
+            State::Bit(state) => {
+                state.accumulate(row.get_column_checked(state.column, decoder)?.value)
             }
             State::Cmp(state) => state
                 .accumulate(row.get_column_checked(state.column, decoder)?.value)
@@ -192,6 +249,11 @@ impl State {
             State::Count(state) => state
                 .accumulate(row.get_column_checked(state.column, decoder)?.value)
                 .map_err(Into::into),
+            State::Distinct(state) => {
+                let result = row.get_column_checked(state.column, decoder)?.value;
+                let values = row.get_column_checked(state.values_column, decoder)?.value;
+                state.accumulate(result, values)
+            }
             State::Sum(state) => state
                 .accumulate(row.get_column_checked(state.column, decoder)?.value)
                 .map_err(Into::into),
@@ -208,8 +270,10 @@ impl State {
     fn finalize(self) -> Result<Datum, Error> {
         match self {
             State::Avg(state) => Ok(state.finalize()?),
+            State::Bit(state) => Ok(state.finalize()),
             State::Cmp(state) => Ok(state.finalize()),
             State::Count(state) => state.finalize().map_err(Into::into),
+            State::Distinct(state) => state.finalize(),
             State::Sum(state) => state.finalize().map_err(Into::into),
             State::Variance(state) => Ok(state.finalize()?),
         }
@@ -221,6 +285,7 @@ struct HelperColumns {
     count: Option<usize>,
     sum: Option<usize>,
     sumsq: Option<usize>,
+    distinct_values: Option<usize>,
 }
 
 // Provides everything needed (plus Grouping struct) to re-build a singular output row.
@@ -239,6 +304,7 @@ pub(super) struct Aggregates<'a> {
     decoder: &'a Decoder,
     aggregate: &'a Aggregate,
     helper_columns: HashMap<usize, HelperColumns>,
+    disjoint_distinct: Positions,
 }
 
 impl<'a> Aggregates<'a> {
@@ -246,7 +312,7 @@ impl<'a> Aggregates<'a> {
         rows: &'a VecDeque<DataRow>,
         decoder: &'a Decoder,
         aggregate: &'a Aggregate,
-        plan: &ProjectionRewritePlan,
+        plan: Option<&ProjectionRewritePlan>,
     ) -> Option<Self> {
         let mut helper_columns: HashMap<usize, HelperColumns> = HashMap::new();
 
@@ -263,26 +329,32 @@ impl<'a> Aggregates<'a> {
             }
         }
 
-        for helper in &plan.aggregate_helpers {
-            let Some(index) = decoder.row_description().field_index(&helper.alias) else {
-                continue;
-            };
+        if let Some(plan) = plan {
+            for helper in &plan.aggregate_helpers {
+                let Some(index) = decoder.row_description().field_index(&helper.alias) else {
+                    continue;
+                };
 
-            let entry = helper_columns.entry(helper.target_column).or_default();
-            match helper.kind {
-                HelperKind::Count => entry.count = Some(index),
-                HelperKind::Sum => entry.sum = Some(index),
-                HelperKind::SumSquares => entry.sumsq = Some(index),
+                let entry = helper_columns.entry(helper.target_column).or_default();
+                match helper.kind {
+                    HelperKind::Count => entry.count = Some(index),
+                    HelperKind::Sum => entry.sum = Some(index),
+                    HelperKind::SumSquares => entry.sumsq = Some(index),
+                    HelperKind::DistinctValues => entry.distinct_values = Some(index),
+                }
             }
         }
 
         let helpers_present = aggregate.targets().iter().all(|target| {
             let key = target.column();
             match target.function() {
-                AggregateFunction::Avg => helper_columns
-                    .get(&key)
-                    .and_then(|columns| columns.count)
-                    .is_some(),
+                // The average is the shards' sums over their counts.
+                // `avg(DISTINCT x)` is computed from the distinct values and
+                // may have only those.
+                AggregateFunction::Avg => helper_columns.get(&key).is_some_and(|columns| {
+                    columns.count.is_some() && columns.sum.is_some()
+                        || columns.distinct_values.is_some()
+                }),
                 AggregateFunction::StddevPop
                 | AggregateFunction::StddevSamp
                 | AggregateFunction::VarPop
@@ -307,6 +379,7 @@ impl<'a> Aggregates<'a> {
                 mappings: HashMap::new(),
                 aggregate,
                 helper_columns,
+                disjoint_distinct: plan.map(|plan| plan.disjoint_distinct).unwrap_or_default(),
             })
         } else {
             None
@@ -329,12 +402,15 @@ impl<'a> Aggregates<'a> {
             (0..num_cols).filter(|idx| !covered_indices[*idx]).collect();
 
         for row in self.rows {
-            let grouping = Grouping::new(row, self.aggregate.group_by(), self.decoder)?;
+            let grouping = Grouping::new(row, self.aggregate.group_by(), self.decoder);
             let entry = match self.mappings.entry(grouping) {
                 Entry::Occupied(o) => o.into_mut(),
                 Entry::Vacant(v) => {
-                    let accumulators =
-                        Accumulator::from_aggregate(self.aggregate, &self.helper_columns)?;
+                    let accumulators = Accumulator::from_aggregate(
+                        self.aggregate,
+                        &self.helper_columns,
+                        self.disjoint_distinct,
+                    )?;
 
                     // Gather all col vals corresponding to list of passthrough indices.
                     let mut passthrough = Vec::new();
@@ -412,19 +488,38 @@ impl<'a> Aggregates<'a> {
     }
 }
 
-/// Adds rhs to self. Returns an error if self + rhs are not the same type, or
-/// if self is a type that cannot be added.
+/// Adds `rhs` to `lhs`.
+///
+/// Returns an error when the values have different types, the type does not
+/// support addition, or the sum does not fit in the type.
 ///
 /// The behavior of this function diverges from postgres when handling NULL.
 /// When calculating x + NULL, we will return x, while postgres will return NULL
+#[allow(clippy::unnecessary_lazy_evaluations)]
 fn checked_add_assign(lhs: &mut Datum, rhs: Datum) -> Result<(), TypeError> {
     use Datum::*;
     match (lhs, rhs) {
-        (Bigint(a), Bigint(b)) => *a += b,
-        (Integer(a), Integer(b)) => *a += b,
-        (SmallInt(a), SmallInt(b)) => *a += b,
+        (Bigint(a), Bigint(b)) => {
+            *a = (*a)
+                .checked_add(b)
+                .ok_or_else(|| TypeError::NumericOutOfRange(DataType::Bigint))?;
+        }
+        (Integer(a), Integer(b)) => {
+            *a = (*a)
+                .checked_add(b)
+                .ok_or_else(|| TypeError::NumericOutOfRange(DataType::Integer))?;
+        }
+        (SmallInt(a), SmallInt(b)) => {
+            *a = (*a)
+                .checked_add(b)
+                .ok_or_else(|| TypeError::NumericOutOfRange(DataType::SmallInt))?;
+        }
         (Interval(a), Interval(b)) => *a += b,
-        (Numeric(a), Numeric(b)) => *a += b,
+        (Numeric(a), Numeric(b)) => {
+            *a = (*a)
+                .checked_add(b)
+                .ok_or_else(|| TypeError::NumericOutOfRange(DataType::Numeric))?;
+        }
         (Float(a), Float(b)) => a.0 += b.0,
         (Double(a), Double(b)) => a.0 += b.0,
         (a @ Datum::Null, b) => *a = b,
@@ -443,11 +538,6 @@ fn checked_add_assign(lhs: &mut Datum, rhs: Datum) -> Result<(), TypeError> {
     Ok(())
 }
 
-fn checked_add(mut lhs: Datum, rhs: Datum) -> Result<Datum, TypeError> {
-    checked_add_assign(&mut lhs, rhs)?;
-    Ok(lhs)
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
@@ -457,7 +547,8 @@ mod test {
     };
     use bytes::Bytes;
     use pg_raw_parse::Node;
-    use pgdog_postgres_types::Double;
+    use pgdog_postgres_types::{Double, Numeric};
+    use rust_decimal::Decimal;
     use std::assert_matches;
     use std::collections::VecDeque;
 
@@ -524,8 +615,7 @@ mod test {
         shard1.add("3");
         rows.push_back(shard1);
 
-        let plan = ProjectionRewritePlan::default();
-        let mut result = Aggregates::new(&rows, &decoder, &aggregate, &plan)
+        let mut result = Aggregates::new(&rows, &decoder, &aggregate, None)
             .unwrap()
             .aggregate()
             .unwrap();
@@ -537,8 +627,187 @@ mod test {
     }
 
     #[test]
+    fn aggregate_count_distinct_on_sharding_key_sums_shard_counts() {
+        let aggregate = parse("SELECT grp, COUNT(DISTINCT id)::int FROM users GROUP BY grp");
+        let decoder = Decoder::from(RowDescription::new(&[
+            integer_field("grp"),
+            integer_field("count"),
+        ]));
+
+        // (grp, distinct ids on the shard)
+        let rows = [("1", "2"), ("2", "1"), ("1", "3")]
+            .into_iter()
+            .map(|(grp, count)| {
+                let mut row = DataRow::new();
+                row.add(grp).add(count);
+                row
+            })
+            .collect::<VecDeque<_>>();
+
+        // Shards may share values of any other column, so the counts can't be added.
+        let unplanned = Aggregates::new(&rows, &decoder, &aggregate, None)
+            .unwrap()
+            .aggregate();
+        assert!(matches!(
+            unplanned,
+            Err(Error::UnsupportedAggregation { .. })
+        ));
+
+        let plan = ProjectionRewritePlan {
+            disjoint_distinct: Positions::from_iter([1]),
+            ..Default::default()
+        };
+        let merged = Aggregates::new(&rows, &decoder, &aggregate, Some(&plan))
+            .unwrap()
+            .aggregate()
+            .unwrap();
+        let mut counts = merged
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<i32>(0, Format::Text).unwrap(),
+                    row.get::<i32>(1, Format::Text).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        counts.sort_unstable();
+        assert_eq!(counts, [(1, 5), (2, 1)]);
+    }
+
+    #[test]
+    fn aggregate_sum_avg_distinct_on_sharding_key_merge_like_plain() {
+        use crate::frontend::router::parser::rewrite::statement::aggregate::AggregateHelper;
+
+        let aggregate = parse("SELECT SUM(DISTINCT id), AVG(DISTINCT id) FROM users");
+        let decoder = Decoder::from(RowDescription::new(&[
+            Field::numeric("sum"),
+            Field::numeric("avg"),
+            Field::bigint("__pgdog_count_col1"),
+            Field::numeric("__pgdog_sum_col1"),
+        ]));
+
+        // (sum, avg, count) of the ids on each shard: {1, 2, 3} and {10, 20}.
+        // The hidden sum helper of the average equals the selected sum.
+        let rows = [("6", "2", "3"), ("30", "15", "2")]
+            .into_iter()
+            .map(|(sum, avg, count)| {
+                let mut row = DataRow::new();
+                row.add(sum).add(avg).add(count).add(sum);
+                row
+            })
+            .collect::<VecDeque<_>>();
+
+        let mut plan = ProjectionRewritePlan {
+            aggregate_helpers: [
+                (HelperKind::Count, "__pgdog_count_col1"),
+                (HelperKind::Sum, "__pgdog_sum_col1"),
+            ]
+            .map(|(kind, alias)| AggregateHelper {
+                target_column: 1,
+                distinct: true,
+                kind,
+                alias: alias.into(),
+            })
+            .into(),
+            ..Default::default()
+        };
+
+        // Shards may share values of any other column, so they can't be merged.
+        let unplanned = Aggregates::new(&rows, &decoder, &aggregate, Some(&plan))
+            .unwrap()
+            .aggregate();
+        assert!(matches!(
+            unplanned,
+            Err(Error::UnsupportedAggregation { .. })
+        ));
+
+        plan.disjoint_distinct = Positions::from_iter([0, 1]);
+        let mut merged = Aggregates::new(&rows, &decoder, &aggregate, Some(&plan))
+            .unwrap()
+            .aggregate()
+            .unwrap();
+
+        assert_eq!(merged.len(), 1);
+        let row = merged.pop_front().unwrap();
+        let value = |column| {
+            row.get::<Numeric>(column, Format::Text)
+                .and_then(|numeric| numeric.as_decimal().copied())
+        };
+        assert_eq!(value(0), Some(Decimal::from(36)));
+        assert_eq!(value(1), Some(Decimal::new(72, 1)));
+    }
+
+    #[test]
+    fn aggregate_count_distinct_counts_the_union_of_shard_values() {
+        use crate::frontend::router::parser::rewrite::statement::aggregate::AggregateHelper;
+
+        let aggregate = parse("SELECT grp, COUNT(DISTINCT name)::int FROM users GROUP BY grp");
+        let mut values = integer_field("__pgdog_distinct_col1");
+        values.type_oid = 1009; // text[]
+        let decoder = Decoder::from(RowDescription::new(&[
+            integer_field("grp"),
+            integer_field("count"),
+            values,
+        ]));
+        let plan = ProjectionRewritePlan {
+            aggregate_helpers: vec![AggregateHelper {
+                target_column: 1,
+                distinct: true,
+                kind: HelperKind::DistinctValues,
+                alias: "__pgdog_distinct_col1".into(),
+            }],
+            ..Default::default()
+        };
+
+        // (grp, distinct names on the shard, the names). Both shards have "b"
+        // in group 1, and one of them has only NULL names in group 2.
+        let rows = [
+            ("1", "2", "{a,b}"),
+            ("2", "0", "{NULL}"),
+            ("1", "2", "{b,c}"),
+            ("2", "1", "{d,NULL}"),
+        ]
+        .into_iter()
+        .map(|row| DataRow::from_columns(vec![row.0, row.1, row.2]))
+        .collect::<VecDeque<_>>();
+
+        let merged = Aggregates::new(&rows, &decoder, &aggregate, Some(&plan))
+            .unwrap()
+            .aggregate()
+            .unwrap();
+        let mut counts = merged
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<i32>(0, Format::Text).unwrap(),
+                    row.get::<i32>(1, Format::Text).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        counts.sort_unstable();
+        // Adding the shard counts would give 4 for group 1.
+        assert_eq!(counts, [(1, 3), (2, 1)]);
+
+        // A type PgDog doesn't decode can't be compared.
+        let mut values = integer_field("__pgdog_distinct_col1");
+        values.type_oid = 3807; // jsonb[]
+        let decoder = Decoder::from(RowDescription::new(&[
+            integer_field("grp"),
+            integer_field("count"),
+            values,
+        ]));
+        let unsupported = Aggregates::new(&rows, &decoder, &aggregate, Some(&plan))
+            .unwrap()
+            .aggregate();
+        assert!(matches!(
+            unsupported,
+            Err(Error::UnsupportedAggregation { .. })
+        ));
+    }
+
+    #[test]
     fn aggregate_count_preserves_binary_result_types() {
-        use pgdog_postgres_types::Float;
+        use pgdog_postgres_types::{Float, Numeric};
 
         for (cast, oid, partial, expected) in [
             ("smallint", 21, Datum::SmallInt(3), Datum::SmallInt(6)),
@@ -556,6 +825,12 @@ mod test {
                 Datum::Double(Double(3.0)),
                 Datum::Double(Double(6.0)),
             ),
+            (
+                "numeric",
+                1700,
+                Datum::Numeric(Numeric::from(3_i64)),
+                Datum::Numeric(Numeric::from(6_i64)),
+            ),
         ] {
             let aggregate = parse(&format!("SELECT COUNT(*)::{cast} FROM users"));
             let mut field = integer_field("count");
@@ -572,8 +847,7 @@ mod test {
                 );
                 rows.push_back(row);
             }
-            let plan = ProjectionRewritePlan::default();
-            let mut result = Aggregates::new(&rows, &decoder, &aggregate, &plan)
+            let mut result = Aggregates::new(&rows, &decoder, &aggregate, None)
                 .expect("count aggregate")
                 .aggregate()
                 .expect("merge partial counts");
@@ -585,6 +859,135 @@ mod test {
                 expected,
                 "COUNT(*)::{cast}"
             );
+        }
+    }
+
+    #[test]
+    fn aggregate_max_min_compare_money_inet_by_value() {
+        let aggregate = parse("SELECT MAX(price), MIN(price) FROM samples");
+
+        for (oid, shards, max, min) in [
+            (790, ["₹1,000.00", "₹5.00"], "₹1,000.00", "₹5.00"),
+            (869, ["10.0.0.10", "9.0.0.1"], "10.0.0.10", "9.0.0.1"),
+        ] {
+            let mut max_field = integer_field("max");
+            max_field.type_oid = oid;
+            let mut min_field = integer_field("min");
+            min_field.type_oid = oid;
+            let decoder = Decoder::from(RowDescription::new(&[max_field, min_field]));
+
+            let rows = shards
+                .into_iter()
+                .map(|value| DataRow::from_columns(vec![value, value]))
+                .collect::<VecDeque<_>>();
+            let mut result = Aggregates::new(&rows, &decoder, &aggregate, None)
+                .unwrap()
+                .aggregate()
+                .unwrap();
+
+            assert_eq!(result.len(), 1);
+            let row = result.pop_front().unwrap();
+            assert_eq!(row.column(0), Some(Bytes::from(max)), "MAX for oid {oid}");
+            assert_eq!(row.column(1), Some(Bytes::from(min)), "MIN for oid {oid}");
+        }
+    }
+
+    #[test]
+    fn aggregate_max_min_compare_dates_by_day() {
+        let aggregate = parse("SELECT MAX(born), MIN(born) FROM samples");
+        let binary = |days: i32| Bytes::copy_from_slice(&days.to_be_bytes());
+
+        // (format, date on each shard, MAX, MIN)
+        for (format, shards, max, min) in [
+            // Dates before 2000 are negative day numbers, whose bytes sort last.
+            (
+                Format::Binary,
+                [binary(-1), binary(9_000)],
+                binary(9_000),
+                binary(-1),
+            ),
+            (
+                Format::Binary,
+                [binary(i32::MIN), binary(-3_000)],
+                binary(-3_000),
+                binary(i32::MIN),
+            ),
+            // As text, a BC date and a five digit year sort by their first digits.
+            (
+                Format::Text,
+                [Bytes::from("2024-01-01 BC"), Bytes::from("0001-01-01")],
+                Bytes::from("0001-01-01"),
+                Bytes::from("2024-01-01 BC"),
+            ),
+            (
+                Format::Text,
+                [Bytes::from("10000-01-01"), Bytes::from("9999-12-31")],
+                Bytes::from("10000-01-01"),
+                Bytes::from("9999-12-31"),
+            ),
+        ] {
+            let field = |name| {
+                let mut field = integer_field(name);
+                field.type_oid = 1082;
+                field.format = format as i16;
+                field
+            };
+            let decoder = Decoder::from(RowDescription::new(&[field("max"), field("min")]));
+
+            let rows = shards
+                .into_iter()
+                .map(|value| DataRow::from_columns(vec![value.clone(), value]))
+                .collect::<VecDeque<_>>();
+            let mut result = Aggregates::new(&rows, &decoder, &aggregate, None)
+                .unwrap()
+                .aggregate()
+                .unwrap();
+
+            assert_eq!(result.len(), 1);
+            let row = result.pop_front().unwrap();
+            assert_eq!(row.column(0), Some(max), "MAX in {format:?}");
+            assert_eq!(row.column(1), Some(min), "MIN in {format:?}");
+        }
+    }
+
+    #[test]
+    fn aggregate_group_by_money_inet_merges_equal_values() {
+        let aggregate = parse("SELECT key, COUNT(*) FROM samples GROUP BY 1");
+
+        for (oid, shards, expected) in [
+            (
+                790,
+                [("$5.00", "2"), ("$1,000.00", "1"), ("$5.00", "3")],
+                [("$1,000.00", 1), ("$5.00", 5)],
+            ),
+            (
+                869,
+                [("10.0.0.1", "2"), ("9.0.0.1", "1"), ("10.0.0.1/32", "3")],
+                [("10.0.0.1", 5), ("9.0.0.1", 1)],
+            ),
+        ] {
+            let mut key = integer_field("key");
+            key.type_oid = oid;
+            let decoder = Decoder::from(RowDescription::new(&[key, Field::bigint("count")]));
+
+            let rows = shards
+                .into_iter()
+                .map(|(key, count)| DataRow::from_columns(vec![key, count]))
+                .collect::<VecDeque<_>>();
+            let result = Aggregates::new(&rows, &decoder, &aggregate, None)
+                .unwrap()
+                .aggregate()
+                .unwrap();
+
+            let mut groups = result
+                .iter()
+                .map(|row| (row.column(0).unwrap(), row.get_int(1, true).unwrap()))
+                .collect::<Vec<_>>();
+            groups.sort();
+            let expected = expected
+                .map(|(key, count)| (Bytes::from(key), count))
+                .to_vec();
+            assert_eq!(groups, expected, "GROUP BY oid {oid}");
         }
     }
 
@@ -606,15 +1009,10 @@ mod test {
         shard2.add(20.0_f64).add(4_i64);
         rows.push_back(shard2);
 
-        let mut result = Aggregates::new(
-            &rows,
-            &decoder,
-            &aggregate,
-            &ProjectionRewritePlan::default(),
-        )
-        .unwrap()
-        .aggregate()
-        .unwrap();
+        let mut result = Aggregates::new(&rows, &decoder, &aggregate, None)
+            .unwrap()
+            .aggregate()
+            .unwrap();
 
         assert_eq!(result.len(), 2);
         let mut groups: Vec<(f64, i64)> = result
@@ -651,15 +1049,10 @@ mod test {
         shard2.add(Bytes::from_static(b"{{5,6},{7,8}}")).add(1_i64);
         rows.push_back(shard2);
 
-        let mut result = Aggregates::new(
-            &rows,
-            &decoder,
-            &aggregate,
-            &ProjectionRewritePlan::default(),
-        )
-        .unwrap()
-        .aggregate()
-        .unwrap();
+        let mut result = Aggregates::new(&rows, &decoder, &aggregate, None)
+            .unwrap()
+            .aggregate()
+            .unwrap();
 
         let mut groups: Vec<(String, i64)> = result
             .drain(..)
@@ -698,15 +1091,10 @@ mod test {
         shard1.add(input.clone()).add(1_i64);
         rows.push_back(shard1);
 
-        let mut result = Aggregates::new(
-            &rows,
-            &decoder,
-            &aggregate,
-            &ProjectionRewritePlan::default(),
-        )
-        .unwrap()
-        .aggregate()
-        .unwrap();
+        let mut result = Aggregates::new(&rows, &decoder, &aggregate, None)
+            .unwrap()
+            .aggregate()
+            .unwrap();
 
         assert_eq!(result.len(), 1);
         let row = result.pop_front().unwrap();
@@ -715,6 +1103,67 @@ mod test {
 
         assert_eq!(intervals, r#"{"1 year 2 mons 1 day 04:05:06.7"}"#);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn aggregate_group_by_without_aggregate_merges_shard_groups() {
+        let aggregate = parse("SELECT category, region FROM menu GROUP BY 1, 2");
+        let decoder = Decoder::from(RowDescription::new(&[
+            Field::text("category"),
+            Field::text("region"),
+        ]));
+
+        let rows = [
+            ("drinks", "eu"),
+            ("food", "eu"),
+            ("drinks", "eu"),
+            ("drinks", "us"),
+        ]
+        .into_iter()
+        .map(|(category, region)| DataRow::from_columns(vec![category, region]))
+        .collect::<VecDeque<_>>();
+        let result = Aggregates::new(&rows, &decoder, &aggregate, None)
+            .unwrap()
+            .aggregate()
+            .unwrap();
+
+        let mut groups = result
+            .iter()
+            .map(|row| (row.get_text(0).unwrap(), row.get_text(1).unwrap()))
+            .collect::<Vec<_>>();
+        groups.sort();
+        assert_eq!(
+            groups,
+            [("drinks", "eu"), ("drinks", "us"), ("food", "eu")]
+                .map(|(category, region)| (category.to_owned(), region.to_owned()))
+        );
+    }
+
+    #[test]
+    fn aggregate_group_by_undecodable_key_groups_by_bytes() {
+        let aggregate = parse("SELECT created_at FROM events GROUP BY 1");
+        let mut field = integer_field("created_at");
+        field.type_oid = 1184; // timestamptz
+        let decoder = Decoder::from(RowDescription::new(&[field]));
+
+        // timestamptz text with a +05:30 offset doesn't decode yet.
+        let key = "2025-01-15 10:00:15+05:30";
+        assert!(
+            DataRow::from_columns(vec![key])
+                .get_column(0, &decoder)
+                .is_err()
+        );
+
+        let rows = (0..2)
+            .map(|_| DataRow::from_columns(vec![key]))
+            .collect::<VecDeque<_>>();
+        let result = Aggregates::new(&rows, &decoder, &aggregate, None)
+            .unwrap()
+            .aggregate()
+            .unwrap();
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].column(0), Some(Bytes::from(key)));
     }
 
     #[test]
@@ -730,5 +1179,47 @@ mod test {
         let mut datum = Datum::Integer(1);
         let result = checked_add_assign(&mut datum, Datum::Text("1".to_owned()));
         assert_matches!(result, Err(TypeError::IncompatibleTypes(..)));
+    }
+
+    #[test]
+    fn addition_within_range_keeps_the_sum() {
+        let mut datum = Datum::Bigint(i64::MAX - 1);
+        checked_add_assign(&mut datum, Datum::Bigint(1)).expect("i64::MAX fits");
+        assert_eq!(datum, Datum::Bigint(i64::MAX));
+
+        let mut datum = Datum::Numeric(Numeric::from(Decimal::MAX));
+        checked_add_assign(&mut datum, Datum::Numeric(Numeric::from(Decimal::ZERO)))
+            .expect("adding zero keeps the value");
+        assert_eq!(datum, Datum::Numeric(Numeric::from(Decimal::MAX)));
+    }
+
+    #[test]
+    fn addition_out_of_range_is_an_error() {
+        let cases = [
+            (Datum::Bigint(i64::MAX), Datum::Bigint(1), DataType::Bigint),
+            (Datum::Bigint(i64::MIN), Datum::Bigint(-1), DataType::Bigint),
+            (
+                Datum::Integer(i32::MAX),
+                Datum::Integer(1),
+                DataType::Integer,
+            ),
+            (
+                Datum::SmallInt(i16::MAX),
+                Datum::SmallInt(1),
+                DataType::SmallInt,
+            ),
+            (
+                Datum::Numeric(Numeric::from(Decimal::MAX)),
+                Datum::Numeric(Numeric::from(Decimal::ONE)),
+                DataType::Numeric,
+            ),
+        ];
+
+        for (mut lhs, rhs, data_type) in cases {
+            assert_matches!(
+                checked_add_assign(&mut lhs, rhs),
+                Err(TypeError::NumericOutOfRange(ty)) if ty == data_type
+            );
+        }
     }
 }

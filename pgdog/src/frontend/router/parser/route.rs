@@ -1,4 +1,4 @@
-use std::{fmt::Display, ops::Deref};
+use std::{fmt::Display, ops::Deref, sync::Arc};
 
 use super::{
     Aggregate, DistinctBy, Limit, OrderBy, StatementType, advisory_lock::AdvisoryLocks,
@@ -84,7 +84,7 @@ impl From<Vec<usize>> for Shard {
 
 /// Path a query should take and any transformations
 /// that should be applied to the response.
-#[derive(Debug, Clone, Default, derive_builder::Builder)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Route {
     /// Computed shard. This is where the query carrying
     /// this route will go no matter what.
@@ -119,11 +119,11 @@ pub(crate) struct Route {
     advisory_locks: AdvisoryLocks,
     /// `DISTINCT` clause, if set.
     distinct: Option<DistinctBy>,
-    /// Temporary columns projected for cross-shard result processing.
-    pub(crate) projection_rewrite_plan: ProjectionRewritePlan,
+    /// Shared metadata for temporary cross-shard projections, absent on the common path.
+    pub(crate) projection_rewrite_plan: Option<Arc<ProjectionRewritePlan>>,
     /// Our query explain plan. We attach
     /// this to the `EXPLAIN` output.
-    explain: Option<ExplainTrace>,
+    explain: Option<Box<ExplainTrace>>,
     /// This query is a `ROLLBACK SAVEPOINT` command.
     /// Nasty one.
     rollback_savepoint: bool,
@@ -143,9 +143,13 @@ pub(crate) struct Route {
     /// the query doesn't execute while any are unresolved.
     pending_lookups: Vec<PendingLookup>,
     /// The temporary table being created/dropped if present
-    pub(in crate::frontend) temp_table_change: Option<TempTableChange>,
+    pub(in crate::frontend) temp_table_change: Option<Box<TempTableChange>>,
     stmt_type: Option<StatementType>,
     table_change: TableChange,
+    /// Minimum replica LSN in its 64-bit representation.
+    pub(crate) lsn: Option<u64>,
+    /// Backend label requested by a routing comment.
+    pub(crate) label: Option<String>,
 }
 
 impl Display for Route {
@@ -270,7 +274,10 @@ impl Route {
     }
 
     pub(crate) fn aggregate(&self) -> &Aggregate {
-        &self.aggregate
+        self.projection_rewrite_plan
+            .as_deref()
+            .and_then(ProjectionRewritePlan::aggregate)
+            .unwrap_or(&self.aggregate)
     }
 
     /// Set shard on this route, along with reasoning
@@ -367,15 +374,15 @@ impl Route {
 
     #[cfg(test)]
     pub(crate) fn explain(&self) -> Option<&ExplainTrace> {
-        self.explain.as_ref()
+        self.explain.as_deref()
     }
 
     pub(crate) fn set_explain(&mut self, trace: ExplainTrace) {
-        self.explain = Some(trace);
+        self.explain = Some(Box::new(trace));
     }
 
     pub(crate) fn take_explain(&mut self) -> Option<ExplainTrace> {
-        self.explain.take()
+        self.explain.take().map(|trace| *trace)
     }
 
     pub(crate) fn with_rollback_savepoint(mut self, rollback: bool) -> Self {
@@ -405,7 +412,7 @@ impl Route {
     }
 
     pub(super) fn with_temp_table_change(mut self, temp_table: Option<TempTableChange>) -> Self {
-        self.temp_table_change = temp_table;
+        self.temp_table_change = temp_table.map(Box::new);
         self
     }
 
@@ -699,6 +706,7 @@ impl ShardsWithPriority {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::frontend::router::parser::Nulls;
 
     #[test]
     fn test_shard_ord() {
@@ -754,7 +762,7 @@ mod test {
     fn test_should_buffer_order_by() {
         let route = Route::select(
             ShardWithPriority::new_table(Shard::All),
-            vec![OrderBy::Asc(0)],
+            vec![OrderBy::Asc(0, Nulls::Default)],
             Default::default(),
             Limit::default(),
             None,

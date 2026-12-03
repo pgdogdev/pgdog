@@ -6,7 +6,7 @@ use crate::{
 };
 
 use super::*;
-use std::{mem::take, ops::Deref};
+use std::{mem::take, ops::Deref, sync::Arc};
 
 /// Handle the complexity of managing parameters
 /// on the client and server.
@@ -27,6 +27,8 @@ pub(crate) struct ParameterStore {
     // inside a transaction. They are stored to support rolling back
     // this action inside a transaction.
     reset_params: Parameters,
+    // Parameters the server reported at login. Used when the client has no value.
+    server_reported: Arc<Parameters>,
     // Current transaction state.
     in_transaction: bool,
 }
@@ -41,15 +43,58 @@ impl ParameterStore {
         }
     }
 
+    /// Attach the parameters the server reported at login.
+    pub(crate) fn with_server_reported(mut self, server_reported: Arc<Parameters>) -> Self {
+        self.server_reported = server_reported;
+        self
+    }
+
+    /// Value the client sees, with a fallback to the server value.
+    pub(crate) fn get_reported(&self, name: &str) -> Option<&ParameterValue> {
+        self.get(name).or_else(|| self.server_reported.get(name))
+    }
+
     /// Restore the startup state, discarding all session and transaction changes.
     pub(crate) fn restore_startup(&mut self) {
         self.params.restore_from(&self.startup);
         self.transaction_end();
     }
 
-    /// Forget cached state after the server executes RESET or DISCARD.
+    /// `RESET ALL` outside a transaction: restore the startup parameters
+    /// but keep `role` and `session_authorization`, like PostgreSQL does.
+    pub(crate) fn restore_startup_keep_identity(&mut self) {
+        let identity = Parameters::new(
+            self.params
+                .iter()
+                .filter(|(name, _)| is_session_identity(name.as_str()))
+                .map(|(name, value)| (name.to_string(), value.clone())),
+        );
+        self.restore_startup();
+        self.params.extend(identity);
+    }
+
+    /// Forget cached state after the server executes `DISCARD ALL`
+    /// or a cleanup that resets the session identity.
     pub(crate) fn server_reset(&mut self) {
         self.params.clear();
+    }
+
+    /// Forget cached state after the server executes `RESET`.
+    ///
+    /// `RESET ALL` leaves `role` and `session_authorization` alone,
+    /// so the server still has them.
+    pub(crate) fn server_reset_keep_identity(&mut self) {
+        self.params.retain_session_identity();
+    }
+
+    pub(crate) fn get_known_default<'a>(
+        &'a self,
+        known: KnownParameter,
+        default: &'a str,
+    ) -> &'a str {
+        self.get_known(known)
+            .and_then(ParameterValue::as_str)
+            .unwrap_or(default)
     }
 
     pub(crate) fn get_default<'a>(&'a self, name: &str, default: &'a str) -> &'a str {
@@ -64,7 +109,7 @@ impl ParameterStore {
     }
 
     pub(crate) fn search_path(&self) -> Option<&ParameterValue> {
-        self.get("search_path")
+        self.get_known(KnownParameter::SearchPath)
     }
 
     /// Commit parameters to store after a transaction is complete.
@@ -99,8 +144,13 @@ impl ParameterStore {
                     self.reset_params.get(name).or(self.params.get(name))
                 } else {
                     self.transaction_params.get(name).or(self.params.get(name))
-                };
-                ParameterValidator::notify_client(name.as_str(), self.get(name.as_str()), restored)
+                }
+                .or_else(|| self.server_reported.get(name));
+                ParameterValidator::notify_client(
+                    name.as_str(),
+                    self.get_reported(name.as_str()),
+                    restored,
+                )
             })
     }
 
@@ -134,20 +184,62 @@ impl ParameterStore {
 
     /// Handle resetting all parameters to their initial values,
     /// accounting for transactional semantics.
+    ///
+    /// Like PostgreSQL, this leaves `role` and `session_authorization` alone.
     pub(crate) fn reset_all(&mut self) {
         let names: Vec<_> = self
             .params
             .keys()
             .chain(self.startup.keys())
-            .filter(|name| !is_untracked(name.as_str()))
+            .filter(|name| !is_untracked(name.as_str()) && !is_session_identity(name.as_str()))
             .cloned()
             .collect();
         for name in names {
             self.reset(name);
         }
 
-        self.transaction_local_params.clear();
-        self.transaction_params.clear();
+        self.transaction_local_params.retain_session_identity();
+        self.transaction_params.retain_session_identity();
+    }
+
+    /// Apply a `SET` (`value` is `Some`) or `RESET` (`value` is `None`),
+    /// following PostgreSQL's rules.
+    pub(crate) fn apply(&mut self, name: &str, value: Option<ParameterValue>, local: bool) {
+        // SET LOCAL outside a transaction has no effect.
+        if local && !self.in_transaction {
+            return;
+        }
+
+        match value {
+            Some(value) if local => {
+                self.set_local(name, value);
+            }
+            Some(value) => {
+                self.set(name, value);
+            }
+            None => self.reset(name),
+        }
+
+        if is_session_authorization(name) {
+            self.clear_role(local);
+        }
+    }
+
+    /// `SET SESSION AUTHORIZATION` also resets the role.
+    fn clear_role(&mut self, local: bool) {
+        if local {
+            // PostgreSQL treats the value "none" as `SET ROLE NONE`.
+            self.set_local(ROLE, "none");
+        } else {
+            self.reset(ROLE);
+        }
+    }
+
+    pub(crate) fn get_known(&self, known: KnownParameter) -> Option<&ParameterValue> {
+        self.transaction_local_params
+            .get_known(known)
+            .or_else(|| self.transaction_params.get_known(known))
+            .or_else(|| self.params.get_known(known))
     }
 
     /// Get a parameter value from the store, respecting transactional semantics.
@@ -211,23 +303,35 @@ impl ParameterStore {
             let reset_names: Vec<_> = self
                 .params
                 .tracked()
-                .into_iter()
                 .filter(|(name, _)| !other.params.contains_key(name.as_str()))
                 .map(|(name, _)| name.to_string())
                 .collect();
 
-            let reset: Vec<_> = reset_names.iter().map(|name| reset_to_sql(name)).collect();
+            // Changing the session authorization clears the role,
+            // so it has to be set again afterwards.
+            let session_authorization_changed =
+                self.get(SESSION_AUTHORIZATION) != other.params.get(SESSION_AUTHORIZATION);
 
             // Get all parameters other wants to set on the server.
-            let set: Vec<_> = other
+            // `tracked()` yields `session_authorization` before `role`.
+            let set = other
                 .params
                 .tracked()
-                .into_iter()
-                .filter(|(name, value)| self.get(name.as_str()) != Some(*value)) // Only set parameters that are different.
-                .map(|(name, value)| param_to_sql(name.as_str(), value, false))
+                .filter(|(name, value)| {
+                    // Only set parameters that are different.
+                    self.get(name.as_str()) != Some(*value)
+                        || (session_authorization_changed
+                            && name.as_str().eq_ignore_ascii_case(ROLE))
+                })
+                .map(|(name, value)| param_to_sql(name.as_str(), value, false));
+
+            let queries = reset_names
+                .iter()
+                .map(|name| reset_to_sql(name))
+                .chain(set)
                 .collect();
 
-            (reset.into_iter().chain(set).collect(), reset_names)
+            (queries, reset_names)
         } else {
             (vec![], vec![])
         };
@@ -270,11 +374,11 @@ impl ParameterStore {
     /// to what the client expects.
     pub(crate) fn transaction_sync(&self) -> Vec<Query> {
         self.transaction_params
-            .iter()
+            .apply_order()
             .map(|(name, value)| param_to_sql(name.as_str(), value, false))
             .chain(
                 self.transaction_local_params
-                    .iter()
+                    .apply_order()
                     .map(|(name, value)| param_to_sql(name.as_str(), value, true)),
             )
             .collect()

@@ -25,6 +25,11 @@ pub(crate) enum Error {
     #[error("no sharding column in CSV")]
     NoShardingColumn,
 
+    #[error(
+        "COPY into sharded table \"{0}\" needs a column list: PgDog hasn't loaded its schema (run RELOAD)"
+    )]
+    CopyColumnsUnknown(String),
+
     #[error("cannot translate a binary sharding key of this data type through a lookup")]
     LookupBinaryCopy,
 
@@ -73,9 +78,6 @@ pub(crate) enum Error {
     #[error("two-phase transaction control statements are not allowed when two-phase is enabled")]
     NoTwoPc,
 
-    #[error("regex error")]
-    RegexError,
-
     #[error("cross-shard truncate not supported when schema-sharding is used")]
     CrossShardTruncateSchemaSharding,
 
@@ -102,6 +104,9 @@ pub(crate) enum Error {
 
     #[error("unmapped sharding key was specified")]
     UnmappedShardKey(String),
+
+    #[error("INSERT .. SELECT into sharded table is not supported without explicit sharding key")]
+    InsertSelectWithoutShardingKey,
 
     #[error("execute requires prepared statements to be set to full")]
     ExecuteRequiresFull,

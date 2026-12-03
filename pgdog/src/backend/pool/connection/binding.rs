@@ -2,7 +2,7 @@
 
 use crate::{
     frontend::{
-        ClientRequest,
+        ClientRequest, SetParam,
         client::query_engine::{TwoPcPhase, two_pc::TwoPcTransaction},
         router::parser::Shard,
     },
@@ -12,9 +12,11 @@ use crate::{
 };
 
 use futures::future::join_all;
+use tokio::time::Instant;
 
 use super::*;
 use crate::util::safe_sleep;
+use buffer::having::HavingInputs;
 use multi_shard::MultiBinding;
 
 /// The server(s) the client is connected to.
@@ -209,6 +211,33 @@ impl Binding {
         }
     }
 
+    /// Merged `HAVING` operands of the last cross-shard request.
+    pub(crate) fn take_having_inputs(&mut self) -> Option<HavingInputs> {
+        match self {
+            Binding::MultiShard(servers) => servers.take_having_inputs(),
+            _ => None,
+        }
+    }
+
+    /// A connected shard for internal queries that don't read sharded data.
+    pub(crate) fn any_connected_shard(&self) -> Option<usize> {
+        match self {
+            Binding::MultiShard(servers) => servers.connected_shards().next(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_last_query_exec_time(&mut self) -> Option<Instant> {
+        match self {
+            Binding::Direct(direct) => direct.server.take_last_query_exec_time(),
+            Binding::MultiShard(servers) => servers
+                .iter_mut()
+                .filter_map(|server| server.take_last_query_exec_time())
+                .max(),
+            Binding::Transaction(_) | Binding::Admin(_) | Binding::NotConnected => None,
+        }
+    }
+
     /// Protocol is out of sync due to an error in extended protocol.
     pub(crate) fn out_of_sync(&self) -> bool {
         match self {
@@ -298,6 +327,16 @@ impl Binding {
                 }
             }
             _ => Parameters::default(),
+        }
+    }
+
+    pub(super) fn record_set(&mut self, param: &SetParam, in_transaction: bool) {
+        match self {
+            Binding::Direct(server, ..) => server.record_set(param, in_transaction),
+            Binding::MultiShard(servers) => servers
+                .iter_mut()
+                .for_each(|server| server.record_set(param, in_transaction)),
+            _ => (),
         }
     }
 

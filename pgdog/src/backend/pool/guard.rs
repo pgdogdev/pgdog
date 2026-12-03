@@ -66,6 +66,20 @@ impl Guard {
         self.locked
     }
 
+    /// Cancel the query running on this server, if any.
+    pub(in crate::backend) async fn cancel_query(&self) -> Result<(), crate::backend::Error> {
+        if let Some(ref server) = self.server {
+            Server::cancel(
+                server.addr(),
+                server.key().clone(),
+                self.pool.config().cancel_timeout,
+            )
+            .await?;
+        }
+
+        Ok(())
+    }
+
     /// Rollback any unfinished transactions and check the connection
     /// back into the pool.
     fn cleanup(&mut self) {
@@ -176,6 +190,44 @@ mod test {
 
         guard.mark_dirty(true);
         drop(guard);
+    }
+
+    async fn identity(guard: &mut Guard) -> String {
+        let identity: Vec<String> = guard
+            .fetch_all("SELECT session_user || ',' || current_user")
+            .await
+            .unwrap();
+        identity.into_iter().next().expect("one row")
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_dirty_resets_session_identity() {
+        crate::logger();
+        let pool = pool();
+        let role = format!("pgdog_cleanup_role_{}", std::process::id());
+
+        let mut guard = pool.get(&Request::default()).await.unwrap();
+        guard.execute(format!("CREATE ROLE {role}")).await.unwrap();
+        guard.execute(format!("SET ROLE {role}")).await.unwrap();
+        assert_eq!(identity(&mut guard).await, format!("pgdog,{role}"));
+        guard.mark_dirty(true);
+        drop(guard);
+
+        // Our test pool is only 1 connection.
+        let mut guard = pool.get(&Request::default()).await.unwrap();
+        assert_eq!(identity(&mut guard).await, "pgdog,pgdog");
+
+        guard
+            .execute(format!("SET SESSION AUTHORIZATION {role}"))
+            .await
+            .unwrap();
+        assert_eq!(identity(&mut guard).await, format!("{role},{role}"));
+        guard.mark_dirty(true);
+        drop(guard);
+
+        let mut guard = pool.get(&Request::default()).await.unwrap();
+        assert_eq!(identity(&mut guard).await, "pgdog,pgdog");
+        guard.execute(format!("DROP ROLE {role}")).await.unwrap();
     }
 
     #[tokio::test]

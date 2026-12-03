@@ -7,7 +7,8 @@ SELECT
     (c.is_nullable != 'NO')::text AS is_nullable,
     c.data_type::text,
     c.ordinal_position::int,
-    (pk.column_name IS NOT NULL)::text AS is_primary_key
+    (pk.column_name IS NOT NULL)::text AS is_primary_key,
+    (c.is_generated = 'ALWAYS')::text AS is_generated
 FROM
     information_schema.columns c
 LEFT JOIN (
@@ -25,10 +26,6 @@ LEFT JOIN (
         pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ANY (con.conkey)
     WHERE
         con.contype = 'p'
-        -- information_schema.table_constraints excludes SELECT-only non-owners, as required by the SQL standard.
-        AND (pg_catalog.pg_has_role(cl.relowner, 'USAGE')
-             OR pg_catalog.has_table_privilege(cl.oid, 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
-             OR pg_catalog.has_any_column_privilege(cl.oid, 'INSERT, UPDATE, REFERENCES'))
 ) pk ON c.table_schema = pk.table_schema
     AND c.table_name = pk.table_name
     AND c.column_name = pk.column_name
@@ -47,7 +44,8 @@ SELECT
     (NOT a.attnotnull)::text AS is_nullable,
     pg_catalog.format_type(a.atttypid, a.atttypmod)::text AS data_type,
     a.attnum::int AS ordinal_position,
-    'false'::text AS is_primary_key
+    'false'::text AS is_primary_key,
+    'false'::text AS is_generated
 FROM
     pg_catalog.pg_class cls
 JOIN
