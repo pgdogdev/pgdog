@@ -212,7 +212,7 @@ async fn test_pause() {
     let pool = pool();
     let tracker = TaskTracker::new();
     let config = Config {
-        checkout_timeout: Duration::from_millis(1_000),
+        checkout_timeout: Duration::from_millis(250),
         max: 1,
         ..Config::default()
     };
@@ -229,7 +229,7 @@ async fn test_pause() {
     pool.pause();
 
     // We'll hit the timeout now because we're waiting forever.
-    let pause = Duration::from_millis(2_000);
+    let pause = Duration::from_millis(250);
     assert!(timeout(pause, pool.get(&Request::default())).await.is_err());
 
     // Spin up a bunch of clients and make them wait for
@@ -606,7 +606,7 @@ async fn test_checkout_timeout() {
     let config = Config {
         max: 1,
         min: 1,
-        checkout_timeout: Duration::from_secs(1),
+        checkout_timeout: Duration::from_millis(250),
         ..Config::default()
     };
 

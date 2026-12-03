@@ -118,6 +118,17 @@ impl Default for Resharding {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl Resharding {
+    pub fn new_test() -> Self {
+        Self {
+            state_heartbeat_interval: 500,
+            retry_delay: 50,
+            ..Self::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use std::time::Duration;

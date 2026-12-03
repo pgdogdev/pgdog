@@ -25,11 +25,11 @@ fn setup(passthrough_auth: PassthroughAuth, users: Vec<User>) {
         config: Config {
             general: General {
                 passthrough_auth,
-                checkout_timeout: 1_000,
-                connect_timeout: 1_000,
+                checkout_timeout: 200,
+                connect_timeout: 200,
                 min_pool_size: 0,
                 load_schema: LoadSchema::Off,
-                ..Default::default()
+                ..General::new_test()
             },
             databases: ["pgdog", "pgdog_alias"]
                 .into_iter()

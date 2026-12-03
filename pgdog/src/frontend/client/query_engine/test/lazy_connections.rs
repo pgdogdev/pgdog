@@ -144,7 +144,7 @@ async fn recovery_setup() -> (SpawnedClient, Guard) {
     load_test_sharded();
     let mut cfg = (*config()).clone();
     cfg.config.general.default_pool_size = 1;
-    cfg.config.general.checkout_timeout = 1000;
+    cfg.config.general.checkout_timeout = 200;
     cfg.config.general.client_connection_recovery =
         pgdog_config::pooling::ConnectionRecovery::Recover;
     set(cfg).unwrap();

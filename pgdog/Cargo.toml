@@ -107,3 +107,4 @@ tokio = { workspace = true, features = ["test-util"] }
 divan = "0.1.21"
 pgdog-macros = { path = "../pgdog-macros" }
 hegeltest = "0.53"
+pgdog-config = { path = "../pgdog-config", features = ["test-utils"] }

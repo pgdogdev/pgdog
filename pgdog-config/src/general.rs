@@ -1045,6 +1045,18 @@ impl Default for General {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl General {
+    pub fn new_test() -> Self {
+        Self {
+            connect_timeout: 200,
+            resharding_copy_retry_min_delay: 50,
+            resharding_replication_retry_min_delay: 50,
+            ..Self::default()
+        }
+    }
+}
+
 impl General {
     fn env_or_default<T: std::str::FromStr>(env_var: &str, default: T) -> T {
         env::var(env_var)

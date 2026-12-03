@@ -49,8 +49,13 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use once_cell::sync::Lazy;
 
+#[cfg(not(test))]
 static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> =
     Lazy::new(|| ArcSwap::from_pointee(ConfigAndUsers::default()));
+
+#[cfg(test)]
+static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> =
+    Lazy::new(|| ArcSwap::from_pointee(ConfigAndUsers::new_test()));
 
 static LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
@@ -241,6 +246,7 @@ pub(crate) fn overrides(overrides: Overrides) {
 }
 
 // Test helper functions
+
 #[cfg(test)]
 pub(crate) fn load_test() {
     load_test_with_pooler_mode(PoolerMode::Transaction)
@@ -255,7 +261,7 @@ pub(crate) fn load_test_with_pooler_mode(pooler_mode: PoolerMode) {
 fn load_test_with_user_and_pooler_mode(user: &str, pooler_mode: PoolerMode, role: Role) {
     use crate::backend::databases::init;
 
-    let mut config = ConfigAndUsers::default();
+    let mut config = ConfigAndUsers::new_test();
     config.config.databases = vec![Database {
         name: "pgdog".into(),
         host: "127.0.0.1".into(),
@@ -280,7 +286,7 @@ fn load_test_with_user_and_pooler_mode(user: &str, pooler_mode: PoolerMode, role
 pub(crate) fn load_test_replicas() {
     use crate::backend::databases::init;
 
-    let mut config = ConfigAndUsers::default();
+    let mut config = ConfigAndUsers::new_test();
     config.config.databases = vec![
         Database {
             name: "pgdog".into(),
@@ -327,7 +333,7 @@ pub(crate) fn load_test_sharded_n(num_shards: usize) {
 
     use crate::backend::databases::init;
 
-    let mut config = ConfigAndUsers::default();
+    let mut config = ConfigAndUsers::new_test();
     config.config.general.min_pool_size = 0;
     config.config.databases = (0..num_shards)
         .flat_map(|shard| {
