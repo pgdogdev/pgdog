@@ -201,21 +201,23 @@ async fn test_extended_sql_prepare_execute() -> Result<(), sqlx::Error> {
     }
 
     for extended_prepare in [false, true] {
+        // The statement names contain only a fixed prefix and UUID hex digits.
         let name = format!("extended_{}", uuid::Uuid::new_v4().simple());
-        let prepare =
-            format!("PREPARE {name} AS SELECT id FROM sharded ORDER BY id DESC LIMIT $1 OFFSET $2");
+        let prepare = unsafe_sql!(
+            "PREPARE {name} AS SELECT id FROM sharded ORDER BY id DESC LIMIT $1 OFFSET $2"
+        );
         if extended_prepare {
             for _ in 0..3 {
-                sqlx::query(&prepare).execute(&mut conn).await?;
+                sqlx::query(prepare.clone()).execute(&mut conn).await?;
             }
         } else {
-            sqlx::raw_sql(&prepare).execute(&mut conn).await?;
+            sqlx::raw_sql(prepare).execute(&mut conn).await?;
         }
 
         // Exercise cached named statements and repeated unnamed executions.
         for persistent in [true, false] {
             for _ in 0..3 {
-                let rows = sqlx::query(&format!("EXECUTE {name}(5, 10)"))
+                let rows = sqlx::query(unsafe_sql!("EXECUTE {name}(5, 10)"))
                     .persistent(persistent)
                     .fetch_all(&mut conn)
                     .await?;
@@ -228,15 +230,15 @@ async fn test_extended_sql_prepare_execute() -> Result<(), sqlx::Error> {
             }
         }
 
-        let prepare = format!("PREPARE {name}_id AS SELECT pgdog.unique_id()");
+        let prepare = unsafe_sql!("PREPARE {name}_id AS SELECT pgdog.unique_id()");
         if extended_prepare {
-            sqlx::query(&prepare).execute(&mut conn).await?;
+            sqlx::query(prepare).execute(&mut conn).await?;
         } else {
-            sqlx::raw_sql(&prepare).execute(&mut conn).await?;
+            sqlx::raw_sql(prepare).execute(&mut conn).await?;
         }
         let mut ids = std::collections::HashSet::new();
         for _ in 0..3 {
-            let row = sqlx::query(&format!("EXECUTE {name}_id"))
+            let row = sqlx::query(unsafe_sql!("EXECUTE {name}_id"))
                 .fetch_one(&mut conn)
                 .await?;
             assert!(
