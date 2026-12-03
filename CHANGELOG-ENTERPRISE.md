@@ -3,6 +3,33 @@
 This file contains the list of changes made to the Enterprise edition of PgDog. Since it's being developed in a private repository, this seemed like
 the most optimal way to share those changes.
 
+### v2026-12-03
+
+**OS version**: [v0.1.67](CHANGELOG.md#v0167)
+
+| Application   | Docker image                                            |
+| ------------- | ------------------------------------------------------- |
+| PgDog         | `ghcr.io/pgdogdev/pgdog-enterprise:v2026-12-03`         |
+| Control plane | `ghcr.io/pgdogdev/pgdog-enterprise/control:v2026-12-03` |
+
+#### Features
+
+- Added 2pc WAL storage metrics to the control plane
+- Added support for globally distributed sequence functions `pgdog.setval` and `pgdog.curval` (same behavior as Postgres's `setval` and `curval` for regular sequences)
+- Docker images are now correctly signed with the Enterprise license instead of AGPL
+- Allow to specify which namespaces the control plane has read access to; this makes it work under stricter RBAC rules.
+- Control plane will detect PgDog deployments that store its config in a `Secret` instead of the `ConfigMap` (using same `pgdog.toml` key)
+
+#### Bug fixes
+
+- Metrics tooltip correctly renders in light theme mode
+- Control plane now supports configuration files from previous versions, simplifying upgrades
+
+#### Roadmap
+
+- [WIP] Crash safety for resharding: control plane integration
+- [WIP] Started work on a PgDog Kubernetes operator to simplify Enterprise deployments
+
 ### v2026-11-19
 
 **OS version**: [v0.1.66](CHANGELOG.md#v0166)
