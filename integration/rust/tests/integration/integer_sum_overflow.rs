@@ -32,13 +32,10 @@ async fn integer_sum_bounds_across_shards() -> Result<(), Box<dyn std::error::Er
                     .await?;
                 for (shard, amount) in [(0, left), (1, right)] {
                     sharded
-                        .execute(
-                            format!(
-                                "/* pgdog_shard: {shard} */ INSERT INTO integer_sum_overflow_test
-                                 VALUES ({shard}, {amount})"
-                            )
-                            .as_str(),
-                        )
+                        .execute(unsafe_sql!(
+                            "/* pgdog_shard: {shard} */ INSERT INTO integer_sum_overflow_test
+                             VALUES ({shard}, {amount})"
+                        ))
                         .await?;
                 }
 
