@@ -54,6 +54,9 @@ use crate::{
     net::{messages::Format, parameter::ParameterValue},
 };
 use pgdog_config::LookupResult;
+use pgdog_postgres_types::{Array, Datum};
+
+use super::rewrite::statement::insert::array_param_of_select_from_unnest;
 
 /// Context for searching a SELECT statement, tracking table aliases.
 #[derive(Debug, Default, Clone)]
@@ -282,6 +285,14 @@ pub(crate) struct StatementParser<'a, 'b> {
     /// Sharding key lookups that missed the cache and need to be resolved.
     pending_lookups: Vec<PendingLookup>,
     resolved_lookups: Option<&'b ResolvedLookups>,
+
+    /// When recursing, if we see a subquery, should we recurse into it or ignore it?
+    /// Added for the ability to try to `shard()` the top-level statement (ignoring any subqueries within)
+    /// to see if there's a sharding key or not, to determine solely the top-level's routing
+    ignore_subqueries: bool,
+
+    // If a rewrite runs the INSERT instead of this route (e.g., the subquery rewrite evaluates the SELECT first), we don't need the shards of the rows.
+    insert_rewritten: bool,
 }
 
 impl<'a, 'b: 'a> StatementParser<'a, 'b> {
@@ -301,7 +312,25 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             all_omnisharded: None,
             pending_lookups: Vec::new(),
             resolved_lookups: None,
+            ignore_subqueries: false,
+            insert_rewritten: false,
         }
+    }
+
+    pub(crate) fn with_insert_rewritten(mut self, insert_rewritten: bool) -> Self {
+        self.insert_rewritten = insert_rewritten;
+        self
+    }
+
+    pub(crate) fn new_that_ignore_subqueries(
+        stmt: Node<'a>,
+        bind: Option<StatementParameters<'b>>,
+        schema: &'b ShardingSchema,
+    ) -> Self {
+        let mut parser = StatementParser::new(stmt, bind, schema);
+        parser.ignore_subqueries = true;
+
+        parser
     }
 
     /// Attach sharding key translations resolved for this statement.
@@ -435,46 +464,12 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             return false;
         }
 
-        let sharded_tables = self.schema.tables.tables();
-        let omnishards = self.schema.tables.omnishards();
-
-        // Separate configs with explicit table names from those without
-        let (named, nameless): (Vec<_>, Vec<_>) =
-            sharded_tables.iter().partition(|t| t.name.is_some());
-
-        for table in self.tables() {
-            // Omnisharded config takes priority over sharded tables.
-            if omnishards.contains_key(table.name) {
-                continue;
-            }
-
-            // Check named sharded table configs (fast path, no schema lookup needed)
-            for config in &named {
-                if config.name_matches(table.name) {
-                    // Also check schema match if specified in config
-                    if let Some(ref config_schema) = config.schema
-                        && table.schema != Some(config_schema.as_str())
-                    {
-                        continue;
-                    }
-                    return true;
-                }
-            }
-
-            // Check nameless configs by looking up the table in the db schema
-            // to see if it has the sharding column
-            if !nameless.is_empty()
-                && let Some(relation) = db_schema.table(*table, user, search_path)
-            {
-                for config in &nameless {
-                    if relation.has_column(&config.column) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        false
+        let schema = self.schema;
+        self.tables().iter().any(|table| {
+            schema
+                .tables
+                .is_table_sharded(*table, db_schema, user, search_path)
+        })
     }
 
     /// Extract pg_advisory_lock / pg_advisory_unlock calls with literal integer keys.
@@ -665,38 +660,17 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
         table_name: Option<&str>,
         schema: Option<&str>,
     ) -> Option<&'b ShardedTable> {
-        // Omnisharded config takes priority over sharded tables:
-        // a sharding key on an omnisharded table doesn't route.
-        if table_name.is_some_and(|name| self.schema.tables.omnishards().contains_key(name)) {
-            return None;
-        }
-
-        // Try named table configs first
-        if let Some(table_name) = table_name {
-            let column = Column {
-                name: column_name,
-                table: Some(table_name),
-                schema,
-            };
-            if let Some(sharded_table) = self.schema.tables().get_table(column)
-                && sharded_table.name.is_some()
-            {
-                return Some(sharded_table);
-            }
-        }
-
-        // Column-only config: user explicitly wants any table with this column to be sharded
-        self.schema
-            .tables
-            .tables()
-            .iter()
-            .find(|t| t.name.is_none() && t.column == column_name)
+        self.schema.tables().sharding_key(Column {
+            name: column_name,
+            table: table_name,
+            schema,
+        })
     }
 
     fn compute_shard(
         &mut self,
         column: Column<'a>,
-        value: Value<'a>,
+        value: Value<'_>,
     ) -> Result<Option<Shard>, Error> {
         let sharded_table = self.get_sharded_table(column);
         self.compute_shard_for_table(sharded_table, value)
@@ -706,7 +680,7 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
     fn compute_shard_for_table(
         &mut self,
         sharded_table: Option<&ShardedTable>,
-        value: Value<'a>,
+        value: Value<'_>,
     ) -> Result<Option<Shard>, Error> {
         if let Some(table) = sharded_table {
             // Own the extracted values so the context can borrow them
@@ -875,7 +849,9 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
 
         let result = walk::walk_manual(stmt, |node| match node {
             Node::SelectStmt(_) => {
-                self.search_stmt(node)?;
+                if !self.ignore_subqueries {
+                    self.search_stmt(node)?;
+                }
                 Recurse::no()
             }
 
@@ -930,12 +906,64 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
                             })
                             .collect::<Result<Vec<_>, _>>()
                             .break_err()?;
+
                         match Self::converge(&shards) {
                             Some(shard) => ControlFlow::Break(Ok(shard)),
                             None => Recurse::no(),
                         }
                     }
                     _ => Recurse::no(),
+                }
+            }
+
+            // E.g., if we have a statement such as
+            // UPDATE users SET status = 'changed' WHERE id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) AS u(c1))
+            // and the Bind has {1, 2} for $1, then the UPDATE can only match the rows with the id 1 or 2.
+            // Therefore, we route the statement the same way as we would for id IN (1, 2), i.e., we compute the shards of the elements, and only send the statement to those shards.
+            Node::SubLink(sublink) => {
+                let Some(array_elements_as_text) =
+                    self.array_elements_of_in_select_from_unnest(sublink)
+                else {
+                    return Recurse::yes();
+                };
+                let Some(SearchResult::Column(sharding_key_column)) =
+                    self.search_expr(sublink.testexpr(), ctx)?
+                else {
+                    return Recurse::no();
+                };
+
+                // The array doesn't have to be the same type as the key, e.g., id could be a bigint while $1 is a numeric array such as {1.5}.
+                // Postgres is fine with comparing a bigint to a numeric, however, if we tried to compute the shard of 1.5 for a bigint key, PgDog would return an error to the client.
+                // Therefore, we skip this IN, and the statement is routed by whatever else is in the WHERE (which is also what we do for id IN (1.5)).
+                let sharding_key_data_type = self
+                    .get_sharded_table(ctx.resolve_column(sharding_key_column))
+                    .map(|sharded_table| sharded_table.data_type);
+
+                if sharding_key_data_type.is_some_and(|sharding_key_data_type| {
+                    array_elements_as_text.iter().any(|array_element_as_text| {
+                        !ShardingValue::new(array_element_as_text.as_str(), sharding_key_data_type)
+                            .valid()
+                    })
+                }) {
+                    return Recurse::no();
+                }
+
+                let shards_of_array_elements = array_elements_as_text
+                    .iter()
+                    .filter_map(|array_element_as_text| {
+                        self.compute_shard_with_ctx(
+                            sharding_key_column,
+                            Value::String(array_element_as_text),
+                            ctx,
+                        )
+                        .transpose()
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .break_err()?;
+
+                match Self::converge(&shards_of_array_elements) {
+                    Some(shard) => ControlFlow::Break(Ok(shard)),
+                    None => Recurse::no(),
                 }
             }
 
@@ -1106,7 +1134,13 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             // the route.
             _ => {
                 let result = walk::walk_manual(node, |node| match node {
-                    Node::SelectStmt(_) => self.search_stmt(node).map_continue(|_| Recurse::No),
+                    Node::SelectStmt(_) => {
+                        if !self.ignore_subqueries {
+                            self.search_stmt(node).map_continue(|_| Recurse::No)
+                        } else {
+                            Recurse::no()
+                        }
+                    }
                     _ => Recurse::yes(),
                 })
                 .transpose()
@@ -1120,11 +1154,63 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
         }
     }
 
+    // E.g., for id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) AS u(c1)), this returns the elements of the $1 array in the Bind as text (e.g., "1" and "2" for {1, 2}).
+    //
+    // This returns None if the expression is anything else (e.g., id = ANY (SELECT ..), or the SELECT returns u.c1 + 1), or if we can't read the array (e.g., we haven't received the Bind yet).
+    fn array_elements_of_in_select_from_unnest(
+        &self,
+        sublink: &'a nodes::SubLink,
+    ) -> Option<Vec<String>> {
+        let Node::ColumnRef(_) = sublink.testexpr() else {
+            return None;
+        };
+
+        let Node::SelectStmt(select_from_unnest) = sublink.subselect() else {
+            return None;
+        };
+
+        // Postgres parses both id IN (SELECT ..) and id = ANY (SELECT ..) as an ANY_SUBLINK.
+        // The difference is that IN leaves the operator name empty (while = ANY has "="), which is how we tell that this is an IN.
+        if sublink.sub_link_type != nodes::SubLinkType::ANY_SUBLINK
+            || !sublink.oper_name().is_empty()
+        {
+            return None;
+        }
+
+        let (array_param_ref, array_element_oid) =
+            array_param_of_select_from_unnest(select_from_unnest)?;
+        let array_bind_param = self
+            .bind?
+            .parameter((array_param_ref.number as usize).checked_sub(1)?)
+            .ok()??;
+
+        let array_elements_as_text = if array_bind_param.is_null() {
+            vec![]
+        } else {
+            Array::decode_typed(
+                array_bind_param.data(),
+                array_bind_param.format(),
+                array_element_oid,
+            )
+            .ok()?
+            .elements()
+            .iter()
+            .filter(|array_element| !matches!(array_element, Datum::Null))
+            .map(|array_element| {
+                let array_element_text = array_element.encode(Format::Text).ok()?;
+                String::from_utf8(array_element_text.to_vec()).ok()
+            })
+            .collect::<Option<Vec<_>>>()?
+        };
+
+        Some(array_elements_as_text)
+    }
+
     /// Compute shard with alias resolution from context.
     fn compute_shard_with_ctx(
         &mut self,
         column: Column<'a>,
-        value: Value<'a>,
+        value: Value<'_>,
         ctx: &SearchContext<'a>,
     ) -> Result<Option<Shard>, Error> {
         let resolved_column = ctx.resolve_column(column);
@@ -1134,6 +1220,28 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             self.record_sharding_key(shard, resolved_column, &value);
         }
         Ok(shard)
+    }
+
+    /// If we're about to send a query round-robin, however, the SELECT provides the sharding key column,
+    /// meaning that we don't have a way to know where the query should actually go, then we error.
+    ///
+    /// This function performs those checks to see if it qualifies for the error.
+    fn select_sends_keys_without_shards(
+        &self,
+        stmt: &'a nodes::InsertStmt,
+        sharded_table: &ShardedTable,
+    ) -> bool {
+        let Node::SelectStmt(select) = stmt.select_stmt() else {
+            return false;
+        };
+
+        let waiting_for_bind = self.bind.is_none() && contains_param(Node::InsertStmt(stmt));
+
+        self.schema.shards > 1
+            && select.values_lists().is_empty()
+            && sharded_table.insert_sends_key_column(stmt)
+            && !self.insert_rewritten
+            && !waiting_for_bind
     }
 
     /// Get column names from the INSERT statement, or look them up from schema if not specified.
@@ -1147,7 +1255,7 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             .cols()
             .into_iter()
             .map(|n| match n {
-                Node::ResTarget(r) => r.name().ok_or(Error::ColumnDecode),
+                Node::ResTarget(r) => r.name().ok_or_else(|| Error::ColumnDecode),
                 _ => Err(Error::ColumnDecode),
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1234,14 +1342,27 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
 
         // Round-robin fallback: if table is sharded but no sharding key found,
         // pick a shard at random
+        let tables = Tables::new(self.schema);
         if let Some(table) = ctx.table
-            && Tables::new(self.schema).sharded(table).is_some()
+            && let Some(sharded_table) = tables.sharded(table)
         {
+            if self.select_sends_keys_without_shards(stmt, sharded_table) {
+                return Err(Error::InsertSelectWithoutShardingKey);
+            }
+
             Ok(Some(Shard::Direct(round_robin::next(self.schema.shards))))
         } else {
             Ok(None)
         }
     }
+}
+
+fn contains_param(node: Node<'_>) -> bool {
+    walk::walk_manual(node, |node| match node {
+        Node::ParamRef(_) => ControlFlow::Break(()),
+        _ => Recurse::yes(),
+    })
+    .is_some()
 }
 
 #[cfg(test)]
@@ -1728,6 +1849,149 @@ mod test {
         )
         .unwrap();
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_sharding_key_in_select_from_unnest_routes_like_in_list() {
+        let in_select_from_unnest = "(SELECT u.c1 FROM unnest($1::pg_catalog._int8) AS u(c1))";
+        let binary_array_with_null = pgdog_postgres_types::Array::new(
+            vec![Datum::Bigint(1), Datum::Null, Datum::Bigint(2)],
+            20,
+        )
+        .encode(Format::Binary)
+        .unwrap();
+
+        let text_and_binary_array_binds = [
+            Bind::new_params("", &[Parameter::new(b"{1,NULL,2}")]),
+            Bind::new_params_codes(
+                "",
+                &[Parameter::new(&binary_array_with_null)],
+                &[Format::Binary],
+            ),
+        ];
+
+        for array_bind in &text_and_binary_array_binds {
+            for statement_up_to_in in [
+                "SELECT * FROM sharded WHERE id IN",
+                "UPDATE sharded SET name = 'foo' WHERE id IN",
+                "DELETE FROM sharded WHERE name = 'foo' AND id IN",
+            ] {
+                let sorted_shards = |shard: Option<Shard>| match shard {
+                    Some(Shard::Multi(mut shards)) => {
+                        shards.sort();
+                        shards
+                    }
+                    shard => panic!("expected two shards, found {shard:?}"),
+                };
+
+                let shards_of_in_list =
+                    run_test(&format!("{statement_up_to_in} (1, 2)"), None).unwrap();
+                let shards_of_in_select_from_unnest = run_test(
+                    &format!("{statement_up_to_in} {in_select_from_unnest}"),
+                    Some(array_bind),
+                )
+                .unwrap();
+
+                assert_eq!(
+                    sorted_shards(shards_of_in_select_from_unnest),
+                    sorted_shards(shards_of_in_list)
+                );
+            }
+        }
+
+        let one_element_array_bind = Bind::new_params("", &[Parameter::new(b"{1}")]);
+        assert_eq!(
+            run_test(
+                &format!("SELECT * FROM sharded WHERE id IN {in_select_from_unnest}"),
+                Some(&one_element_array_bind)
+            )
+            .unwrap(),
+            run_test("SELECT * FROM sharded WHERE id = 1", None).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_sharding_key_in_select_from_unnest_without_route() {
+        let one_element_array_bind = Bind::new_params("", &[Parameter::new(b"{1}")]);
+        let empty_array_bind = Bind::new_params("", &[Parameter::new(b"{}")]);
+        let fractional_array_bind = Bind::new_params("", &[Parameter::new(b"{1.5,1.0}")]);
+
+        for (statement, array_bind) in [
+            // NOT IN matches the rows that *aren't* in the array, and those rows can be on any of these shards
+            (
+                "SELECT * FROM sharded WHERE id NOT IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) AS u(c1))",
+                &one_element_array_bind,
+            ),
+            // Matches id = 2, not id = 1 (the SELECT adds 1 to the elements). Can't route with the array.
+            (
+                "SELECT * FROM sharded WHERE id IN (SELECT u.c1 + 1 FROM unnest($1::pg_catalog._int8) AS u(c1))",
+                &one_element_array_bind,
+            ),
+            // Matches no rows. Nothing to route with (empty array)
+            (
+                "SELECT * FROM sharded WHERE id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) AS u(c1))",
+                &empty_array_bind,
+            ),
+            // id is a bigint, but the array is numeric. Can't compute the shard of 1.5 for a bigint, so we skip the IN (no error to the client).
+            (
+                "SELECT * FROM sharded WHERE id IN (SELECT u.c1 FROM unnest($1::pg_catalog._numeric) AS u(c1))",
+                &fractional_array_bind,
+            ),
+            (
+                "SELECT * FROM sharded WHERE id IN (SELECT u.c1 FROM unnest($1::pg_catalog._float8) AS u(c1))",
+                &fractional_array_bind,
+            ),
+            // $0 doesn't exist. Shouldn't panic.
+            (
+                "SELECT * FROM sharded WHERE id IN (SELECT u.c1 FROM unnest($0::pg_catalog._int8) AS u(c1))",
+                &one_element_array_bind,
+            ),
+            // The Bind only has $1; no array for $2
+            (
+                "SELECT * FROM sharded WHERE id IN (SELECT u.c1 FROM unnest($2::pg_catalog._int8) AS u(c1))",
+                &one_element_array_bind,
+            ),
+        ] {
+            assert_eq!(
+                run_test(statement, Some(array_bind)).unwrap(),
+                None,
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_varchar_sharding_key_in_select_from_unnest() {
+        let acme_array_bind = Bind::new_params("", &[Parameter::new(b"{acme}")]);
+        let shard_of_acme = run_test_with_column_data_type(
+            "SELECT * FROM users WHERE tenant_id = 'acme'",
+            None,
+            DataType::Varchar,
+        )
+        .unwrap();
+
+        assert!(matches!(shard_of_acme, Some(Shard::Direct(_))));
+        assert_eq!(
+            run_test_with_column_data_type(
+                "SELECT * FROM users WHERE tenant_id IN (SELECT u.c1 FROM unnest($1::pg_catalog._text) AS u(c1))",
+                Some(&acme_array_bind),
+                DataType::Varchar,
+            )
+            .unwrap(),
+            shard_of_acme,
+        );
+
+        // Postgres compares tenant_id with '1' (the bigint 1 casted to text), not with the '01' in the Bind. Can't route with the Bind.
+        let zero_one_array_bind = Bind::new_params("", &[Parameter::new(b"{01}")]);
+        assert_eq!(
+            run_test_with_column_data_type(
+                "SELECT * FROM users WHERE tenant_id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8::pg_catalog._text) AS u(c1))",
+                Some(&zero_one_array_bind),
+                DataType::Varchar,
+            )
+            .unwrap(),
+            None,
+        );
     }
 
     #[test]
@@ -2574,6 +2838,7 @@ mod test {
                 data_type: "bigint".into(),
                 ordinal_position: 1,
                 is_primary_key: true,
+                is_generated: false,
                 foreign_keys: Vec::new(),
             }
             .into(),
@@ -2590,6 +2855,7 @@ mod test {
                 data_type: "text".into(),
                 ordinal_position: 2,
                 is_primary_key: false,
+                is_generated: false,
                 foreign_keys: Vec::new(),
             }
             .into(),

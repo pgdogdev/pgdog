@@ -11,22 +11,28 @@ pub(crate) enum ParameterValue {
     Tuple(Vec<String>),
 }
 
-impl ToBytes for ParameterValue {
-    fn to_bytes(&self) -> Bytes {
-        let mut bytes = BytesMut::new();
+impl ParameterValue {
+    /// Write the value as a NULL-terminated string.
+    pub(crate) fn put(&self, bytes: &mut BytesMut) {
         match self {
             Self::String(string) => bytes.put_slice(string.as_bytes()),
             Self::Tuple(values) => {
-                let values = values
-                    .iter()
-                    .map(|value| value.as_bytes().to_vec())
-                    .collect::<Vec<_>>()
-                    .join(", ".as_bytes());
-                bytes.put(Bytes::from(values));
+                for (index, value) in values.iter().enumerate() {
+                    if index > 0 {
+                        bytes.put_slice(b", ");
+                    }
+                    bytes.put_slice(value.as_bytes());
+                }
             }
         }
         bytes.put_u8(0);
+    }
+}
 
+impl ToBytes for ParameterValue {
+    fn to_bytes(&self) -> Bytes {
+        let mut bytes = BytesMut::new();
+        self.put(&mut bytes);
         bytes.freeze()
     }
 }
@@ -106,6 +112,15 @@ impl ParameterValue {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,
+        }
+    }
+
+    /// Get parameter value as a list of strings. A single value
+    /// is returned as a one-element slice.
+    pub(crate) fn as_slice(&self) -> &[String] {
+        match self {
+            Self::String(s) => std::slice::from_ref(s),
+            Self::Tuple(v) => v,
         }
     }
 }

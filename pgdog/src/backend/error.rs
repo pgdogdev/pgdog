@@ -85,7 +85,7 @@ pub(crate) enum Error {
     TlsRequired,
 
     #[error("{0}")]
-    DnsLookupError(#[from] hickory_resolver::ResolveError),
+    DnsLookupError(#[from] hickory_resolver::net::NetError),
 
     #[error("could not resolve to any address for hostname {0}")]
     DnsResolutionFailed(String),
@@ -122,6 +122,12 @@ pub(crate) enum Error {
 
     #[error("cannot switch shards in a direct-to-shard transaction")]
     DirectShardMismatch,
+
+    #[error("query cancellation timeout")]
+    QueryCancelTimeout,
+
+    #[error("query cancellation protocol mismatch")]
+    QueryCancelMismatch,
 }
 
 impl From<crate::frontend::Error> for Error {
@@ -131,25 +137,30 @@ impl From<crate::frontend::Error> for Error {
 }
 
 impl Error {
-    /// Checkout timeout.
+    /// Checkout failed because no eligible server was available.
     pub(crate) fn no_server(&self) -> bool {
         use crate::backend::pool::Error as PoolError;
-        match self {
-            // These are recoverable errors.
-            Error::Pool(PoolError::CheckoutTimeout) => true,
-            Error::Pool(PoolError::AllReplicasDown) => true,
-            _ => false,
-        }
+        matches!(
+            self,
+            Self::Pool(
+                PoolError::CheckoutTimeout
+                    | PoolError::AllReplicasDown
+                    | PoolError::NoReplicaWithLabel
+                    | PoolError::NoReplicaAtLsn
+            )
+        )
     }
 
     /// It's not a supported feature so we should tell the client so.
     pub(crate) fn is_unsupported(&self) -> bool {
+        use crate::backend::pool::Error as PoolError;
         matches!(
             self,
             Self::Aggregate(AggregateError::UnsupportedAggregation { .. })
                 | Self::MultiShard(MultiShardError::Aggregate(
                     AggregateError::UnsupportedAggregation { .. }
                 ))
+                | Self::Pool(PoolError::PubSubDisabled)
         )
     }
 

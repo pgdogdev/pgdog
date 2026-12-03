@@ -1,6 +1,7 @@
 use derive_more::FromStr;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_with::{DurationMilliSeconds, serde_as};
 use std::env;
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -22,7 +23,7 @@ use super::pooling::{PoolerMode, PreparedStatementsLevel};
 
 /// Format to use for PgDog application logs.
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq, Hash, Default, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum LogFormat {
     /// Human-readable text logs (default).
     #[default]
@@ -60,7 +61,7 @@ impl FromStr for LogFormat {
 #[derive(
     Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq, Hash, Default, JsonSchema, FromStr,
 )]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum QuerySizeLimitAction {
     /// Log a warning with a sample of the query (default).
     #[default]
@@ -72,8 +73,9 @@ pub enum QuerySizeLimitAction {
 /// General settings are relevant to the operations of the pooler itself, or apply to all database pools.
 ///
 /// <https://docs.pgdog.dev/configuration/pgdog.toml/general/>
+#[serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct General {
     /// The IP address of the local network interface PgDog will bind to listen for connections.
     ///
@@ -491,6 +493,16 @@ pub struct General {
     #[serde(default = "General::default_query_timeout")]
     pub query_timeout: u64,
 
+    /// Maximum time in milliseconds to connect, send a query cancellation request,
+    /// and wait for Postgres to close the cancellation connection.
+    ///
+    /// _Default:_ `5000`
+    ///
+    /// <https://docs.pgdog.dev/configuration/pgdog.toml/general/#query_cancellation_timeout>
+    #[serde_as(as = "DurationMilliSeconds")]
+    #[serde(default = "General::default_query_cancellation_timeout")]
+    pub query_cancellation_timeout: Duration,
+
     /// Maximum amount of time a client is allowed to wait for a connection from the pool.
     ///
     /// _Default:_ `5000`
@@ -905,14 +917,6 @@ pub struct General {
     #[serde(default = "General::cutover_timeout_action")]
     pub cutover_timeout_action: CutoverTimeoutAction,
 
-    /// Save the swapped configuration to disk after a traffic cutover. When enabled, PgDog will backup both configuration files as `pgdog.bak.toml` and `users.bak.toml`, and write the new configuration to `pgdog.toml` and `users.toml`.
-    ///
-    /// _Default:_ `false`
-    ///
-    /// <https://docs.pgdog.dev/configuration/pgdog.toml/general/#cutover_save_config>
-    #[serde(default)]
-    pub cutover_save_config: bool,
-
     /// Size of the client token passthrough cache.
     #[serde(default = "General::auth_token_cache_size")]
     pub auth_token_cache_size: u64,
@@ -978,6 +982,7 @@ impl Default for General {
             connect_attempt_delay: Self::default_connect_attempt_delay(),
             connect_attempts: Self::connect_attempts(),
             query_timeout: Self::default_query_timeout(),
+            query_cancellation_timeout: Self::default_query_cancellation_timeout(),
             checkout_timeout: Self::checkout_timeout(),
             client_login_timeout: Self::client_login_timeout(),
             dry_run: Self::dry_run(),
@@ -1034,7 +1039,6 @@ impl Default for General {
             cutover_last_transaction_delay: Self::cutover_last_transaction_delay(),
             cutover_timeout: Self::cutover_timeout(),
             cutover_timeout_action: Self::cutover_timeout_action(),
-            cutover_save_config: bool::default(),
             unique_id_function: Self::unique_id_function(),
             auth_token_cache_size: Self::auth_token_cache_size(),
         }
@@ -1232,6 +1236,13 @@ impl General {
             "PGDOG_QUERY_TIMEOUT",
             crate::MAX_DURATION.as_millis() as u64,
         )
+    }
+
+    fn default_query_cancellation_timeout() -> Duration {
+        Duration::from_millis(Self::env_or_default(
+            "PGDOG_QUERY_CANCELLATION_TIMEOUT",
+            5_000,
+        ))
     }
 
     pub fn query_timeout(&self) -> Duration {
@@ -1508,7 +1519,7 @@ impl General {
     }
 
     pub fn prepared_statements_limit() -> usize {
-        Self::env_or_default("PGDOG_PREPARED_STATEMENTS_LIMIT", i64::MAX as usize)
+        Self::env_or_default("PGDOG_PREPARED_STATEMENTS_LIMIT", 5_000)
     }
 
     fn default_prepared_statements_ttl() -> Option<u64> {
@@ -1970,6 +1981,7 @@ mod tests {
         let _guard = set_env_var("PGDOG_SHUTDOWN_TERMINATION_TIMEOUT", "15000");
         let _guard = set_env_var("PGDOG_CONNECT_ATTEMPT_DELAY", "1000");
         let _guard = set_env_var("PGDOG_QUERY_TIMEOUT", "30000");
+        let _guard = set_env_var("PGDOG_QUERY_CANCELLATION_TIMEOUT", "12000");
         let _guard = set_env_var("PGDOG_CLIENT_IDLE_TIMEOUT", "3600000");
 
         assert_eq!(General::idle_healthcheck_interval(), 45000);
@@ -1983,6 +1995,10 @@ mod tests {
         );
         assert_eq!(General::default_connect_attempt_delay(), 1000);
         assert_eq!(General::default_query_timeout(), 30000);
+        assert_eq!(
+            General::default_query_cancellation_timeout(),
+            Duration::from_millis(12000)
+        );
         assert_eq!(General::default_client_idle_timeout(), 3600000);
 
         let _guard = remove_env_var("PGDOG_IDLE_HEALTHCHECK_INTERVAL");
@@ -1993,6 +2009,7 @@ mod tests {
         let _guard = remove_env_var("PGDOG_SHUTDOWN_TERMINATION_TIMEOUT");
         let _guard = remove_env_var("PGDOG_CONNECT_ATTEMPT_DELAY");
         let _guard = remove_env_var("PGDOG_QUERY_TIMEOUT");
+        let _guard = remove_env_var("PGDOG_QUERY_CANCELLATION_TIMEOUT");
         let _guard = remove_env_var("PGDOG_CLIENT_IDLE_TIMEOUT");
 
         assert_eq!(General::idle_healthcheck_interval(), 30000);
@@ -2002,6 +2019,10 @@ mod tests {
         assert_eq!(General::default_shutdown_timeout(), 60000);
         assert_eq!(General::default_shutdown_termination_timeout(), None);
         assert_eq!(General::default_connect_attempt_delay(), 0);
+        assert_eq!(
+            General::default_query_cancellation_timeout(),
+            Duration::from_millis(5000)
+        );
     }
 
     #[test]
@@ -2101,7 +2122,7 @@ mod tests {
 
         assert_eq!(General::broadcast_port(), General::port() + 1);
         assert_eq!(General::openmetrics_port(), None);
-        assert_eq!(General::prepared_statements_limit(), i64::MAX as usize);
+        assert_eq!(General::prepared_statements_limit(), 5_000);
         assert_eq!(General::default_prepared_statements_ttl(), None);
         assert_eq!(General::default_prepared_statements_ttl_jitter(), 30_000);
         assert_eq!(General::query_cache_limit(), 1_000);

@@ -1,3 +1,4 @@
+use crate::backend::ShardedTables;
 use crate::backend::schema::Schema;
 use crate::frontend::router::parser::Limit;
 use crate::frontend::router::parser::rewrite::statement::{
@@ -87,13 +88,21 @@ async fn test_offset_limit_no_offset_no_plan() {
 }
 
 #[tokio::test]
-async fn test_offset_limit_no_limit_no_plan() {
+async fn test_offset_without_limit() {
+    // Shards would each skip their own rows, so OFFSET alone is rewritten too.
     let offset = run_test(vec![ProtocolMessage::Query(Query::new(
         "SELECT * FROM test OFFSET 5",
     ))])
     .await;
 
-    assert!(offset.is_none());
+    let offset = offset.expect("expected OffsetPlan");
+    assert_eq!(
+        offset.limit,
+        Limit {
+            limit: None,
+            offset: Some(5)
+        }
+    );
 }
 
 #[tokio::test]
@@ -157,6 +166,7 @@ async fn test_offset_with_unique_id_simple() {
     projection::finalize_after_route(
         client_request,
         &Schema::default(),
+        &ShardedTables::default(),
         rewrite_result.as_ref().and_then(RewriteResult::offset_plan),
     )
     .unwrap();
@@ -232,6 +242,7 @@ async fn test_offset_with_unique_id_extended() {
     projection::finalize_after_route(
         client_request,
         &Schema::default(),
+        &ShardedTables::default(),
         rewrite_result.as_ref().and_then(RewriteResult::offset_plan),
     )
     .unwrap();
@@ -284,6 +295,7 @@ async fn split_anonymous_pagination_keeps_original_plan() {
         projection::finalize_after_route(
             client_request,
             &Schema::default(),
+            &ShardedTables::default(),
             result.as_ref().and_then(RewriteResult::offset_plan),
         )
         .unwrap();
@@ -318,6 +330,7 @@ async fn split_anonymous_pagination_keeps_original_plan() {
     projection::finalize_after_route(
         client_request,
         &Schema::default(),
+        &ShardedTables::default(),
         result.as_ref().and_then(RewriteResult::offset_plan),
     )
     .unwrap();

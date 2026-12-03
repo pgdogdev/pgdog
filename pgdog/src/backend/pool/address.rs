@@ -49,6 +49,11 @@ pub(crate) struct Address {
     /// back to the `[general]` settings.
     #[serde(default)]
     pub(crate) tls: ServerTls,
+    /// Labels.
+    pub(crate) labels: Vec<String>,
+    /// Labels are required for this host to be included in the load balancer
+    /// target list.
+    pub(crate) label_required: bool,
 }
 
 impl Address {
@@ -92,6 +97,8 @@ impl Address {
             database_number,
             configured_role: database.role,
             tls: database.tls.clone(),
+            labels: database.labels.clone(),
+            label_required: database.label_required,
         }
     }
 
@@ -172,7 +179,7 @@ impl Address {
 
         socket_addrs
             .next()
-            .ok_or(Error::DnsResolutionFailed(self.host.clone()))
+            .ok_or_else(|| Error::DnsResolutionFailed(self.host.clone()))
     }
 
     /// A replacement for [`PartialEq`] which accounts for
@@ -187,6 +194,7 @@ impl Address {
             // The database number will change if we remove a replica.
             other.database_number = self.database_number;
             other.passwords = self.passwords.clone();
+            other.labels = self.labels.clone(); // A change in labels doesn't require a reconnect.
             self == &other
         } else {
             true
@@ -224,6 +232,8 @@ impl Address {
             database_number: 0,
             configured_role: Role::Primary,
             tls: ServerTls::default(),
+            labels: vec![],
+            label_required: false,
         }
     }
 }
@@ -242,10 +252,12 @@ impl TryFrom<Url> for Address {
     type Error = ();
 
     fn try_from(value: Url) -> Result<Self, Self::Error> {
-        let host = value.host().ok_or(())?.to_string();
+        #[allow(clippy::unnecessary_lazy_evaluations)]
+        let host = value.host().ok_or_else(|| ())?.to_string();
         let port = value.port().unwrap_or(5432);
         let user = value.username().to_string();
-        let password = value.password().ok_or(())?.to_string();
+        #[allow(clippy::unnecessary_lazy_evaluations)]
+        let password = value.password().ok_or_else(|| ())?.to_string();
         let database_name = value.path().replace("/", "").to_string();
 
         // A URL says nothing about role; fall through to `Role::Auto`

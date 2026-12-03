@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use pgdog_config::User;
 use pgdog_postgres_types::Oid;
-use rand::Rng;
+use rand::RngExt;
 
 use crate::{
     backend::{
@@ -33,7 +33,7 @@ use crate::{
 };
 
 use super::{
-    Error, connect_primary, primary, replication_origin::ReplicationOrigin,
+    Error, connect_address, connect_primary, primary, replication_origin::ReplicationOrigin,
     stream::StreamSubscriber,
 };
 use std::time::{Duration, Instant};
@@ -64,6 +64,36 @@ fn resharding_test_cluster(user: &str) -> Cluster {
 }
 
 #[tokio::test]
+async fn connect_address_times_out_on_silent_server() {
+    let mut updated = (*config()).clone();
+    updated.config.general.connect_timeout = 200;
+    crate::config::set(updated).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let silent = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+
+    let err = connect_address(&Address {
+        port,
+        ..Address::new_test()
+    })
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            Error::Backend(BackendError::Pool(
+                crate::backend::pool::Error::ConnectTimeout
+            ))
+        ),
+        "{err:?}"
+    );
+    assert!(err.is_retryable());
+    drop(silent.await.unwrap());
+}
+
+#[tokio::test]
 async fn resharding_connection_rejects_unprivileged_user() -> Result<(), Box<dyn std::error::Error>>
 {
     let user = format!("resharding_denied_{}", random_id());
@@ -78,7 +108,7 @@ async fn resharding_connection_rejects_unprivileged_user() -> Result<(), Box<dyn
             .execute_checked(format!("GRANT CONNECT ON DATABASE pgdog TO {user}"))
             .await?;
         let cluster = resharding_test_cluster(&user);
-        let result = connect_primary(cluster.shards().first().ok_or(Error::MissingData)?)
+        let result = connect_primary(cluster.shards().first().ok_or_else(|| Error::MissingData)?)
             .await
             .map(drop);
         Ok::<_, Box<dyn std::error::Error>>(result)
@@ -117,7 +147,7 @@ async fn resharding_connection_accepts_privileged_user() -> Result<(), Box<dyn s
             .await?;
         let cluster = resharding_test_cluster(&user);
         let mut server =
-            connect_primary(cluster.shards().first().ok_or(Error::MissingData)?).await?;
+            connect_primary(cluster.shards().first().ok_or_else(|| Error::MissingData)?).await?;
         let users: Vec<String> = server.fetch_all("SELECT current_user").await?;
         let roles: Vec<String> = server.fetch_all("SHOW session_replication_role").await?;
         Ok::<_, Box<dyn std::error::Error>>((users, roles))
@@ -271,7 +301,7 @@ fn text_column(data: &str) -> TupleColumn {
     }
 }
 
-pub(super) fn begin_copy_data(lsn: i64) -> CopyData {
+pub(super) fn begin_copy_data(lsn: u64) -> CopyData {
     xlog_copy_data(
         Begin {
             final_transaction_lsn: lsn,
@@ -282,7 +312,7 @@ pub(super) fn begin_copy_data(lsn: i64) -> CopyData {
     )
 }
 
-pub(super) fn commit_copy_data(end_lsn: i64) -> CopyData {
+pub(super) fn commit_copy_data(end_lsn: u64) -> CopyData {
     xlog_copy_data(
         Commit {
             flags: 0,
@@ -355,7 +385,7 @@ pub(super) async fn test_origins(cluster: &Cluster) -> Vec<ReplicationOrigin> {
             .address(primary(pools).unwrap().addr())
             .shard(shard)
             .build();
-        origin.recreate_origin().await.unwrap();
+        origin.recreate().await.unwrap();
         origins.push(origin);
     }
     origins
@@ -378,7 +408,7 @@ async fn make_subscriber_single_shard() -> StreamSubscriber {
     StreamSubscriber::new(&cluster, tables, test_origins(&cluster).await)
 }
 
-async fn wait_for_commit(sub: &mut StreamSubscriber, lsn: i64) {
+async fn wait_for_commit(sub: &mut StreamSubscriber, lsn: u64) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         sub.check_confirmed_sent_lsn().await.unwrap();
@@ -2606,7 +2636,7 @@ async fn transaction_on_one_shard_is_confirmed() {
 
     let mut progress = origin_progress(&mut verify).await;
     progress.sort();
-    assert_eq!(progress, [None, Some(Lsn::from_i64(200))]);
+    assert_eq!(progress, [None, Some(Lsn::from_u64(200))]);
 
     cleanup(&mut verify, "public.sharded", &[&id]).await;
 }
@@ -2631,7 +2661,7 @@ async fn transactions_without_written_rows_are_confirmed() {
     assert!(
         origin_progress(&mut verify)
             .await
-            .contains(&Some(Lsn::from_i64(200)))
+            .contains(&Some(Lsn::from_u64(200)))
     );
 
     sub.handle(begin_copy_data(300)).await.unwrap();
@@ -2653,7 +2683,7 @@ async fn one_check_confirms_several_transactions() {
 
     sub.handle(relation_copy_data(oid)).await.unwrap();
     for (n, id) in ids.iter().enumerate() {
-        let lsn = 200 * (n as i64 + 1);
+        let lsn = 200 * (n as u64 + 1);
         sub.handle(begin_copy_data(lsn - 100)).await.unwrap();
         sub.handle(insert_copy_data(oid, id, "batch"))
             .await

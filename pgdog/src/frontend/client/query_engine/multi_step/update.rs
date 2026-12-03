@@ -41,6 +41,14 @@ impl<'a> UpdateMulti<'a> {
             Err(err) => {
                 // These are recoverable with a ROLLBACK.
                 if matches!(err, Error::Update(_) | Error::Execution(_)) {
+                    // Drain backends and set transaction error state.
+                    while self.engine.backend.has_more_messages() {
+                        self.engine.read_server_message().await?;
+                    }
+                    if let Some(transaction) = context.transaction.as_mut() {
+                        transaction.set_error();
+                    }
+
                     self.engine
                         .error_response(context, client_request, ErrorResponse::from_err(&err))
                         .await?;
@@ -59,6 +67,15 @@ impl<'a> UpdateMulti<'a> {
         context: &mut QueryEngineContext<'_>,
         client_request: &ClientRequest,
     ) -> Result<(), Error> {
+        // Omnisharded tables are identical on all shards,
+        // so there is no need to move rows between shards.
+        if client_request.route().is_omnisharded() {
+            debug!("[update] query is omnisharded");
+            self.execute_original(context, client_request).await?;
+
+            return Ok(());
+        }
+
         let mut check = self.rewrite.check.build_request(client_request)?;
         route(self.engine, &mut check, context)?;
 

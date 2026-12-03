@@ -3,16 +3,22 @@ use std::time::Duration;
 use tokio::task::yield_now;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::backend::pool::{Address, Config, Error, PoolConfig, Request};
+use crate::backend::pool::{Address, Config, Error, LbRequest, PoolConfig};
 use crate::backend::replication::publisher::Lsn;
 use crate::config::{LoadBalancingStrategy, Role};
+use crate::frontend::router::Route;
+use crate::frontend::router::parser::ShardWithPriority;
 use itertools::*;
+use pgdog_config::LsnWait;
 use pgdog_stats::{LsnStats as StatsLsnStats, ReplicaLag};
 
 use super::*;
 use monitor::Monitor;
 
+mod label;
+mod least_active_connections;
 mod role_detection;
+mod select;
 
 fn create_test_pool_config(host: &str, port: u16) -> PoolConfig {
     create_test_pool_config_with_db_num(host, port, Default::default())
@@ -55,35 +61,84 @@ fn create_auto_test_pool_config(host: &str, port: u16) -> PoolConfig {
     let mut config = create_test_pool_config(host, port);
     config.address.configured_role = Role::Auto;
     config.config.role_detection = true;
-    config.config.checkout_timeout = Duration::from_millis(50);
     config
 }
 
-fn setup_test_replicas() -> LoadBalancer {
-    let pool_config1 = create_test_pool_config("127.0.0.1", 5432);
-    let pool_config2 = create_test_pool_config("localhost", 5432);
-
-    let replicas = LoadBalancer::new(
-        &None,
-        &[pool_config1, pool_config2],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
-    replicas
+fn replica_pool_configs(count: usize) -> Vec<PoolConfig> {
+    ["127.0.0.1", "localhost"]
+        .into_iter()
+        .cycle()
+        .take(count)
+        .map(|host| create_test_pool_config(host, 5432))
+        .collect()
 }
 
-fn set_lsn_stats(target: &Target, replica: bool, lsn: i64) {
+#[bon::builder(finish_fn = build)]
+fn test_lb<'a>(
+    primary: Option<Pool>,
+    configs: &'a [PoolConfig],
+    #[builder(default)] strategy: LoadBalancingStrategy,
+    #[builder(default)] rw_split: ReadWriteSplit,
+    #[builder(default)] config: LoadBalancerConfig,
+    #[builder(default)] bans: &'a [usize],
+) -> LoadBalancer {
+    let lb = LoadBalancer::new(
+        &primary,
+        configs,
+        config,
+        strategy,
+        rw_split,
+        Default::default(),
+    );
+    for &idx in bans {
+        lb.targets[idx].ban.ban(Error::ManualBan, Duration::MAX);
+    }
+    lb
+}
+
+impl<S: test_lb_builder::IsComplete> TestLbBuilder<'_, S> {
+    fn launch(self) -> LoadBalancer {
+        let lb = self.build();
+        lb.launch();
+        lb
+    }
+}
+
+async fn checkout_shares(lb: &LoadBalancer, checkouts: usize) -> Vec<usize> {
+    let request = LbRequest::default();
+    let mut shares = vec![0; lb.targets.len()];
+    for _ in 0..checkouts {
+        let conn = lb.get(&request).await.unwrap();
+        let idx = lb
+            .targets
+            .iter()
+            .position(|target| target.pool.id() == conn.pool.id())
+            .expect("connection comes from a load balancer target");
+        shares[idx] += 1;
+    }
+    shares
+}
+
+fn setup_test_replicas() -> LoadBalancer {
+    test_lb().configs(&replica_pool_configs(2)).launch()
+}
+
+fn with_monitor(configs: &[PoolConfig]) -> LoadBalancer {
+    let lb = test_lb().configs(configs).build();
+    Monitor::spawn(&lb);
+    lb
+}
+
+fn set_lsn_stats(target: &Target, replica: bool, lsn: u64) {
     let stats: crate::backend::pool::lsn_monitor::LsnStats = StatsLsnStats {
         replica,
-        lsn: Lsn::from_i64(lsn),
+        lsn: Lsn::from_u64(lsn),
         offset_bytes: lsn,
         fetched: std::time::SystemTime::now(),
         ..Default::default()
     }
     .into();
-    *target.pool.inner().lsn_stats.write() = stats;
+    target.pool.set_lsn_stats(stats);
 }
 
 impl LoadBalancer {
@@ -99,43 +154,16 @@ async fn test_include_primary_if_replica_banned_only_primary() {
     primary.address.configured_role = Role::Primary;
     let pool = Pool::new(&primary);
 
-    let lb = LoadBalancer::new(
-        &Some(pool),
-        &[],
-        LoadBalancingStrategy::default(),
-        ReadWriteSplit::IncludePrimaryIfReplicaBanned,
-        Default::default(),
-    );
+    let lb = test_lb()
+        .primary(pool)
+        .configs(&[])
+        .rw_split(ReadWriteSplit::IncludePrimaryIfReplicaBanned)
+        .launch();
 
-    lb.launch();
-
-    let conn = lb.get(&Request::default()).await.unwrap();
+    let conn = lb.get(&LbRequest::default()).await.unwrap();
     drop(conn);
 
     lb.shutdown();
-}
-
-#[tokio::test]
-async fn test_replica_ban_recovery_after_timeout() {
-    let replicas = setup_test_replicas();
-
-    // Ban the first replica with very short timeout
-    let ban = &replicas.targets[0].ban;
-    ban.ban(Error::ServerError, Duration::from_millis(50));
-
-    assert!(ban.banned());
-
-    // Wait for ban to expire
-    sleep(Duration::from_millis(60)).await;
-
-    // Check if ban would be removed (simulate monitor behavior)
-    let now = std::time::Instant::now();
-    let unbanned = ban.unban_if_expired(now);
-
-    assert!(unbanned);
-    assert!(!ban.banned());
-
-    replicas.shutdown();
 }
 
 #[tokio::test]
@@ -243,14 +271,10 @@ async fn test_primary_pool_banning() {
 
     let replica_configs = [create_test_pool_config("localhost", 5432)];
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .launch();
 
     // Test primary ban exists
     assert!(replicas.primary_target().is_some());
@@ -295,34 +319,11 @@ async fn test_ban_timeout_not_expired() {
 }
 
 #[tokio::test]
-async fn test_unban_if_expired_checks_pool_health() {
-    let replicas = setup_test_replicas();
-
-    let ban = &replicas.targets[0].ban;
-    let pool = &replicas.targets[0].pool;
-
-    ban.ban(Error::ServerError, Duration::from_millis(50));
-    assert!(ban.banned());
-
-    pool.inner().health.toggle(false);
-
-    sleep(Duration::from_millis(60)).await;
-
-    let now = std::time::Instant::now();
-    let unbanned = ban.unban_if_expired(now);
-
-    assert!(!unbanned);
-    assert!(ban.banned());
-
-    replicas.shutdown();
-}
-
-#[tokio::test]
 async fn test_replica_ban_clears_idle_connections() {
     let replicas = setup_test_replicas();
 
     // Get a connection and return it to create idle connections
-    let request = Request::default();
+    let request = LbRequest::default();
     let conn = replicas.pools()[0]
         .get(&request)
         .await
@@ -363,33 +364,6 @@ async fn test_replica_ban_clears_idle_connections() {
 }
 
 #[tokio::test]
-async fn test_monitor_automatic_ban_expiration() {
-    let replicas = setup_test_replicas();
-
-    // Ban the first replica with very short timeout
-    let ban = &replicas.targets[0].ban;
-    ban.ban(Error::ServerError, Duration::from_millis(100));
-
-    assert!(ban.banned());
-
-    // Wait longer than the ban timeout to allow monitor to process
-    // The monitor runs every 333ms, so we wait for at least one cycle
-    sleep(Duration::from_millis(400)).await;
-
-    // The monitor should have automatically unbanned the replica
-    // Note: Since the monitor runs in a background task spawned during Replicas::new(),
-    // and we can't easily control its timing in tests, we check that the ban
-    // can be expired when checked
-    let now = std::time::Instant::now();
-    let would_be_unbanned = ban.unban_if_expired(now);
-
-    // Either it was already unbanned by the monitor, or it would be unbanned now
-    assert!(!ban.banned() || would_be_unbanned);
-
-    replicas.shutdown();
-}
-
-#[tokio::test]
 async fn test_read_write_split_exclude_primary() {
     let primary_config = create_test_pool_config("127.0.0.1", 5432);
     let primary_pool = Pool::new(&primary_config);
@@ -400,16 +374,13 @@ async fn test_read_write_split_exclude_primary() {
         create_test_pool_config("127.0.0.1", 5432),
     ];
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::ExcludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .launch();
 
-    let request = Request::default();
+    let request = LbRequest::default();
 
     // Try getting connections multiple times and verify primary is never used
     let mut replica_ids = HashSet::new();
@@ -429,7 +400,184 @@ async fn test_read_write_split_exclude_primary() {
     replicas.shutdown();
 }
 
-/// Sets the `Request.read_only` (normally derived from `User.read_only`) to true,
+#[tokio::test]
+async fn test_lsn_filtering() {
+    let primary = Pool::new(&create_test_pool_config("127.0.0.1", 5432));
+    let primary_id = primary.id();
+    let replicas = test_lb()
+        .primary(primary)
+        .configs(&replica_pool_configs(2))
+        .strategy(LoadBalancingStrategy::RoundRobin)
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .launch();
+    // Include positions across the high bit of the unsigned LSN.
+    for (behind, caught_up, ahead) in [(100, 200, 201), ((1 << 63) - 1, 1 << 63, (1 << 63) + 1)] {
+        set_lsn_stats(&replicas.targets[0], true, behind);
+        set_lsn_stats(&replicas.targets[1], true, caught_up);
+
+        let mut route = Route::read(ShardWithPriority::default());
+        route.lsn = Some(caught_up);
+        let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+
+        // A replica exactly at the requested LSN is eligible; the lagging one is not.
+        for _ in 0..4 {
+            let conn = replicas.get(&request).await.expect("caught-up replica");
+            assert_eq!(conn.pool.id(), replicas.targets[1].pool.id());
+        }
+
+        // Fall back to primary when every replica is behind the requested LSN.
+        route.lsn = Some(ahead);
+        let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+        let conn = replicas.get(&request).await.expect("primary fallback");
+        assert_eq!(conn.pool.id(), primary_id);
+    }
+
+    replicas.shutdown();
+}
+
+#[tokio::test]
+async fn test_lsn_fallback_error() {
+    for (rw_split, read_only, primary_serves) in [
+        (ReadWriteSplit::ExcludePrimary, false, false),
+        (ReadWriteSplit::IncludePrimary, true, false),
+        // The primary takes normal reads in this mode, so it is not a fallback.
+        (ReadWriteSplit::IncludePrimary, false, true),
+    ] {
+        let primary = Pool::new(&create_test_pool_config("127.0.0.1", 5432));
+        let primary_id = primary.id();
+        let replicas = test_lb()
+            .primary(primary)
+            .configs(&replica_pool_configs(2))
+            .rw_split(rw_split)
+            .config(LoadBalancerConfig {
+                lsn_fallback: Some(LsnFallback::Error),
+                ..Default::default()
+            })
+            .launch();
+        set_lsn_stats(&replicas.targets[0], true, 100);
+        set_lsn_stats(&replicas.targets[1], true, 200);
+
+        let mut route = Route::read(ShardWithPriority::default());
+        route.lsn = Some(200);
+        let request = LbRequest::new(Default::default(), &route, read_only, Instant::now());
+        let conn = replicas.get(&request).await.expect("caught-up replica");
+        assert_ne!(
+            conn.pool.id(),
+            replicas.targets[0].pool.id(),
+            "{rw_split}, read_only={read_only}: replica behind the LSN must not serve"
+        );
+        drop(conn);
+
+        route.lsn = Some(201);
+        let request = LbRequest::new(Default::default(), &route, read_only, Instant::now());
+        let result = replicas.get(&request).await;
+        if primary_serves {
+            let conn = result.expect("primary takes normal reads");
+            assert_eq!(conn.pool.id(), primary_id);
+        } else {
+            assert!(
+                matches!(result, Err(Error::NoReplicaAtLsn)),
+                "{rw_split}, read_only={read_only}: {result:?}"
+            );
+        }
+
+        replicas.shutdown();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_lsn_wait() {
+    let wait_timeout = Duration::from_millis(100);
+    let replicas = test_lb()
+        .configs(&replica_pool_configs(2))
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .config(LoadBalancerConfig {
+            lsn_wait: LsnWait {
+                enabled: Some(true),
+                timeout: Some(wait_timeout.as_millis() as u64),
+                interval: None,
+            },
+            ..Default::default()
+        })
+        .build();
+    set_lsn_stats(&replicas.targets[0], true, 100);
+    set_lsn_stats(&replicas.targets[1], true, 100);
+
+    let mut route = Route::read(ShardWithPriority::default());
+    route.lsn = Some(200);
+    let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+
+    let started = Instant::now();
+    let result = replicas.select(&request).await;
+    assert!(matches!(result, Err(Error::NoReplicaAtLsn)), "{result:?}");
+    assert!(started.elapsed() >= wait_timeout);
+
+    let target = replicas.targets[1].clone();
+    let catch_up = tokio::spawn(async move {
+        sleep(Duration::from_millis(20)).await;
+        set_lsn_stats(&target, true, 200);
+    });
+
+    let started = Instant::now();
+    let selected: Vec<_> = replicas
+        .select(&request)
+        .await
+        .expect("replica caught up")
+        .iter()
+        .map(|target| target.pool.id())
+        .collect();
+    assert_eq!(selected, [replicas.targets[1].pool.id()]);
+    assert!(started.elapsed() < wait_timeout);
+
+    catch_up.await.unwrap();
+
+    route.lsn = Some(300);
+    let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+    let started = Instant::now();
+    let (result, _) = tokio::join!(replicas.select(&request), async {
+        sleep(Duration::from_millis(20)).await;
+        replicas.shutdown();
+    });
+    assert!(matches!(result, Err(Error::Offline)), "{result:?}");
+    assert!(started.elapsed() < wait_timeout);
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn test_include_primary_if_replica_lag() {
+    let primary = Pool::new(&create_test_pool_config("127.0.0.1", 5432));
+    let primary_id = primary.id();
+    let replicas = test_lb()
+        .primary(primary)
+        .configs(&replica_pool_configs(2))
+        .strategy(LoadBalancingStrategy::RoundRobin)
+        .rw_split(ReadWriteSplit::IncludePrimaryIfReplicaLag)
+        .launch();
+    set_lsn_stats(&replicas.targets[0], true, 100);
+    set_lsn_stats(&replicas.targets[1], true, 200);
+
+    for read_only in [false, true] {
+        let mut route = Route::read(ShardWithPriority::default());
+        for lsn in [None, Some(200), Some(201)] {
+            route.lsn = lsn;
+            let request = LbRequest::new(Default::default(), &route, read_only, Instant::now());
+
+            // Round robin must never select the primary while an eligible replica exists.
+            for _ in 0..4 {
+                let conn = replicas.get(&request).await.expect("read connection");
+                match lsn {
+                    None => assert_ne!(conn.pool.id(), primary_id),
+                    Some(200) => assert_eq!(conn.pool.id(), replicas.targets[1].pool.id()),
+                    _ => assert_eq!(conn.pool.id(), primary_id),
+                }
+            }
+        }
+    }
+
+    replicas.shutdown();
+}
+
+/// Sets the `LbRequest.read_only` (normally derived from `User.read_only`) to true,
 /// then ensures that the primary is not chosen for reads. We have replicas available.
 #[tokio::test]
 async fn test_user_read_only_include_primary() {
@@ -442,18 +590,14 @@ async fn test_user_read_only_include_primary() {
         create_test_pool_config("127.0.0.1", 5432),
     ];
 
-    // Use `IncludePrimary`
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .launch();
 
     // Notice that we `read` to true and `read_only` to true.
-    let request = Request::new(Default::default(), true, true);
+    let route = Route::read(ShardWithPriority::default());
+    let request = LbRequest::new(Default::default(), &route, true, Instant::now());
 
     // Try getting connections multiple times and verify primary is never used
     let mut replica_ids = HashSet::new();
@@ -473,7 +617,7 @@ async fn test_user_read_only_include_primary() {
     replicas.shutdown();
 }
 
-/// Sets the `Request.read_only` (normally derived from `User.read_only`) to true,
+/// Sets the `LbRequest.read_only` (normally derived from `User.read_only`) to true,
 /// then ensures that the primary IS chosen for reads. We have no usable replicas.
 #[tokio::test]
 async fn test_user_read_only_include_primary_no_replicas() {
@@ -483,14 +627,10 @@ async fn test_user_read_only_include_primary_no_replicas() {
 
     let replica_configs = [create_test_pool_config("localhost", 5432)];
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .launch();
 
     // Ban the replica
     let replica_ban = &replicas.targets[0].ban;
@@ -498,7 +638,8 @@ async fn test_user_read_only_include_primary_no_replicas() {
 
     // `read_only` is set to true. This would usually override `IncludePrimary`,
     // but we have no replicas available.
-    let request = Request::new(Default::default(), true, true);
+    let route = Route::read(ShardWithPriority::default());
+    let request = LbRequest::new(Default::default(), &route, true, Instant::now());
 
     // Should only use primary since replica is banned
     let mut used_pool_ids = HashSet::new();
@@ -526,16 +667,12 @@ async fn test_read_write_split_include_primary() {
 
     let replica_configs = [create_test_pool_config("localhost", 5432)];
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .launch();
 
-    let request = Request::default();
+    let request = LbRequest::default();
 
     // Try getting connections multiple times and verify both primary and replica can be used
     let mut used_pool_ids = HashSet::new();
@@ -580,16 +717,14 @@ async fn test_prefer_primary_optin_read_honors_read_write_split() {
             create_test_pool_config("127.0.0.1", 5432),
         ];
 
-        let lb = LoadBalancer::new(
-            &Some(primary_pool),
-            &replica_configs,
-            LoadBalancingStrategy::RoundRobin,
-            split,
-            Default::default(),
-        );
-        lb.launch();
+        let lb = test_lb()
+            .primary(primary_pool)
+            .configs(&replica_configs)
+            .strategy(LoadBalancingStrategy::RoundRobin)
+            .rw_split(split)
+            .launch();
 
-        let request = Request::default();
+        let request = LbRequest::default();
         let mut ids = HashSet::new();
         for _ in 0..50 {
             let conn = lb.get(&request).await.unwrap();
@@ -626,18 +761,14 @@ async fn test_read_write_split_exclude_primary_no_replicas() {
     let primary_pool = Pool::new(&primary_config);
     primary_pool.launch();
 
-    let replica_configs = [];
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&[])
+        .strategy(LoadBalancingStrategy::RoundRobin)
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .launch();
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::RoundRobin,
-        ReadWriteSplit::ExcludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
-
-    let request = Request::default();
+    let request = LbRequest::default();
 
     // Try getting connections multiple times and we have primary in the set
     let mut used_pool_ids = HashSet::new();
@@ -665,16 +796,12 @@ async fn test_read_write_split_exclude_primary_no_primary() {
         create_test_pool_config("127.0.0.1", 5432),
     ];
 
-    let replicas = LoadBalancer::new(
-        &None,
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::ExcludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .configs(&replica_configs)
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .launch();
 
-    let request = Request::default();
+    let request = LbRequest::default();
 
     // Should work normally with just replicas
     let mut replica_ids = HashSet::new();
@@ -689,6 +816,64 @@ async fn test_read_write_split_exclude_primary_no_primary() {
 }
 
 #[tokio::test]
+async fn test_read_write_split_exclude_primary_all_replicas_banned() {
+    let primary_pool = Pool::new(&create_test_pool_config("127.0.0.1", 5432));
+    primary_pool.launch();
+
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&[
+            create_test_pool_config("localhost", 5432),
+            create_test_pool_config("127.0.0.1", 5432),
+        ])
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .launch();
+
+    replicas.targets[0]
+        .ban
+        .ban(Error::ServerError, Duration::from_secs(60));
+    replicas.targets[1]
+        .ban
+        .ban(Error::ServerError, Duration::from_secs(60));
+
+    let result = replicas.get(&LbRequest::default()).await;
+    assert!(
+        matches!(result, Err(Error::AllReplicasDown)),
+        "exclude_primary must not send reads to the primary when all replicas are banned"
+    );
+
+    replicas.shutdown();
+}
+
+#[tokio::test]
+async fn test_read_write_split_exclude_primary_one_replica_banned() {
+    let primary_pool = Pool::new(&create_test_pool_config("127.0.0.1", 5432));
+    primary_pool.launch();
+
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&[
+            create_test_pool_config("localhost", 5432),
+            create_test_pool_config("127.0.0.1", 5432),
+        ])
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .launch();
+
+    replicas.targets[0]
+        .ban
+        .ban(Error::ServerError, Duration::from_secs(60));
+
+    let healthy_id = replicas.targets[1].pool.id();
+    let request = LbRequest::default();
+    for _ in 0..20 {
+        let conn = replicas.get(&request).await.unwrap();
+        assert_eq!(conn.pool.id(), healthy_id);
+    }
+
+    replicas.shutdown();
+}
+
+#[tokio::test]
 async fn test_read_write_split_include_primary_no_primary() {
     // Test include primary setting when no primary exists
     let replica_configs = [
@@ -696,16 +881,9 @@ async fn test_read_write_split_include_primary_no_primary() {
         create_test_pool_config("127.0.0.1", 5432),
     ];
 
-    let replicas = LoadBalancer::new(
-        &None,
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb().configs(&replica_configs).launch();
 
-    let request = Request::default();
+    let request = LbRequest::default();
 
     // Should work normally with just replicas
     let mut replica_ids = HashSet::new();
@@ -728,20 +906,16 @@ async fn test_read_write_split_with_banned_primary() {
 
     let replica_configs = [create_test_pool_config("localhost", 5432)];
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .launch();
 
     // Ban the primary
     let primary_ban = &replicas.targets.last().unwrap().ban;
     primary_ban.ban(Error::ServerError, Duration::from_millis(1000));
 
-    let request = Request::default();
+    let request = LbRequest::default();
 
     // Should only use replica even though primary inclusion is enabled
     let mut used_pool_ids = HashSet::new();
@@ -769,20 +943,16 @@ async fn test_read_write_split_with_banned_replicas() {
 
     let replica_configs = [create_test_pool_config("localhost", 5432)];
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .launch();
 
     // Ban the replica
     let replica_ban = &replicas.targets[0].ban;
     replica_ban.ban(Error::ServerError, Duration::from_millis(1000));
 
-    let request = Request::default();
+    let request = LbRequest::default();
 
     // Should only use primary since replica is banned
     let mut used_pool_ids = HashSet::new();
@@ -810,19 +980,16 @@ async fn test_prefer_primary_with_banned_replicas_falls_back_to_primary() {
 
     let replica_configs = [create_test_pool_config("localhost", 5432)];
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::PreferPrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .rw_split(ReadWriteSplit::PreferPrimary)
+        .launch();
 
     let replica_ban = &replicas.targets[0].ban;
     replica_ban.ban(Error::ServerError, Duration::from_millis(1000));
 
-    let request = Request::default();
+    let request = LbRequest::default();
 
     let mut used_pool_ids = HashSet::new();
     for _ in 0..10 {
@@ -849,16 +1016,14 @@ async fn test_read_write_split_exclude_primary_with_round_robin() {
         create_test_pool_config("127.0.0.1", 5432),
     ];
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::RoundRobin,
-        ReadWriteSplit::ExcludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .strategy(LoadBalancingStrategy::RoundRobin)
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .launch();
 
-    let request = Request::default();
+    let request = LbRequest::default();
 
     // Collect pool IDs from multiple requests to verify round-robin behavior
     let mut pool_sequence = Vec::new();
@@ -892,16 +1057,7 @@ async fn test_read_write_split_exclude_primary_with_round_robin() {
 
 #[tokio::test]
 async fn test_monitor_shuts_down_immediately() {
-    let pool_config1 = create_test_pool_config("127.0.0.1", 5432);
-    let pool_config2 = create_test_pool_config("localhost", 5432);
-
-    let replicas = LoadBalancer::new(
-        &None,
-        &[pool_config1, pool_config2],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let replicas = test_lb().configs(&replica_pool_configs(2)).build();
 
     replicas
         .targets
@@ -923,9 +1079,9 @@ async fn test_monitor_shuts_down_immediately() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_bans_unhealthy_target() {
-    let replicas = setup_test_replicas();
+    let replicas = with_monitor(&replica_pool_configs(2));
 
     replicas.targets[0].health().toggle(false);
 
@@ -936,13 +1092,13 @@ async fn test_monitor_bans_unhealthy_target() {
     replicas.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_clears_expired_bans() {
-    let replicas = setup_test_replicas();
+    let replicas = with_monitor(&replica_pool_configs(2));
 
     replicas.targets[0]
         .ban
-        .ban(Error::ServerError, Duration::from_millis(50));
+        .ban(Error::ServerError, Duration::ZERO);
 
     sleep(Duration::from_millis(400)).await;
 
@@ -951,18 +1107,9 @@ async fn test_monitor_clears_expired_bans() {
     replicas.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_does_not_ban_single_target() {
-    let pool_config = create_test_pool_config("127.0.0.1", 5432);
-
-    let replicas = LoadBalancer::new(
-        &None,
-        &[pool_config],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = with_monitor(&[create_test_pool_config("127.0.0.1", 5432)]);
 
     replicas.targets[0].health().toggle(false);
 
@@ -973,9 +1120,9 @@ async fn test_monitor_does_not_ban_single_target() {
     replicas.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_unbans_all_when_all_unhealthy() {
-    let replicas = setup_test_replicas();
+    let replicas = with_monitor(&replica_pool_configs(2));
 
     replicas.targets[0].health().toggle(false);
     replicas.targets[1].health().toggle(false);
@@ -988,7 +1135,7 @@ async fn test_monitor_unbans_all_when_all_unhealthy() {
     replicas.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_does_not_ban_with_zero_ban_timeout() {
     let pool_config1 = PoolConfig {
         address: Address {
@@ -1024,14 +1171,7 @@ async fn test_monitor_does_not_ban_with_zero_ban_timeout() {
         },
     };
 
-    let replicas = LoadBalancer::new(
-        &None,
-        &[pool_config1, pool_config2],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = with_monitor(&[pool_config1, pool_config2]);
 
     replicas.targets[0].health().toggle(false);
 
@@ -1042,11 +1182,11 @@ async fn test_monitor_does_not_ban_with_zero_ban_timeout() {
     replicas.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_monitor_health_state_race() {
     use tokio::spawn;
 
-    let replicas = setup_test_replicas();
+    let replicas = with_monitor(&replica_pool_configs(2));
     let target = replicas.targets[0].clone();
 
     let toggle_task = spawn(async move {
@@ -1081,16 +1221,13 @@ async fn test_include_primary_if_replica_banned_no_bans() {
 
     let replica_configs = [create_test_pool_config("localhost", 5432)];
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimaryIfReplicaBanned,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .rw_split(ReadWriteSplit::IncludePrimaryIfReplicaBanned)
+        .launch();
 
-    let request = Request::default();
+    let request = LbRequest::default();
 
     // When no replicas are banned, primary should NOT be used
     let mut used_pool_ids = HashSet::new();
@@ -1118,20 +1255,17 @@ async fn test_include_primary_if_replica_banned_with_ban() {
 
     let replica_configs = [create_test_pool_config("localhost", 5432)];
 
-    let replicas = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimaryIfReplicaBanned,
-        Default::default(),
-    );
-    replicas.launch();
+    let replicas = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .rw_split(ReadWriteSplit::IncludePrimaryIfReplicaBanned)
+        .launch();
 
     // Ban the replica
     let replica_ban = &replicas.targets[0].ban;
     replica_ban.ban(Error::ServerError, Duration::from_millis(1000));
 
-    let request = Request::default();
+    let request = LbRequest::default();
 
     // When replica is banned, primary SHOULD be used
     let mut used_pool_ids = HashSet::new();
@@ -1168,14 +1302,10 @@ async fn test_has_replicas_with_primary_and_replicas() {
 
     let replica_configs = [create_test_pool_config("localhost", 5432)];
 
-    let lb = LoadBalancer::new(
-        &Some(primary_pool),
-        &replica_configs,
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    lb.launch();
+    let lb = test_lb()
+        .primary(primary_pool)
+        .configs(&replica_configs)
+        .launch();
 
     assert!(lb.has_replicas());
 
@@ -1188,14 +1318,7 @@ async fn test_has_replicas_primary_only() {
     let primary_pool = Pool::new(&primary_config);
     primary_pool.launch();
 
-    let lb = LoadBalancer::new(
-        &Some(primary_pool),
-        &[],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    lb.launch();
+    let lb = test_lb().primary(primary_pool).configs(&[]).launch();
 
     assert!(!lb.has_replicas());
 
@@ -1204,13 +1327,7 @@ async fn test_has_replicas_primary_only() {
 
 #[tokio::test]
 async fn test_has_replicas_empty() {
-    let lb = LoadBalancer::new(
-        &None,
-        &[],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let lb = test_lb().configs(&[]).build();
 
     assert!(!lb.has_replicas());
 }
@@ -1251,30 +1368,20 @@ async fn test_move_conns_to_with_removed_replica_matches_by_address() {
     // Old LB: three replica [127.0.0.1, 8.8.8.8, 1.1.1.1]
     // New LB: two replica [8.8.8.8, 1.1.1.1] (shifted backwards by 1; numbers changed)
     // After they move, verify [8.8.8.8, 1.1.1.1] maintains its connections.
-    let lb_old = LoadBalancer::new(
-        &None,
-        &[
+    let lb_old = test_lb()
+        .configs(&[
             create_test_pool_config_with_db_num("127.0.0.1", 5432, 1),
             create_test_pool_config_with_db_num("8.8.8.8", 5432, 2),
             create_test_pool_config_with_db_num("1.1.1.1", 5432, 3),
-        ],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    lb_old.launch();
+        ])
+        .launch();
 
-    let lb_new = LoadBalancer::new(
-        &None,
-        &[
+    let lb_new = test_lb()
+        .configs(&[
             create_test_pool_config_with_db_num("8.8.8.8", 5432, 1),
             create_test_pool_config_with_db_num("1.1.1.1", 5432, 2),
-        ],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    lb_new.launch();
+        ])
+        .launch();
 
     // Record the role on the old target [8.8.8.8]; verify it was persisted.
     lb_old.targets[1].set_role(Role::Primary);
@@ -1303,23 +1410,13 @@ async fn test_move_conns_to_with_added_replica_matches_by_address() {
     let pool_config1 = create_test_pool_config("127.0.0.1", 5432);
     let pool_config2 = create_test_pool_config("localhost", 5432);
 
-    let lb_old = LoadBalancer::new(
-        &None,
-        std::slice::from_ref(&pool_config1),
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    lb_old.launch();
+    let lb_old = test_lb()
+        .configs(std::slice::from_ref(&pool_config1))
+        .launch();
 
-    let lb_new = LoadBalancer::new(
-        &None,
-        &[pool_config1.clone(), pool_config2.clone()],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    lb_new.launch();
+    let lb_new = test_lb()
+        .configs(&[pool_config1.clone(), pool_config2.clone()])
+        .launch();
 
     // Record the role on the old target so we can verify it was carried over.
     lb_old.targets[0].set_role(Role::Primary);
@@ -1353,13 +1450,10 @@ async fn test_redetect_roles_marks_added_auto_target_replica_when_primary_unchan
     let existing_replica_config = create_auto_test_pool_config("localhost", 5432);
 
     let old_primary = Pool::new(&primary_config);
-    let lb_old = LoadBalancer::new(
-        &Some(old_primary),
-        std::slice::from_ref(&existing_replica_config),
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let lb_old = test_lb()
+        .primary(old_primary)
+        .configs(std::slice::from_ref(&existing_replica_config))
+        .build();
 
     set_lsn_stats(&lb_old.targets[0], true, 100);
     set_lsn_stats(&lb_old.targets[1], false, 200);
@@ -1369,13 +1463,10 @@ async fn test_redetect_roles_marks_added_auto_target_replica_when_primary_unchan
     let added_replica_config = create_auto_test_pool_config("localhost", 5433);
 
     let new_primary = Pool::new(&primary_config);
-    let lb_new = LoadBalancer::new(
-        &Some(new_primary),
-        &[existing_replica_config, added_replica_config],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let lb_new = test_lb()
+        .primary(new_primary)
+        .configs(&[existing_replica_config, added_replica_config])
+        .build();
 
     lb_old.move_conns_to(&lb_new).unwrap();
 
@@ -1403,13 +1494,7 @@ async fn test_auto_targets_remain_replicas_when_stats_are_invalid() {
     let config1 = create_auto_test_pool_config("127.0.0.1", 5432);
     let config2 = create_auto_test_pool_config("localhost", 5432);
 
-    let lb = LoadBalancer::new(
-        &None,
-        &[config1, config2],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let lb = test_lb().configs(&[config1, config2]).build();
 
     assert!(
         lb.targets
@@ -1436,13 +1521,7 @@ async fn test_redetect_roles_marks_auto_targets_replicas_when_all_valid_targets_
     let config1 = create_auto_test_pool_config("127.0.0.1", 5432);
     let config2 = create_auto_test_pool_config("localhost", 5432);
 
-    let lb = LoadBalancer::new(
-        &None,
-        &[config1, config2],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let lb = test_lb().configs(&[config1, config2]).build();
 
     set_lsn_stats(&lb.targets[0], true, 100);
     set_lsn_stats(&lb.targets[1], true, 90);
@@ -1472,16 +1551,10 @@ async fn test_auto_mode_waits_for_primary_election() {
     let mut config = create_auto_test_pool_config("127.0.0.1", 5432);
     config.config.checkout_timeout = Duration::from_millis(10);
 
-    let lb = LoadBalancer::new(
-        &None,
-        &[config],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let lb = test_lb().configs(&[config]).build();
 
     assert!(matches!(
-        lb.get_primary(&Request::default()).await,
+        lb.get_primary(&LbRequest::default()).await,
         Err(Error::CheckoutTimeout)
     ));
 }
@@ -1489,13 +1562,7 @@ async fn test_auto_mode_waits_for_primary_election() {
 #[tokio::test]
 async fn test_auto_mode_primary_election_releases_writes() {
     let config = create_auto_test_pool_config("127.0.0.1", 5432);
-    let lb = LoadBalancer::new(
-        &None,
-        &[config],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let lb = test_lb().configs(&[config]).build();
     lb.targets[0].pool.launch();
     let election = lb.clone();
 
@@ -1505,7 +1572,7 @@ async fn test_auto_mode_primary_election_releases_writes() {
         assert!(election.redetect_roles());
     });
 
-    let primary = lb.get_primary(&Request::default()).await.unwrap();
+    let primary = lb.get_primary(&LbRequest::default()).await.unwrap();
     assert_eq!(primary.pool.addr().host, "127.0.0.1");
     drop(primary);
     election.await.unwrap();
@@ -1518,13 +1585,7 @@ async fn test_auto_mode_waits_for_each_new_primary() {
     let first = create_auto_test_pool_config("127.0.0.1", 5432);
     let second = create_auto_test_pool_config("localhost", 5432);
 
-    let lb = LoadBalancer::new(
-        &None,
-        &[first, second],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let lb = test_lb().configs(&[first, second]).build();
     lb.targets.iter().for_each(|target| target.pool.launch());
 
     // primary is not defined initially
@@ -1533,7 +1594,7 @@ async fn test_auto_mode_waits_for_each_new_primary() {
     let spawned = {
         let lb = lb.clone();
 
-        tokio::spawn(async move { lb.get_primary(&Request::default()).await })
+        tokio::spawn(async move { lb.get_primary(&LbRequest::default()).await })
     };
 
     // assert that the background wait is in progress
@@ -1559,7 +1620,7 @@ async fn test_auto_mode_waits_for_each_new_primary() {
     let spawned = {
         let lb = lb.clone();
 
-        tokio::spawn(async move { lb.get_primary(&Request::default()).await })
+        tokio::spawn(async move { lb.get_primary(&LbRequest::default()).await })
     };
 
     yield_now().await;
@@ -1580,13 +1641,9 @@ async fn test_auto_mode_waits_for_each_new_primary() {
 
 #[tokio::test]
 async fn test_election_channel_no_race_condition() {
-    let lb = LoadBalancer::new(
-        &None,
-        &[create_auto_test_pool_config("127.0.0.1", 5432)],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let lb = test_lb()
+        .configs(&[create_auto_test_pool_config("127.0.0.1", 5432)])
+        .build();
     lb.targets[0].pool.launch();
 
     // make sure there is no primary
@@ -1608,17 +1665,11 @@ async fn test_election_channel_no_race_condition() {
 #[tokio::test]
 async fn test_static_replica_only_does_not_wait_for_primary() {
     let config = create_test_pool_config("127.0.0.1", 5432);
-    let lb = LoadBalancer::new(
-        &None,
-        &[config],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let lb = test_lb().configs(&[config]).build();
 
     let started = Instant::now();
     assert!(matches!(
-        lb.get_primary(&Request::default()).await,
+        lb.get_primary(&LbRequest::default()).await,
         Err(Error::NoPrimary)
     ));
     assert!(started.elapsed() < Duration::from_millis(100));
@@ -1683,21 +1734,23 @@ fn create_test_pool_config_weighted(host: &str, port: u16, lb_weight: u8) -> Poo
     }
 }
 
+fn weighted_replica_pool_configs(weights: &[u8]) -> Vec<PoolConfig> {
+    ["127.0.0.1", "localhost"]
+        .into_iter()
+        .cycle()
+        .zip(weights)
+        .map(|(host, &lb_weight)| create_test_pool_config_weighted(host, 5432, lb_weight))
+        .collect()
+}
+
 #[tokio::test]
 async fn test_weighted_round_robin_smooth_distribution() {
-    let pool_config1 = create_test_pool_config_weighted("127.0.0.1", 5432, 5);
-    let pool_config2 = create_test_pool_config_weighted("localhost", 5432, 1);
+    let lb = test_lb()
+        .configs(&weighted_replica_pool_configs(&[5, 1]))
+        .strategy(LoadBalancingStrategy::WeightedRoundRobin)
+        .launch();
 
-    let lb = LoadBalancer::new(
-        &None,
-        &[pool_config1, pool_config2],
-        LoadBalancingStrategy::WeightedRoundRobin,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    lb.launch();
-
-    let request = Request::default();
+    let request = LbRequest::default();
 
     let pool_a = lb.targets[0].pool.id();
     let pool_b = lb.targets[1].pool.id();
@@ -1720,19 +1773,12 @@ async fn test_weighted_round_robin_smooth_distribution() {
 
 #[tokio::test]
 async fn test_weighted_round_robin_equal_weights() {
-    let pool_config1 = create_test_pool_config_weighted("127.0.0.1", 5432, 1);
-    let pool_config2 = create_test_pool_config_weighted("localhost", 5432, 1);
+    let lb = test_lb()
+        .configs(&weighted_replica_pool_configs(&[1, 1]))
+        .strategy(LoadBalancingStrategy::WeightedRoundRobin)
+        .launch();
 
-    let lb = LoadBalancer::new(
-        &None,
-        &[pool_config1, pool_config2],
-        LoadBalancingStrategy::WeightedRoundRobin,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
-    lb.launch();
-
-    let request = Request::default();
+    let request = LbRequest::default();
 
     let pool_a = lb.targets[0].pool.id();
     let pool_b = lb.targets[1].pool.id();
@@ -1752,97 +1798,120 @@ async fn test_weighted_round_robin_equal_weights() {
 
 #[tokio::test]
 async fn test_weighted_round_robin_zero_weight_never_selected() {
-    let pool_config1 = create_test_pool_config_weighted("127.0.0.1", 5432, 0);
-    let pool_config2 = create_test_pool_config_weighted("localhost", 5432, 10);
+    let lb = test_lb()
+        .configs(&weighted_replica_pool_configs(&[0, 10]))
+        .strategy(LoadBalancingStrategy::WeightedRoundRobin)
+        .launch();
 
-    let lb = LoadBalancer::new(
-        &None,
-        &[pool_config1, pool_config2],
-        LoadBalancingStrategy::WeightedRoundRobin,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
+    let shares = checkout_shares(&lb, 20).await;
+
+    assert_eq!(
+        shares,
+        vec![0, 20],
+        "Pool with weight 0 should never be selected first"
     );
-    lb.launch();
-
-    let request = Request::default();
-
-    let expected_id = lb.targets[1].pool.id();
-    for _ in 0..20 {
-        let conn = lb.get(&request).await.unwrap();
-        assert_eq!(
-            conn.pool.id(),
-            expected_id,
-            "Pool with weight 0 should never be selected first"
-        );
-    }
 
     lb.shutdown();
 }
 
 #[tokio::test]
 async fn test_weighted_round_robin_proportional_distribution() {
-    let pool_config1 = create_test_pool_config_weighted("127.0.0.1", 5432, 3);
-    let pool_config2 = create_test_pool_config_weighted("localhost", 5432, 1);
+    let lb = test_lb()
+        .configs(&weighted_replica_pool_configs(&[3, 1]))
+        .strategy(LoadBalancingStrategy::WeightedRoundRobin)
+        .launch();
 
-    let lb = LoadBalancer::new(
-        &None,
-        &[pool_config1, pool_config2],
-        LoadBalancingStrategy::WeightedRoundRobin,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
+    let shares = checkout_shares(&lb, 40).await;
+
+    assert_eq!(
+        shares,
+        vec![30, 10],
+        "Pool A (weight 3) should get 3/4 of requests"
     );
-    lb.launch();
-
-    let request = Request::default();
-
-    let pool_a = lb.targets[0].pool.id();
-
-    // Over 40 rounds (10 full cycles of total_weight=4), A should get exactly 30
-    let mut a_count = 0;
-    for _ in 0..40 {
-        let conn = lb.get(&request).await.unwrap();
-        if conn.pool.id() == pool_a {
-            a_count += 1;
-        }
-    }
-
-    assert_eq!(a_count, 30, "Pool A (weight 3) should get 3/4 of requests");
 
     lb.shutdown();
 }
 
 #[tokio::test]
-async fn test_least_active_connections_prefers_pool_with_fewer_checked_out() {
-    let pool_config1 = create_test_pool_config("127.0.0.1", 5432);
-    let pool_config2 = create_test_pool_config("localhost", 5432);
+async fn test_round_robin_splits_banned_turns_evenly() {
+    let lb = test_lb()
+        .configs(&replica_pool_configs(4))
+        .strategy(LoadBalancingStrategy::RoundRobin)
+        .bans(&[1, 2])
+        .launch();
 
-    let replicas = LoadBalancer::new(
-        &None,
-        &[pool_config1, pool_config2],
+    let shares = checkout_shares(&lb, 40).await;
+
+    assert_eq!(
+        shares,
+        vec![20, 0, 0, 20],
+        "banned turns must not all go to the next target in list order"
+    );
+
+    lb.shutdown();
+}
+
+#[tokio::test]
+async fn test_round_robin_splits_banned_turns_evenly_across_wrap() {
+    let lb = test_lb()
+        .configs(&replica_pool_configs(4))
+        .strategy(LoadBalancingStrategy::RoundRobin)
+        .bans(&[2, 3])
+        .launch();
+
+    let shares = checkout_shares(&lb, 40).await;
+
+    assert_eq!(
+        shares,
+        vec![20, 20, 0, 0],
+        "banned turns at the end of the list must not all go to the first target"
+    );
+
+    lb.shutdown();
+}
+
+#[tokio::test]
+async fn test_get_returns_all_replicas_down_when_all_targets_banned() {
+    for strategy in [
+        LoadBalancingStrategy::Random,
+        LoadBalancingStrategy::RoundRobin,
         LoadBalancingStrategy::LeastActiveConnections,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
+        LoadBalancingStrategy::WeightedRoundRobin,
+    ] {
+        let lb = test_lb()
+            .configs(&replica_pool_configs(2))
+            .strategy(strategy)
+            .bans(&[0, 1])
+            .launch();
+
+        let result = lb.get(&LbRequest::default()).await;
+
+        assert!(
+            matches!(result, Err(Error::AllReplicasDown)),
+            "{strategy:?}"
+        );
+
+        lb.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn test_weighted_round_robin_splits_banned_turns_by_weight() {
+    let lb = test_lb()
+        .configs(&weighted_replica_pool_configs(&[1, 1, 2]))
+        .strategy(LoadBalancingStrategy::WeightedRoundRobin)
+        .bans(&[2])
+        .launch();
+
+    let shares = checkout_shares(&lb, 40).await;
+
+    assert_eq!(
+        shares,
+        vec![20, 20, 0],
+        "a banned target's weight must not all go to one healthy target"
     );
-    replicas.launch();
 
-    let request = Request::default();
-
-    // Get first connection and hold it
-    let conn1 = replicas.get(&request).await.unwrap();
-    let first_pool_id = conn1.pool.id();
-
-    // Now first pool has 1 checked out, second pool has 0.
-    // LeastActiveConnections should select the pool with 0 checked out.
-    let conn2 = replicas.get(&request).await.unwrap();
-    let second_pool_id = conn2.pool.id();
-
-    // conn2 should come from a different pool (the one with 0 checked out)
-    assert_ne!(
-        first_pool_id, second_pool_id,
-        "LeastActiveConnections should select the pool with fewer checked-out connections"
-    );
-
-    replicas.shutdown();
+    lb.shutdown();
 }
 
 // ==========================================
@@ -1850,16 +1919,7 @@ async fn test_least_active_connections_prefers_pool_with_fewer_checked_out() {
 // ==========================================
 
 fn setup_test_replicas_no_launch() -> LoadBalancer {
-    let pool_config1 = create_test_pool_config("127.0.0.1", 5432);
-    let pool_config2 = create_test_pool_config("localhost", 5432);
-
-    LoadBalancer::new(
-        &None,
-        &[pool_config1, pool_config2],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    )
+    test_lb().configs(&replica_pool_configs(2)).build()
 }
 
 #[test]
@@ -1986,9 +2046,8 @@ fn test_ban_check_bans_unhealthy_replica_with_bad_lag() {
     monitor.ban_check(&threshold);
 
     assert!(replicas.targets[0].ban.banned());
-    assert_eq!(
-        replicas.targets[0].ban.error(),
-        Some(Error::ReplicaLag),
+    assert!(
+        matches!(replicas.targets[0].ban.error(), Some(Error::ReplicaLag(_))),
         "Ban reason should be ReplicaLag when unhealthy replica has bad lag"
     );
 }
@@ -2018,9 +2077,8 @@ fn test_ban_check_bans_healthy_replica_with_bad_lag() {
         replicas.targets[0].ban.banned(),
         "Healthy replica with bad lag should be banned"
     );
-    assert_eq!(
-        replicas.targets[0].ban.error(),
-        Some(Error::ReplicaLag),
+    assert!(
+        matches!(replicas.targets[0].ban.error(), Some(Error::ReplicaLag(_))),
         "Ban reason should be ReplicaLag"
     );
 }
@@ -2054,13 +2112,7 @@ fn test_ban_check_bans_with_pool_unhealthy_reason() {
 fn test_ban_check_does_not_ban_single_target() {
     let pool_config = create_test_pool_config("127.0.0.1", 5432);
 
-    let replicas = LoadBalancer::new(
-        &None,
-        &[pool_config],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let replicas = test_lb().configs(&[pool_config]).build();
     // Don't launch - we're unit testing ban_check
 
     // Set target as unhealthy
@@ -2116,13 +2168,7 @@ fn test_ban_check_does_not_ban_with_zero_ban_timeout() {
         },
     };
 
-    let replicas = LoadBalancer::new(
-        &None,
-        &[pool_config1, pool_config2],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let replicas = test_lb().configs(&[pool_config1, pool_config2]).build();
 
     // Set target as unhealthy
     replicas.targets[0].health().toggle(false);
@@ -2374,7 +2420,7 @@ fn test_ban_check_default_threshold_clears_expired_ban_despite_high_lag() {
 async fn test_params_returns_params_from_non_banned_target() {
     let replicas = setup_test_replicas();
 
-    let request = Request::default();
+    let request = LbRequest::default();
     let result = replicas.params(&request).await;
 
     assert!(result.is_ok(), "params() should succeed when targets exist");
@@ -2391,7 +2437,7 @@ async fn test_params_returns_all_replicas_down_when_all_banned() {
         target.ban.ban(Error::ServerError, Duration::from_secs(60));
     }
 
-    let request = Request::default();
+    let request = LbRequest::default();
     let result = replicas.params(&request).await;
 
     assert!(
@@ -2411,7 +2457,7 @@ async fn test_params_skips_banned_targets() {
         .ban
         .ban(Error::ServerError, Duration::from_secs(60));
 
-    let request = Request::default();
+    let request = LbRequest::default();
     let result = replicas.params(&request).await;
 
     assert!(
@@ -2424,15 +2470,9 @@ async fn test_params_skips_banned_targets() {
 
 #[tokio::test]
 async fn test_params_returns_all_replicas_down_when_empty() {
-    let replicas = LoadBalancer::new(
-        &None,
-        &[],
-        LoadBalancingStrategy::Random,
-        ReadWriteSplit::IncludePrimary,
-        Default::default(),
-    );
+    let replicas = test_lb().configs(&[]).build();
 
-    let request = Request::default();
+    let request = LbRequest::default();
     let result = replicas.params(&request).await;
 
     assert!(
@@ -2451,13 +2491,7 @@ async fn ban_new_targets_until_health_check() {
             ..Default::default()
         }),
     };
-    let new = LoadBalancer::new(
-        &None,
-        &[new_config],
-        Default::default(),
-        Default::default(),
-        Default::default(),
-    );
+    let new = test_lb().configs(&[new_config]).build();
     old.move_conns_to(&new).unwrap();
 
     let banned_targets = new
@@ -2501,20 +2535,10 @@ async fn existing_targets_not_banned_when_healthcheck_required_on_discovery() {
     ];
     let discovered = pool_config("localhost", 2345);
 
-    let old = LoadBalancer::new(
-        &None,
-        &existing,
-        Default::default(),
-        Default::default(),
-        Default::default(),
-    );
-    let new = LoadBalancer::new(
-        &None,
-        &[existing[0].clone(), existing[1].clone(), discovered],
-        Default::default(),
-        Default::default(),
-        Default::default(),
-    );
+    let old = test_lb().configs(&existing).build();
+    let new = test_lb()
+        .configs(&[existing[0].clone(), existing[1].clone(), discovered])
+        .build();
     old.move_conns_to(&new).unwrap();
 
     let banned_target = new
@@ -2541,19 +2565,8 @@ async fn existing_targets_not_banned_when_healthcheck_required_on_discovery() {
 
 #[tokio::test]
 async fn test_reload_preserves_only_manual_bans() {
-    let configs = [
-        create_test_pool_config("127.0.0.1", 5432),
-        create_test_pool_config("localhost", 5432),
-    ];
-    let new_lb = || {
-        LoadBalancer::new(
-            &None,
-            &configs,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        )
-    };
+    let configs = replica_pool_configs(2);
+    let new_lb = || test_lb().configs(&configs).build();
     let old = new_lb();
     let new = new_lb();
     old.targets[0].ban.ban(Error::ManualBan, Duration::MAX);
@@ -2566,6 +2579,19 @@ async fn test_reload_preserves_only_manual_bans() {
 }
 
 #[tokio::test]
+async fn test_get_returns_offline_when_all_targets_banned_and_offline() {
+    let replicas = test_lb()
+        .configs(&replica_pool_configs(2))
+        .bans(&[0, 1])
+        .build();
+    replicas.shutdown();
+
+    let result = replicas.get(&LbRequest::default()).await;
+
+    assert!(matches!(result, Err(Error::Offline)));
+}
+
+#[tokio::test]
 async fn initial_healthcheck_banned_targets_stay_banned_on_reload() {
     let old = setup_test_replicas();
     let new_config = PoolConfig {
@@ -2575,20 +2601,8 @@ async fn initial_healthcheck_banned_targets_stay_banned_on_reload() {
             ..Default::default()
         }),
     };
-    let new = LoadBalancer::new(
-        &None,
-        std::slice::from_ref(&new_config),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-    );
-    let new_new = LoadBalancer::new(
-        &None,
-        &[new_config],
-        Default::default(),
-        Default::default(),
-        Default::default(),
-    );
+    let new = test_lb().configs(std::slice::from_ref(&new_config)).build();
+    let new_new = test_lb().configs(&[new_config]).build();
 
     old.move_conns_to(&new).unwrap();
     assert_eq!(

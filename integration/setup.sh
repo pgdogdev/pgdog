@@ -2,11 +2,10 @@
 set -e
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-if [[ "$OS" == "darwin" ]]; then
-    ARCH=arm64
-else
-    ARCH=amd64
-fi
+case "$(uname -m)" in
+    arm64|aarch64) ARCH=arm64 ;;
+    *) ARCH=amd64 ;;
+esac
 
 # Verify and apply required PostgreSQL system settings.
 # ALTER SYSTEM cannot run inside a function/DO block, so checks are done in bash.
@@ -75,9 +74,18 @@ export PGHOST=127.0.0.1
 export PGPORT=5432
 export PGUSER='pgdog'
 
+pg_stat_monitor_available=$(psql -tAc "SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'pg_stat_monitor')")
+if [[ "$pg_stat_monitor_available" != t ]]; then
+    echo "WARNING: pg_stat_monitor extension is not available. The Rust subqueries integration test will fail." >&2
+    echo "WARNING: Install pg_stat_monitor and add it to shared_preload_libraries, then run this script again." >&2
+fi
+
 for db in testing pgdog shard_0 shard_1 shard_2 shard_3; do
     psql -c "DROP DATABASE $db" || true
     psql -c "CREATE DATABASE $db" || true
+    if [[ "$pg_stat_monitor_available" == t ]]; then
+        psql -c "CREATE EXTENSION IF NOT EXISTS pg_stat_monitor" ${db}
+    fi
     for user in pgdog pgdog1 pgdog2 pgdog3; do
         psql -c "GRANT ALL ON DATABASE $db TO ${user}"
         psql -c "GRANT ALL ON SCHEMA public TO ${user}" ${db}
