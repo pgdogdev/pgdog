@@ -86,6 +86,35 @@ mod test {
         assert_eq!(c_string_buf(&mut buf), "");
     }
 
+    // Just a helper to be able to call `c_string`, as it reads from a stream.
+    fn c_string_sync(mut input: &[u8]) -> (String, Vec<u8>) {
+        let decoded = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(c_string(&mut input))
+            .unwrap();
+        (decoded, input.to_vec())
+    }
+
+    #[hegel::test]
+    fn utf8_c_strings_are_decoded_correctly(tc: hegel::TestCase) {
+        // Generate arbitrary UTF-8 string without NULL terminators, as our
+        // decoding only reads up to them. Also keep them smaller than our
+        // max length cutoff.
+        let text: String = tc.draw(
+            hegel::generators::text()
+                .exclude_characters("\0")
+                .max_size(1000),
+        );
+        let encoded = [text.as_bytes(), b"\0tail"].concat();
+
+        let mut buf = Bytes::from(encoded.clone());
+        assert_eq!(c_string_buf(&mut buf), text);
+        assert_eq!(&buf[..], b"tail");
+
+        assert_eq!(c_string_sync(&encoded), (text, b"tail".to_vec()));
+    }
+
     #[test]
     fn test_c_string_buf_len() {
         let buf = Bytes::from("hello\0test");
