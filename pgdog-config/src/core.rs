@@ -124,7 +124,7 @@ impl ConfigAndUsers {
         self.users.check(&self.config);
         self.validate_server_auth()?;
         self.validate_database_tls()?;
-        self.validate_lsn_fallback()?;
+        self.validate_lsn_settings()?;
         Ok(())
     }
 
@@ -146,16 +146,21 @@ impl ConfigAndUsers {
     }
 
     /// Without LSN checks every replica stays at LSN 0, so `lsn_fallback = "error"`
-    /// would fail every read that has a `pgdog_lsn` comment.
-    fn validate_lsn_fallback(&self) -> Result<(), Error> {
+    /// would fail every read that has a `pgdog_lsn` comment. `lsn_wait` makes the
+    /// LSN monitor check replicas while reads wait, so it permits that setting.
+    fn validate_lsn_settings(&self) -> Result<(), Error> {
         if self.config.general.lsn_checks_enabled() {
             return Ok(());
         }
 
+        let invalid = |section: &LoadBalancer| {
+            section.lsn_fallback() == LsnFallback::Error && !section.lsn_wait.enabled()
+        };
+
         let section = &self.config.load_balancer;
-        if section.lsn_fallback() == LsnFallback::Error {
+        if invalid(section) {
             return Err(Error::ParseError(
-                "\"load_balancer.lsn_fallback\" is \"error\" but LSN checks are disabled; set \"lsn_check_delay\" to enable them".into(),
+                "\"load_balancer.lsn_fallback\" is \"error\" but LSN checks and \"load_balancer.lsn_wait\" are disabled; set \"lsn_check_delay\" or enable \"lsn_wait\"".into(),
             ));
         }
 
@@ -163,10 +168,10 @@ impl ConfigAndUsers {
             .users
             .users
             .iter()
-            .find(|user| user.load_balancer.or(section).lsn_fallback() == LsnFallback::Error)
+            .find(|user| invalid(&user.load_balancer.or(section)))
         {
             return Err(Error::ParseError(format!(
-                "user \"{}\": \"load_balancer.lsn_fallback\" is \"error\" but LSN checks are disabled; set \"lsn_check_delay\" to enable them",
+                "user \"{}\": \"load_balancer.lsn_fallback\" is \"error\" but LSN checks and \"load_balancer.lsn_wait\" are disabled; set \"lsn_check_delay\" or enable \"lsn_wait\"",
                 user.name,
             )));
         }

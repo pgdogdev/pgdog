@@ -196,11 +196,11 @@ mod test {
             ..Default::default()
         }
         .into();
-        *pools[index].inner().lsn_stats.write() = stats;
+        pools[index].set_lsn_stats(stats);
     }
 
     fn set_pool_lsn_stats(pool: &Pool, replica: bool, lsn: u64, timestamp: &str) {
-        *pool.inner().lsn_stats.write() = lsn_stats(replica, lsn, timestamp);
+        pool.set_lsn_stats(lsn_stats(replica, lsn, timestamp));
     }
 
     fn lsn_stats(replica: bool, lsn: u64, timestamp: &str) -> LsnStats {

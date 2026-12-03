@@ -92,6 +92,15 @@
               "type": "null"
             }
           ]
+        },
+        "lsn_wait": {
+          "description": "Hold reads until a replica reaches the LSN from their `pgdog_lsn` comment.",
+          "$ref": "#/$defs/LsnWait",
+          "default": {
+            "enabled": null,
+            "interval": null,
+            "timeout": null
+          }
         }
       },
       "additionalProperties": false
@@ -110,6 +119,38 @@
           "const": "error"
         }
       ]
+    },
+    "LsnWait": {
+      "description": "Hold reads in the load balancer until a replica reaches the LSN from their `pgdog_lsn` comment.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Wait for a replica to reach the LSN before `lsn_fallback` applies.\n\n_Default:_ `false`",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "interval": {
+          "description": "How often the LSN monitor checks a replica while reads wait for it, in milliseconds.\n\n_Default:_ `10`",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "timeout": {
+          "description": "How long a read waits for a replica to reach the LSN, in milliseconds.\n\n_Default:_ `1000`",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     },
     "PoolerMode": {
       "description": "connection pooling mode for database pools.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#pooler_mode>",
@@ -270,7 +311,12 @@
           "description": "Load balancer settings for this user. Keys set here win over `[load_balancer]`.",
           "$ref": "#/$defs/LoadBalancer",
           "default": {
-            "lsn_fallback": null
+            "lsn_fallback": null,
+            "lsn_wait": {
+              "enabled": null,
+              "interval": null,
+              "timeout": null
+            }
           }
         },
         "lock_timeout": {

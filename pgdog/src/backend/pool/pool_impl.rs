@@ -8,7 +8,7 @@ use futures::future::try_join_all;
 use once_cell::sync::{Lazy, OnceCell};
 use parking_lot::{Mutex, RawMutex, RwLock, lock_api::MutexGuard};
 use pgdog_config::Role;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tracing::{debug, error};
 
@@ -48,6 +48,10 @@ pub(crate) struct InnerSync {
     pub(super) health: TargetHealth,
     pub(super) params: OnceCell<Arc<Parameters>>,
     pub(super) lsn_stats: RwLock<LsnStats>,
+    /// Last known LSN only stats, that allow to subscribe only to lsn change.
+    pub(super) lsn: watch::Sender<u64>,
+    /// Triggers fast paced lsn rechecks instead of usual lsn_monitor.
+    pub(super) lsn_wait: Notify,
     pub(super) lsn_role_change: Notify,
     pub(super) oids: Arc<Oids>,
 }
@@ -79,6 +83,8 @@ impl Pool {
                 health: TargetHealth::new(),
                 params: OnceCell::new(),
                 lsn_stats: RwLock::new(LsnStats::default()),
+                lsn: watch::Sender::new(0),
+                lsn_wait: Notify::new(),
                 lsn_role_change: Notify::new(),
                 oids,
             }),
@@ -105,12 +111,18 @@ impl Pool {
     }
 
     /// Launch the maintenance loop, bringing the pool online.
+    #[cfg(test)]
     pub(crate) fn launch(&self) {
+        self.launch_with_lsn_wait(pgdog_config::MAX_DURATION);
+    }
+
+    /// Launch the maintenance loop with the specific lsn waiter.
+    pub(crate) fn launch_with_lsn_wait(&self, lsn_wait_interval: Duration) {
         let mut guard = self.lock();
         if !guard.online {
             guard.online = true;
             Monitor::run(self);
-            LsnMonitor::run(self);
+            LsnMonitor::run(self, lsn_wait_interval);
         }
     }
 
@@ -543,9 +555,22 @@ impl Pool {
         *self.inner().lsn_stats.read()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_lsn_stats(&self, stats: LsnStats) {
-        *self.inner().lsn_stats.write() = stats;
+    /// Put new LSN stats to watcher and return the previous ones.
+    pub(crate) fn set_lsn_stats(&self, stats: LsnStats) -> LsnStats {
+        let previous = std::mem::replace(&mut *self.inner().lsn_stats.write(), stats);
+        self.inner().lsn.send_if_modified(|lsn| {
+            let changed = *lsn != stats.lsn.lsn;
+            *lsn = stats.lsn.lsn;
+            changed
+        });
+        previous
+    }
+
+    /// Receive LSN changes and make the LSN monitor check the LSN in fast pace.
+    pub(crate) fn subscribe_lsn(&self) -> watch::Receiver<u64> {
+        let receiver = self.inner().lsn.subscribe();
+        self.inner().lsn_wait.notify_one();
+        receiver
     }
 
     /// Set pool role returning true if the role changed.

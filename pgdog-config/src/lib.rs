@@ -36,7 +36,7 @@ pub use database::{
 };
 pub use error::Error;
 pub use general::{General, LogFormat, QuerySizeLimitAction};
-pub use load_balancer::{LoadBalancer, LsnFallback};
+pub use load_balancer::{LoadBalancer, LsnFallback, LsnWait};
 pub use memory::*;
 pub use networking::{MultiTenant, Tcp, TlsVerifyMode};
 pub use otel::{Otel, OtelTemporality};
