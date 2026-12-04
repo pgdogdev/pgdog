@@ -8,7 +8,7 @@ pub(crate) mod subquery;
 pub(crate) mod update;
 
 pub(crate) use error::{Error, UpdateError};
-pub(crate) use fetch::fetch_rows;
+pub(crate) use fetch::{SUBQUERY_FETCH_SIZE_LIMIT, fetch_rows, subquery_fetch_timeout};
 pub(crate) use forward_check::*;
 pub(super) use having::HavingMulti;
 pub(crate) use insert::InsertMulti;
