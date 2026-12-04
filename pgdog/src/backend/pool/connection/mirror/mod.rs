@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use pgdog_config::MirroringLevel;
-use rand::{Rng, rng};
+use rand::{RngExt, rng};
 use tokio::select;
 use tokio::sync::mpsc::*;
 use tokio::time::Instant;
@@ -13,9 +13,10 @@ use crate::backend::Cluster;
 use crate::config::{ConfigAndUsers, config};
 use crate::frontend::client::query_engine::{QueryEngine, QueryEngineContext};
 use crate::frontend::client::timeouts::Timeouts;
-use crate::frontend::client::transaction_type::Transaction;
+use crate::frontend::client::transaction_type::{StatementStart, Transaction};
 use crate::frontend::{ClientComms, PreparedStatements};
 use crate::net::{FrontendPid, Parameter, Parameters, Stream};
+use crate::parameters::ParameterStore;
 use crate::tasks;
 
 use super::Error;
@@ -39,15 +40,14 @@ pub(crate) struct Mirror {
     /// to client's statements, if exposure is high.
     pub(crate) prepared_statements: PreparedStatements,
     /// Mirror connection parameters.
-    pub(crate) params: Parameters,
-    /// Parameters the mirrored client started with.
-    pub(crate) startup_params: Parameters,
+    pub(crate) params: ParameterStore,
     /// Timeouts.
     pub(crate) timeouts: Timeouts,
     /// Stream that absorbs all data.
     pub(crate) stream: Stream,
     /// Transaction state.
     pub(crate) transaction: Option<Transaction>,
+    pub(crate) statement_start: StatementStart,
 }
 
 impl Mirror {
@@ -58,11 +58,11 @@ impl Mirror {
         Self {
             id: FrontendPid::new(),
             prepared_statements,
-            params: params.clone(),
-            startup_params: params.clone(),
+            params: ParameterStore::new(params.clone()),
             timeouts: Timeouts::from_config(&config.config.general),
             stream: Stream::dev_null(),
             transaction: None,
+            statement_start: StatementStart::default(),
         }
     }
 
@@ -172,7 +172,7 @@ mod test {
     use pgdog_config::MirrorConfig;
 
     use crate::{
-        backend::{Error as BackendError, pool::Request},
+        backend::{Error as BackendError, pool::LbRequest},
         config::{self, PoolerMode, PreparedStatementsLevel},
         net::{Parameter, Parameters, Query},
         util::safe_timeout,
@@ -241,7 +241,7 @@ mod test {
         let cluster = Cluster::new_test(&config());
         cluster.launch();
         let mut mirror = Mirror::spawn("pgdog", &cluster, None).unwrap();
-        let mut conn = cluster.primary(0, &Request::default()).await.unwrap();
+        let mut conn = cluster.primary(0, &LbRequest::default()).await.unwrap();
         conn.execute("DROP TABLE IF EXISTS pgdog.test_mirror")
             .await
             .expect("clear the mirror fixture");
