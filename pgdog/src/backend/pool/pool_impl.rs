@@ -373,9 +373,9 @@ impl Pool {
     }
 
     /// Disconnect idle servers and stop replenishing the pool to its minimum size.
-    pub(crate) fn dump_idle(&self) -> usize {
+    pub(crate) fn drain(&self) -> usize {
         let mut guard = self.lock();
-        guard.min_disabled = true;
+        guard.draining = true;
         guard.dump_idle()
     }
 

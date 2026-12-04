@@ -34,8 +34,10 @@ pub(super) struct Inner {
     pub(super) online: bool,
     /// Pool is paused.
     pub(super) paused: bool,
-    /// Skip minimum-size replenishment while draining the pool.
-    pub(super) min_disabled: bool,
+    /// Pool is in draining mode and is about to be shut down.
+    /// Do not create new connections unless a client requests one. Close
+    /// all checked-in connections immediately.
+    pub(super) draining: bool,
     /// Track out of sync terminations.
     pub(super) out_of_sync: usize,
     /// How many times servers had to be re-synced
@@ -84,7 +86,7 @@ impl Inner {
             waiting: VecDeque::new(),
             online: false,
             paused: false,
-            min_disabled: false,
+            draining: false,
             force_close: 0,
             out_of_sync: 0,
             re_synced: 0,
@@ -206,7 +208,7 @@ impl Inner {
     pub(super) fn should_create(&self) -> ShouldCreate {
         let below_min = self.total() < self.min();
         let below_max = self.total() < self.max();
-        let maintain_min = !self.min_disabled && below_min && below_max;
+        let maintain_min = !self.draining && below_min && below_max;
         let client_needs =
             below_max && !self.waiting.is_empty() && self.idle_connections.is_empty();
         let maintenance_on = self.online && !self.paused;
@@ -439,7 +441,7 @@ impl Inner {
         }
 
         // Pool is offline or paused, connection should be closed.
-        if !self.online && !moving || self.paused {
+        if !self.online && !moving || self.paused || self.draining {
             result.replenish = false;
             return Ok(result);
         }
@@ -632,6 +634,28 @@ mod test {
             .unwrap();
 
         assert_eq!(inner.total(), 0); // pool paused, connection not added
+    }
+
+    #[test]
+    fn test_draining_pool_closes_returned_connection() {
+        let pool = Pool::new_test();
+        let server = {
+            let mut inner = pool.lock();
+            inner.online = true;
+            inner.put(Box::new(Server::default()), Instant::now());
+            inner
+                .take(&Request::default())
+                .expect("checkout should succeed")
+                .expect("connection should be available")
+        };
+
+        assert_eq!(pool.lock().checked_out(), 1);
+        assert_eq!(pool.drain(), 0);
+        pool.checkin(server).expect("check-in should succeed");
+
+        let inner = pool.lock();
+        assert_eq!(inner.checked_out(), 0);
+        assert_eq!(inner.idle(), 0);
     }
 
     #[test]
