@@ -2034,11 +2034,11 @@ mod test {
         drop(state);
 
         let resumed = keyed_state(&source, name, false);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
             while let Err(Error::ReshardingLocked { .. }) = resume(&resumed, REPLICATE, 2).await {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        })
+        }))
         .await
         .expect("the lock of a crashed run must be released");
         assert!(resumed.has_run());
