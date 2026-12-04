@@ -36,8 +36,10 @@ pub struct ConfigAndUsers {
     /// parsed users.toml or default [Users]
     pub users: Users,
     /// Path to pgdog.toml.
+    #[serde(default = "ConfigAndUsers::default_config_path")]
     pub config_path: PathBuf,
     /// Path to users.toml.
+    #[serde(default = "ConfigAndUsers::default_users_path")]
     pub users_path: PathBuf,
     /// Raw, unparsed text of `pgdog.toml`.
     /// None when the file is missing.
@@ -227,6 +229,14 @@ impl ConfigAndUsers {
     pub fn pub_sub_enabled(&self) -> bool {
         self.config.general.pub_sub_channel_size > 0
     }
+
+    fn default_config_path() -> PathBuf {
+        PathBuf::from("pgdog.toml")
+    }
+
+    fn default_users_path() -> PathBuf {
+        PathBuf::from("users.toml")
+    }
 }
 
 impl Default for ConfigAndUsers {
@@ -234,8 +244,8 @@ impl Default for ConfigAndUsers {
         Self {
             config: Config::default(),
             users: Users::default(),
-            config_path: PathBuf::from("pgdog.toml"),
-            users_path: PathBuf::from("users.toml"),
+            config_path: Self::default_config_path(),
+            users_path: Self::default_users_path(),
             config_text: None,
             users_text: None,
         }
