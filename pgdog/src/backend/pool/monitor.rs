@@ -513,7 +513,7 @@ mod test {
     async fn test_dump_idle_stops_minimum_replenishment() {
         let pool = pool();
         drop(pool.get(&Request::default()).await.unwrap());
-        assert_eq!(pool.dump_idle(), 1);
+        assert_eq!(pool.drain(), 1);
         assert!(!pool.lock().should_create().yes());
 
         assert_eq!(pool.lock().idle(), 0);
