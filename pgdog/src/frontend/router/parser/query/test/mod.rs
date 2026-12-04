@@ -25,6 +25,7 @@ pub(crate) mod setup;
 
 pub(crate) mod test_bypass;
 pub(crate) mod test_comments;
+pub(crate) mod test_copy;
 pub(crate) mod test_ddl;
 pub(crate) mod test_delete;
 pub(crate) mod test_dml;
@@ -605,10 +606,7 @@ fn test_insert_do_update() {
 #[test]
 fn test_begin_extended() {
     let command = query_parser!(QueryParser::default(), Parse::new_anonymous("BEGIN"), false);
-    match command {
-        Command::StartTransaction { extended, .. } => assert!(extended),
-        _ => panic!("not a transaction"),
-    }
+    assert!(matches!(command, Command::StartTransaction { .. }));
 }
 
 #[test]
@@ -722,14 +720,7 @@ fn test_distinct() {
     assert_eq!(distinct, &DistinctBy::Row);
 
     let route = query!("SELECT DISTINCT ON(1, email) * FROM users");
-    let distinct = route.distinct().as_ref().unwrap();
-    assert_eq!(
-        distinct,
-        &DistinctBy::Columns(vec![
-            DistinctColumn::Index(0),
-            DistinctColumn::Name(std::string::String::from("email"))
-        ])
-    );
+    assert_eq!(route.distinct(), &Some(DistinctBy::On));
 }
 
 #[test]

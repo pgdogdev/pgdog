@@ -1,14 +1,15 @@
 //! PostgreSQL server connection.
 
-use std::{ops::Deref, sync::Arc, time::Duration};
+use std::{borrow::Cow, ops::Deref, sync::Arc, time::Duration};
 
 use bytes::{BufMut, BytesMut};
+use pgdog_config::Tcp;
 use rustls_pki_types::ServerName;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     spawn,
-    time::Instant,
+    time::{Instant, timeout},
 };
 use tracing::{debug, error, info, trace, warn};
 
@@ -17,12 +18,12 @@ use super::{
     pool::Address,
     prepared_statements::{HandleResult, Prepare},
 };
-use crate::parameters::{ParameterStore, Parameters};
+use crate::parameters::{KnownParameter, ParameterStore, Parameters};
 use crate::{
     auth::{md5, scram::Client},
     backend::pool::stats::MemoryStats,
     config::AuthType,
-    frontend::ClientRequest,
+    frontend::{ClientRequest, SetParam},
     net::{
         Close, Liveness, MessageBuffer, Parameter, ProtocolMessage, Sync,
         messages::{
@@ -35,7 +36,7 @@ use crate::{
     stats::memory::MemoryUsage,
 };
 use crate::{
-    config::{ConnectionRecovery, PoolerMode, TlsVerifyMode, config},
+    config::{ConfigAndUsers, ConnectionRecovery, PoolerMode, TlsVerifyMode, config},
     net::{
         CommandComplete, Stream,
         messages::{DataRow, NoticeResponse},
@@ -132,7 +133,7 @@ pub(crate) struct Server {
     stream: Option<Stream>,
     key: BackendKeyData,
     id: BackendPid,
-    params: Parameters,
+    params: Arc<Parameters>,
     changed_params: Parameters,
     client_params: ParameterStore,
     stats: Stats,
@@ -145,6 +146,7 @@ pub(crate) struct Server {
     re_synced: bool,
     replication_mode: bool,
     statement_executed: bool,
+    last_query_exec_time: Option<Instant>,
     sending_request: bool,
     pooler_mode: PoolerMode,
     stream_buffer: MessageBuffer,
@@ -200,9 +202,6 @@ impl Server {
                 Ok(mut server) => {
                     auth_secret.valid(true);
                     server.password_attempts = idx + 1;
-                    if options.session_replication_role {
-                        server.set_session_replication_role().await?;
-                    }
                     return Ok(server);
                 }
                 Err(Error::ConnectionError(error)) => {
@@ -231,6 +230,24 @@ impl Server {
         ))))
     }
 
+    async fn open(addr: &Address, config: &ConfigAndUsers, tcp: &Tcp) -> Result<Stream, Error> {
+        #[cfg(test)]
+        if addr.host == super::fake_server::HOST {
+            return Ok(super::fake_server::connect());
+        }
+
+        let stream = TcpStream::connect(addr.addr().await?).await?;
+
+        if let Err(err) = tweak(&stream, tcp) {
+            warn!(
+                "keepalive settings ({}) are not supported on this system, ignoring, error: {} [{}]",
+                tcp, err, addr,
+            );
+        }
+
+        Ok(Stream::plain(stream, config.config.memory.net_buffer))
+    }
+
     /// Create new PostgreSQL server connection with the given auth secret (e.g. password).
     async fn connect_with_auth_secret(
         addr: &Address,
@@ -241,17 +258,12 @@ impl Server {
         oids: Arc<Oids>,
     ) -> Result<Self, Error> {
         debug!("=> {}", addr);
-        let stream = TcpStream::connect(addr.addr().await?).await?;
         let config = config();
-
-        if let Err(err) = tweak(&stream, &config.config.tcp) {
-            warn!(
-                "keepalive settings ({}) are not supported on this system, ignoring, error: {} [{}]",
-                config.config.tcp, err, addr,
-            );
-        }
-
-        let mut stream = Stream::plain(stream, config.config.memory.net_buffer);
+        let tcp = match connect_reason {
+            ConnectReason::Resharding => Cow::Owned(config.config.resharding.tcp()),
+            _ => Cow::Borrowed(&config.config.tcp),
+        };
+        let mut stream = Self::open(addr, &config, &tcp).await?;
 
         let tls = UpstreamTlsSettings::resolve(&config.config.general, &addr.tls);
 
@@ -410,7 +422,7 @@ impl Server {
         // Generating a random one is fine, it just won't work when we try to
         // cancel a query with this secret.
         let key = key_data.unwrap_or_else(BackendKeyData::random_legacy);
-        let params: Parameters = params.into();
+        let params = Arc::new(Parameters::from(params));
 
         info!(
             "new server connection: auth={}, source={}, reason={} [{}] {}",
@@ -439,6 +451,7 @@ impl Server {
             sync_prepared: false,
             in_transaction: false,
             statement_executed: false,
+            last_query_exec_time: None,
             re_synced: false,
             sending_request: false,
             pooler_mode: PoolerMode::Transaction,
@@ -455,12 +468,36 @@ impl Server {
     }
 
     /// Request query cancellation for the given backend server identifier.
-    pub(crate) async fn cancel(addr: &Address, id: BackendKeyData) -> Result<(), Error> {
-        let mut stream = TcpStream::connect(addr.addr().await?).await?;
-        stream.write_all(&Startup::Cancel { id }.to_bytes()).await?;
-        stream.flush().await?;
+    ///
+    /// # Arguments
+    ///
+    /// - `addr`: Address of the server.
+    /// - `key`: Backend secret.
+    /// - `cancel_timeout`: Timeout the IO / wait for server to close the connection ack'ing the request.
+    ///
+    pub(in crate::backend) async fn cancel(
+        addr: &Address,
+        key: BackendKeyData,
+        cancel_timeout: Duration,
+    ) -> Result<(), Error> {
+        let fut = async {
+            let mut stream = TcpStream::connect(addr.addr().await?).await?;
+            stream
+                .write_all(&Startup::Cancel { id: key }.to_bytes())
+                .await?;
+            stream.flush().await?;
 
-        Ok(())
+            let mut buf = [0u8; 1];
+            match stream.read(&mut buf).await? {
+                0 => Ok(()), // We expect backend to close connection without saying anything.
+                _ => Err(Error::QueryCancelMismatch),
+            }
+        };
+
+        match timeout(cancel_timeout, fut).await {
+            Err(_) => Err(Error::QueryCancelTimeout),
+            Ok(result) => result,
+        }
     }
 
     /// Send messages to the server and flush the buffer.
@@ -513,10 +550,6 @@ impl Server {
                 self.send_stream(protocol_message).await?;
                 self.send_stream(message).await?;
             }
-            HandleResult::PrependProtocolMessageRewrite { prepend, rewrite } => {
-                self.send_stream(prepend).await?;
-                self.send_stream(rewrite).await?;
-            }
             HandleResult::PrependRewrite { prepend, rewrite } => {
                 self.send_prepare(prepend).await?;
                 self.send_stream(rewrite).await?;
@@ -532,11 +565,7 @@ impl Server {
             self.send_stream(close).await?;
         }
 
-        self.send_stream(prepare.parse()).await?;
-        if let Some(describe) = prepare.describe() {
-            self.send_stream(describe).await?;
-        }
-        Ok(())
+        self.send_stream(prepare.parse()).await
     }
 
     /// Send a message to Postgres and force us to ignore its respose in [`Self::read`].
@@ -630,30 +659,8 @@ impl Server {
 
         match message.code() {
             'Z' => {
-                let now = Instant::now();
                 let rfq = ReadyForQuery::from_bytes(message.payload())?;
-
-                self.stats.query(now, rfq.status == 'T');
-                self.stats.memory_used(self.memory_stats());
-
-                match rfq.status {
-                    'I' => {
-                        self.in_transaction = false;
-                        self.stats.transaction(now);
-                    }
-                    'T' => {
-                        self.in_transaction = true;
-                        self.stats.state(State::IdleInTransaction);
-                    }
-                    'E' => self.stats.transaction_error(now),
-                    status => {
-                        self.stats.state(State::Error);
-                        return Err(Error::UnexpectedTransactionStatus(status));
-                    }
-                }
-                self.stream_buffer.shrink_to_fit();
-                self.streaming = false;
-                self.statement_executed = false;
+                self.handle_ready_for_query(&rfq)?;
             }
             'E' => {
                 let error = ErrorResponse::from_bytes(message.to_bytes())?;
@@ -683,18 +690,7 @@ impl Server {
             }
             'C' => {
                 let cmd = CommandComplete::from_bytes(message.to_bytes())?;
-                match cmd.command() {
-                    "PREPARE" | "DEALLOCATE" => self.sync_prepared = true,
-                    "DEALLOCATE ALL" => self.prepared_statements.clear(),
-                    "DISCARD ALL" => {
-                        self.prepared_statements.clear();
-                        self.client_params.server_reset();
-                    }
-                    "RESET" => self.client_params.server_reset(), // Someone reset params, we're gonna need to re-sync.
-                    _ => (),
-                }
-                self.stats.rows_affected(&cmd);
-                self.statement_executed = true;
+                self.handle_command_complete(&cmd);
             }
             's' => self.statement_executed = true,
             'G' => self.stats.copy_mode(),
@@ -711,6 +707,52 @@ impl Server {
         Ok(message)
     }
 
+    fn handle_ready_for_query(&mut self, rfq: &ReadyForQuery) -> Result<(), Error> {
+        let now = Instant::now();
+        self.last_query_exec_time = Some(now);
+
+        self.stats.query(now, rfq.status == 'T');
+        self.stats.memory_used(self.memory_stats());
+
+        match rfq.status {
+            'I' => {
+                self.in_transaction = false;
+                self.stats.transaction(now);
+            }
+            'T' => {
+                self.in_transaction = true;
+                self.stats.state(State::IdleInTransaction);
+            }
+            'E' => self.stats.transaction_error(now),
+            status => {
+                self.stats.state(State::Error);
+                return Err(Error::UnexpectedTransactionStatus(status));
+            }
+        }
+        self.stream_buffer.shrink_to_fit();
+        self.streaming = false;
+        self.statement_executed = false;
+
+        Ok(())
+    }
+
+    fn handle_command_complete(&mut self, cmd: &CommandComplete) {
+        match cmd.command() {
+            "PREPARE" | "DEALLOCATE" => self.sync_prepared = true,
+            "DEALLOCATE ALL" => self.prepared_statements.clear(),
+            "DISCARD ALL" => {
+                self.prepared_statements.clear();
+                self.client_params.server_reset();
+            }
+            // Someone reset params, we're gonna need to re-sync. RESET doesn't touch
+            // the role or session authorization, so keep tracking those.
+            "RESET" => self.client_params.server_reset_keep_identity(),
+            _ => (),
+        }
+        self.stats.rows_affected(cmd);
+        self.statement_executed = true;
+    }
+
     /// Synchronize parameters between client and server.
     pub(crate) async fn link_client(
         &mut self,
@@ -721,8 +763,10 @@ impl Server {
         let mut executed = 0;
 
         // Sync application_name parameter and update it in the stats.
-        let server_name = self.client_params.get_default("application_name", "PgDog");
-        let client_name = params.get_default("application_name", "PgDog");
+        let server_name = self
+            .client_params
+            .get_known_default(KnownParameter::ApplicationName, "PgDog");
+        let client_name = params.get_known_default(KnownParameter::ApplicationName, "PgDog");
 
         self.stats.link_client(client_name, server_name, id);
 
@@ -763,6 +807,16 @@ impl Server {
         self.mark_dirty(false);
 
         Ok(executed)
+    }
+
+    /// Record a SET this server confirmed, so the next client
+    /// is synced against what the server actually has.
+    pub(crate) fn record_set(&mut self, param: &SetParam, in_transaction: bool) {
+        if in_transaction {
+            self.client_params.begin();
+        }
+        self.client_params
+            .apply(&param.name, param.value.clone(), param.local);
     }
 
     // Handle COMMIT/ROLLBACK for in-transaction params tracking.
@@ -843,6 +897,10 @@ impl Server {
         self.statement_executed
     }
 
+    pub(crate) fn take_last_query_exec_time(&mut self) -> Option<Instant> {
+        self.last_query_exec_time.take()
+    }
+
     /// The server connection permanently failed.
     pub(crate) fn error(&self) -> bool {
         self.stats().get_state() == State::Error
@@ -881,18 +939,8 @@ impl Server {
     }
 
     /// Server parameters.
-    pub(crate) fn params(&self) -> &Parameters {
+    pub(crate) fn params(&self) -> &Arc<Parameters> {
         &self.params
-    }
-
-    /// Manually set the session_replication_role setting via SET
-    /// since apparently we can't do this via startup parameters.
-    async fn set_session_replication_role(&mut self) -> Result<(), Error> {
-        self.execute_checked("SET session_replication_role TO replica")
-            .await?;
-        self.params.insert("session_replication_role", "replica");
-
-        Ok(())
     }
 
     /// Execute a batch of queries and return all results.
@@ -1241,7 +1289,7 @@ impl Server {
         if jitter.is_zero() {
             return;
         }
-        use rand::Rng;
+        use rand::RngExt;
         // Sampling is signed, so drop into ms locally; result goes back
         // out as a Duration immediately, no leak across the API.
         let jitter_ms = jitter.as_millis() as i64;
@@ -1423,7 +1471,7 @@ pub(crate) mod test {
                 stream: None,
                 key,
                 id,
-                params: Parameters::default(),
+                params: Arc::default(),
                 changed_params: Parameters::default(),
                 client_params: ParameterStore::default(),
                 stats: Stats::connect(id, &addr, &Parameters::default(), &Memory::default()),
@@ -1440,6 +1488,7 @@ pub(crate) mod test {
                 stream_buffer: MessageBuffer::new(4096, None),
                 disconnect_reason: None,
                 statement_executed: false,
+                last_query_exec_time: None,
                 sending_request: false,
                 password_attempts: 1,
                 max_age: None,
@@ -1783,7 +1832,7 @@ pub(crate) mod test {
 
             assert!(server.done());
             assert_eq!(
-                server.stats().total().idle_in_transaction_time,
+                server.stats().last_checkout().idle_in_transaction_time,
                 Duration::ZERO
             );
         }
@@ -2982,7 +3031,7 @@ pub(crate) mod test {
     #[tokio::test]
     async fn test_drain_chaos() {
         use crate::net::bind::Parameter;
-        use rand::Rng;
+        use rand::RngExt;
 
         let mut server = test_server().await;
         let mut rng = rand::rng();
@@ -3072,17 +3121,13 @@ pub(crate) mod test {
 
         server.execute("SELECT 1").await.unwrap();
         assert_eq!(
-            server.stats().total().idle_in_transaction_time,
-            Duration::ZERO,
-        );
-        assert_eq!(
             server.stats().last_checkout().idle_in_transaction_time,
             Duration::ZERO,
         );
 
         server.execute("BEGIN").await.unwrap();
         assert_eq!(
-            server.stats().total().idle_in_transaction_time,
+            server.stats().last_checkout().idle_in_transaction_time,
             Duration::ZERO,
         );
 
@@ -3091,7 +3136,7 @@ pub(crate) mod test {
 
         server.execute("SELECT 2").await.unwrap();
 
-        let idle_time = server.stats().total().idle_in_transaction_time;
+        let idle_time = server.stats().last_checkout().idle_in_transaction_time;
         assert!(
             idle_time >= Duration::from_millis(50),
             "Expected idle time >= 50ms, got {:?}",
@@ -3107,7 +3152,7 @@ pub(crate) mod test {
 
         server.execute("COMMIT").await.unwrap();
 
-        let final_idle_time = server.stats().total().idle_in_transaction_time;
+        let final_idle_time = server.stats().last_checkout().idle_in_transaction_time;
         assert!(
             final_idle_time >= Duration::from_millis(150),
             "Expected final idle time >= 150ms, got {:?}",
@@ -3121,7 +3166,7 @@ pub(crate) mod test {
 
         server.execute("SELECT 3").await.unwrap();
         assert_eq!(
-            server.stats().total().idle_in_transaction_time,
+            server.stats().last_checkout().idle_in_transaction_time,
             final_idle_time,
         );
     }
@@ -3139,7 +3184,6 @@ pub(crate) mod test {
 
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(server.read().await.is_err());
-        assert_eq!(server.stats().total().idle_xact_timeouts, 1);
         assert_eq!(server.stats().last_checkout().idle_xact_timeouts, 1);
     }
 
@@ -3666,7 +3710,7 @@ pub(crate) mod test {
     }
 
     async fn verify_server_usable(server: &mut Server) {
-        use rand::Rng;
+        use rand::RngExt;
         let expected: i32 = rand::rng().random_range(1..1_000_000);
         let result = server
             .execute(&format!("SELECT {}", expected))

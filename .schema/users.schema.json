@@ -78,6 +78,80 @@
         }
       ]
     },
+    "LoadBalancer": {
+      "description": "Load balancer settings.",
+      "type": "object",
+      "properties": {
+        "lsn_fallback": {
+          "description": "What to do with a read when no replica has reached the LSN from its `pgdog_lsn` comment.\n\n_Default:_ `primary`",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LsnFallback"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lsn_wait": {
+          "description": "Hold reads until a replica reaches the LSN from their `pgdog_lsn` comment.",
+          "$ref": "#/$defs/LsnWait",
+          "default": {
+            "enabled": null,
+            "interval": null,
+            "timeout": null
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "LsnFallback": {
+      "description": "What to do with a read when no replica has reached the LSN from its `pgdog_lsn` comment.",
+      "oneOf": [
+        {
+          "description": "Send the read to the primary (default), ignoring `read_write_split` setting",
+          "type": "string",
+          "const": "primary"
+        },
+        {
+          "description": "Fail the read, unless other settings enable primary for reads.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    },
+    "LsnWait": {
+      "description": "Hold reads in the load balancer until a replica reaches the LSN from their `pgdog_lsn` comment.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Wait for a replica to reach the LSN before `lsn_fallback` applies.\n\n_Default:_ `false`",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "interval": {
+          "description": "How often the LSN monitor checks a replica while reads wait for it, in milliseconds.\n\n_Default:_ `10`",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "timeout": {
+          "description": "How long a read waits for a replica to reach the LSN, in milliseconds.\n\n_Default:_ `1000`",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "PoolerMode": {
       "description": "connection pooling mode for database pools.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#pooler_mode>",
       "oneOf": [
@@ -95,6 +169,37 @@
           "description": "Server connections are checked out only for a single statement.",
           "type": "string",
           "const": "statement"
+        }
+      ]
+    },
+    "ReadWriteSplit": {
+      "description": "How to handle the separation of read and write queries.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#read_write_split>",
+      "oneOf": [
+        {
+          "description": "Uses the primary database as well as the replicas to serve read queries (default).",
+          "type": "string",
+          "const": "include_primary"
+        },
+        {
+          "description": "Sends all read queries to replicas, leaving the primary to serve only writes.",
+          "type": "string",
+          "const": "exclude_primary"
+        },
+        {
+          "description": "Sends reads to the primary only if one or more replicas have been banned.",
+          "type": "string",
+          "const": "include_primary_if_replica_banned"
+        },
+        {
+          "description": "Routes all queries to the primary by default. Replicas are used only when a\nquery explicitly opts in (`SET pgdog.role`, `SET LOCAL pgdog.role`, or a\n`/* pgdog_role: replica */` comment); those opt-in reads go to the replicas.",
+          "type": "string",
+          "const": "prefer_primary"
+        },
+        {
+          "description": "Include primary if all replicas are lagging.",
+          "type": "string",
+          "const": "include_primary_if_replica_lag",
+          "deprecated": true
         }
       ]
     },
@@ -202,6 +307,18 @@
           "format": "uint64",
           "minimum": 0
         },
+        "load_balancer": {
+          "description": "Load balancer settings for this user. Keys set here win over `[load_balancer]`.",
+          "$ref": "#/$defs/LoadBalancer",
+          "default": {
+            "lsn_fallback": null,
+            "lsn_wait": {
+              "enabled": null,
+              "interval": null,
+              "timeout": null
+            }
+          }
+        },
         "lock_timeout": {
           "description": "Lock timeout.\n\nSets the `lock_timeout` on all server connections at connection creation.\nAborts any statement that waits longer than the specified duration to acquire a lock.\nUnlike `statement_timeout`, this only counts time spent waiting for locks, not execution time.\nRecommended for replication destination connections to prevent cross-shard deadlocks\nfrom hanging indefinitely.\n\n**Note:** Nothing is preventing the user from manually changing this setting at runtime,\ne.g., by running `SET lock_timeout TO 0`;\n\n<https://docs.pgdog.dev/configuration/users.toml/users/#lock_timeout>",
           "type": [
@@ -307,6 +424,17 @@
           "type": [
             "boolean",
             "null"
+          ]
+        },
+        "read_write_split": {
+          "description": "Read-write split algorithm to use for this user.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReadWriteSplit"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "replication_mode": {

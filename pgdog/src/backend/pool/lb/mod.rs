@@ -3,37 +3,103 @@
 use std::{
     cmp::Reverse,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
 
+use futures::stream::{FuturesUnordered, StreamExt};
+use pgdog_config::MAX_DURATION;
 use rand::seq::SliceRandom;
+use smallvec::SmallVec;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{config::config, net::messages::FrontendPid};
 use crate::{
-    config::{LoadBalancingStrategy, ReadWriteSplit, Role},
+    config::{LoadBalancerConfig, LoadBalancingStrategy, LsnFallback, ReadWriteSplit, Role},
     net::Parameters,
 };
 
-use super::{Error, Guard, Oids, Pool, PoolConfig, PoolRole, Request};
+use super::{Error, Guard, Oids, Pool, PoolConfig, PoolRole};
 use crate::util::safe_timeout;
 
 pub(crate) mod ban;
 pub(crate) mod monitor;
+pub(crate) mod request;
 pub(crate) mod target_health;
 
 use ban::Ban;
 pub(crate) use ban::UnbanReason;
 use monitor::*;
+pub(crate) use request::LbRequest;
 pub(crate) use target_health::*;
 
 #[cfg(test)]
 mod test;
+
+/// Read targets selected for one request.
+type Targets<'a> = SmallVec<[&'a Target; 32]>;
+
+fn has_replica(candidates: &[&Target]) -> bool {
+    candidates
+        .iter()
+        .any(|target| target.role() == Role::Replica)
+}
+
+fn has_unbanned_replica(candidates: &[&Target]) -> bool {
+    candidates
+        .iter()
+        .any(|target| target.role() == Role::Replica && !target.ban.banned())
+}
+
+/// Decide if the primary stays in `candidates` for a read.
+///
+/// `candidates` must already exclude resharding-only targets, targets without
+/// the requested label, and replicas behind the requested LSN.
+///
+#[doc = include_str!("primary_reads.md")]
+fn primary_reads(
+    rw_split: ReadWriteSplit,
+    read_only: bool,
+    candidates: &[&Target],
+    strict_lsn: bool,
+) -> bool {
+    use ReadWriteSplit::*;
+
+    // No replica reached the LSN and the fallback is disabled:
+    // only a primary that takes normal reads may serve.
+    if strict_lsn {
+        return rw_split == IncludePrimary && !read_only;
+    }
+
+    let has_unbanned_replica = || has_unbanned_replica(candidates);
+
+    match rw_split {
+        // If `read_only` is true, only allow if there's no replicas.
+        IncludePrimary => !(read_only && has_unbanned_replica()),
+        // Include primary only if all replicas have been eliminated by the replica
+        // lag filter or are banned.
+        #[allow(deprecated)]
+        IncludePrimaryIfReplicaLag => !has_unbanned_replica(),
+        IncludePrimaryIfReplicaBanned => {
+            !(read_only && has_unbanned_replica())
+                && (candidates
+                    .iter()
+                    .any(|target| target.role() == Role::Replica && target.ban.banned())
+                    || candidates.len() == 1) // The second condition is for when there is only the primary (just one target, doesn't matter what role it is).
+        }
+        // Read from primary only if there is no replicas at all.
+        // If replicas are banned that will lead to [`Error::AllReplicasDown`]
+        ExcludePrimary => !has_replica(candidates),
+        // We read from the primary anyway if we have no available replicas.
+        // PreferPrimary makes all queries writes. If a query lands here,
+        // it's because of pgdog.role=replica.
+        PreferPrimary => !has_unbanned_replica(),
+    }
+}
 
 /// Read query load balancer target.
 #[derive(Clone, Debug)]
@@ -62,6 +128,25 @@ impl Target {
             pool,
             current_weight: Arc::new(AtomicI64::new(0)),
         }
+    }
+
+    /// The target has replayed at least `lsn`.
+    fn reached_lsn(&self, lsn: u64) -> bool {
+        static AURORA_LSN_WARNING: Once = Once::new();
+
+        let stats = self.pool.lsn_stats();
+        if stats.aurora {
+            // there is no simple way to get last written lsn and fetch
+            // the lsn for aurora replicas, so we expect this feature not
+            // used for the aurora environment.
+            AURORA_LSN_WARNING.call_once(|| {
+                warn!(
+                    "Aurora replicas don't report their LSN, so they can't serve reads with \"pgdog_lsn\" [{}]",
+                    self.pool.addr()
+                );
+            });
+        }
+        stats.lsn.lsn >= lsn
     }
 
     /// Get role.
@@ -105,6 +190,8 @@ pub(crate) struct LoadBalancer {
     pub(super) elected_primary: Arc<watch::Sender<Option<Pool>>>,
     /// Read/write split.
     pub(super) rw_split: ReadWriteSplit,
+    /// Load balancer settings from `[load_balancer]`, user override applied.
+    pub(super) config: LoadBalancerConfig,
 }
 
 impl LoadBalancer {
@@ -112,21 +199,21 @@ impl LoadBalancer {
     pub(crate) fn new(
         primary: &Option<Pool>,
         addrs: &[PoolConfig],
+        lb_config: LoadBalancerConfig,
+        // TODO: migrate parameters below to the lb_config
         lb_strategy: LoadBalancingStrategy,
         rw_split: ReadWriteSplit,
         oids: Arc<Oids>,
     ) -> LoadBalancer {
-        let checkout_timeout = primary
+        let first_config = primary
             .as_ref()
-            .map(|pool| pool.config().checkout_timeout)
-            .unwrap_or(
-                addrs
-                    .first()
-                    .map(|addr| addr.config.checkout_timeout)
-                    .unwrap_or(Duration::from_millis(
-                        config().config.general.checkout_timeout,
-                    )),
-            );
+            .map(|pool| *pool.config())
+            .or_else(|| addrs.first().map(|addr| addr.config));
+        let checkout_timeout = first_config
+            .map(|config| config.checkout_timeout)
+            .unwrap_or(Duration::from_millis(
+                config().config.general.checkout_timeout,
+            ));
 
         let mut targets: Vec<_> = addrs
             .iter()
@@ -155,6 +242,7 @@ impl LoadBalancer {
             maintenance: CancellationToken::new(),
             elected_primary: Arc::new(watch::Sender::new(None)),
             rw_split,
+            config: lb_config,
         }
     }
 
@@ -230,7 +318,17 @@ impl LoadBalancer {
 
     /// Launch replica pools and start the monitor.
     pub(crate) fn launch(&self) {
-        self.targets.iter().for_each(|target| target.pool.launch());
+        let lsn_wait = self.config.lsn_wait;
+        let lsn_wait_interval = if lsn_wait.enabled() {
+            lsn_wait.interval()
+        } else {
+            // this will disable the fast lsn checks instead
+            MAX_DURATION
+        };
+
+        self.targets
+            .iter()
+            .for_each(|target| target.pool.launch_with_lsn_wait(lsn_wait_interval));
         Monitor::spawn(self);
     }
 
@@ -240,12 +338,12 @@ impl LoadBalancer {
     }
 
     /// Get a live connection from the pool.
-    pub(crate) async fn get(&self, request: &Request) -> Result<Guard, Error> {
+    pub(crate) async fn get(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
         self.get_internal(request).await
     }
 
     /// Get parameters from first non-banned connection pool.
-    pub(crate) async fn params(&self, request: &Request) -> Result<&Parameters, Error> {
+    pub(crate) async fn params(&self, request: &LbRequest<'_>) -> Result<&Arc<Parameters>, Error> {
         if let Some(target) = self.targets.iter().find(|target| !target.ban.banned()) {
             return target.pool.params(request).await;
         }
@@ -280,7 +378,7 @@ impl LoadBalancer {
                     from.role_detected.load(Ordering::Acquire),
                     Ordering::Release,
                 );
-                *to.pool.inner().lsn_stats.write() = from.pool.lsn_stats();
+                to.pool.set_lsn_stats(from.pool.lsn_stats());
                 to.ban.carry_manual_ban(&from.ban);
             }
         }
@@ -335,6 +433,7 @@ impl LoadBalancer {
     /// Wait until automatic role detection elects a primary.
     ///
     /// Fails with [`Error::CheckoutTimeout`] if no election happens in time.
+    #[allow(clippy::unnecessary_lazy_evaluations)]
     async fn wait_primary(&self) -> Result<Pool, Error> {
         let mut receiver = self.elected_primary.subscribe();
 
@@ -343,14 +442,14 @@ impl LoadBalancer {
             .map_err(|_| Error::CheckoutTimeout)?
             .ok()
             .and_then(|elected| elected.as_ref().cloned())
-            .ok_or(Error::NoPrimary)
+            .ok_or_else(|| Error::NoPrimary)
     }
 
     /// Check out a connection from the primary.
     ///
     /// In automatic mode, the caller waits for an election. Static
     /// replica-only configurations fail immediately with [`Error::NoPrimary`].
-    pub(super) async fn get_primary(&self, request: &Request) -> Result<Guard, Error> {
+    pub(super) async fn get_primary(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
         if let Some(pool) = self.primary() {
             return pool.get(request).await;
         }
@@ -362,97 +461,158 @@ impl LoadBalancer {
         self.wait_primary().await?.get(request).await
     }
 
-    async fn get_internal(&self, request: &Request) -> Result<Guard, Error> {
-        use LoadBalancingStrategy::*;
-        use ReadWriteSplit::*;
-        use smallvec::SmallVec;
-
-        let mut candidates: SmallVec<[&Target; 32]> = self
+    /// Choose the read candidates for a request, before ban checks and strategy ordering.
+    async fn select(&self, request: &LbRequest<'_>) -> Result<Targets<'_>, Error> {
+        let mut candidates: Targets = self
             .targets
             .iter()
             .filter(|target| !target.pool.config().resharding_only) // Don't let reads on resharding-only replicas.
             .collect();
 
-        let has_unbanned_replica = candidates
-            .iter()
-            .any(|target| target.role() == Role::Replica && !target.ban.banned());
-        // If `read_only` is true, only allow if there's no replicas.
-        let primary_reads = match self.rw_split {
-            IncludePrimary => !(request.read_only && has_unbanned_replica),
-            IncludePrimaryIfReplicaBanned => {
-                !(request.read_only && has_unbanned_replica)
-                    && (candidates.iter().any(|target| target.ban.banned())
-                        || candidates.len() == 1) // The second condition is for when there is only the primary (just one target, doesn't matter what role it is).
+        if let Some(label) = request.label {
+            candidates.retain(|target| {
+                target
+                    .pool
+                    .addr()
+                    .labels
+                    .iter()
+                    .any(|candidate| candidate == label)
+            });
+        } else {
+            candidates.retain(|target| !target.pool.addr().label_required);
+        }
+
+        // Remove any replicas that are behind the requested LSN.
+        let mut behind_lsn = false;
+        if let Some(lsn) = request.lsn {
+            let replicas_before_lsn_filter = has_replica(&candidates);
+            if replicas_before_lsn_filter
+                && self.config.lsn_wait.enabled()
+                && !candidates
+                    .iter()
+                    .any(|target| target.role() == Role::Replica && target.reached_lsn(lsn))
+            {
+                Box::pin(self.wait_lsn(&candidates, lsn)).await?;
             }
-            // we read from the primary if we have no replicas
-            ExcludePrimary => !has_unbanned_replica,
-            // PreferPrimary makes all queries writes. If a query lands here,
-            // it's because of pgdog.role=replica. Let it use the primary only if
-            // no replicas are available.
-            PreferPrimary => !has_unbanned_replica,
-        };
+
+            candidates.retain(|target| target.role() == Role::Primary || target.reached_lsn(lsn));
+            behind_lsn = replicas_before_lsn_filter && !has_replica(&candidates);
+        }
+
+        let strict_lsn = behind_lsn && self.config.lsn_fallback() == LsnFallback::Error;
+        let primary_reads =
+            primary_reads(self.rw_split, request.read_only, &candidates, strict_lsn);
 
         if !primary_reads {
             candidates.retain(|target| target.role() == Role::Replica);
         }
 
         if candidates.is_empty() {
-            return Err(Error::AllReplicasDown);
+            return Err(if behind_lsn {
+                Error::NoReplicaAtLsn
+            } else if request.label.is_some() {
+                Error::NoReplicaWithLabel
+            } else {
+                Error::AllReplicasDown
+            });
         }
 
-        match self.lb_strategy {
-            Random => candidates.shuffle(&mut rand::rng()),
-            RoundRobin => {
-                let first = self.round_robin.fetch_add(1, Ordering::Relaxed) % candidates.len();
-                let mut reshuffled = SmallVec::with_capacity(candidates.len());
-                reshuffled.extend_from_slice(&candidates[first..]);
-                reshuffled.extend_from_slice(&candidates[..first]);
-                candidates = reshuffled;
-            }
-            LeastActiveConnections => {
-                candidates.sort_by_cached_key(|target| target.pool.lock().checked_out());
-            }
-            WeightedRoundRobin => {
-                let total_weight: i64 = candidates
-                    .iter()
-                    .map(|target| target.pool.config().lb_weight as i64)
-                    .sum();
+        Ok(candidates)
+    }
 
-                if total_weight > 0 {
-                    for target in &candidates {
-                        target
-                            .current_weight
-                            .fetch_add(target.pool.config().lb_weight as i64, Ordering::Relaxed);
-                    }
+    /// Wait until a replica in `candidates` reaches `lsn`, or the `lsn_wait` timeout passes.
+    ///
+    /// Returns [`Error::Offline`] if the load balancer shuts down, so the caller can reload its cluster.
+    async fn wait_lsn(&self, candidates: &[&Target], lsn: u64) -> Result<(), Error> {
+        let mut reached: FuturesUnordered<_> = candidates
+            .iter()
+            .filter(|target| target.role() == Role::Replica && !target.pool.lsn_stats().aurora)
+            .map(|target| {
+                let mut receiver = target.pool.subscribe_lsn();
+                async move {
+                    let _ = receiver.wait_for(|replica_lsn| *replica_lsn >= lsn).await;
+                }
+            })
+            .collect();
 
-                    let max_idx = candidates
+        tokio::select! {
+            _ = safe_timeout(self.config.lsn_wait.timeout(), reached.next()) => Ok(()),
+            _ = self.maintenance.cancelled() => Err(Error::Offline),
+        }
+    }
+
+    /// Check out a read connection using the configured load balancing strategy.
+    async fn get_internal(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
+        use LoadBalancingStrategy::*;
+
+        let candidates = self.select(request).await?;
+
+        // Let labeled requests use banned targets when no unbanned replica remains.
+        let ignore_ban = request.label.is_some() && !has_unbanned_replica(&candidates);
+
+        // Exclude banned targets from balancing unless they are needed as a fallback.
+        let mut healthy: Targets = candidates
+            .iter()
+            .copied()
+            .filter(|target| !target.ban.banned() || ignore_ban)
+            .collect();
+
+        if !healthy.is_empty() {
+            match self.lb_strategy {
+                Random => healthy.shuffle(&mut rand::rng()),
+                RoundRobin => {
+                    let first = self.round_robin.fetch_add(1, Ordering::Relaxed) % healthy.len();
+                    healthy.rotate_left(first);
+                }
+                LeastActiveConnections => {
+                    healthy.sort_by_cached_key(|target| target.pool.lock().checked_out());
+                }
+                WeightedRoundRobin => {
+                    let total_weight: i64 = healthy
                         .iter()
-                        .enumerate()
-                        .max_by_key(|(_, t)| t.current_weight.load(Ordering::Relaxed))
-                        .map(|(idx, _)| idx)
-                        .unwrap_or_default();
+                        .map(|target| target.pool.config().lb_weight as i64)
+                        .sum();
 
-                    candidates[max_idx]
-                        .current_weight
-                        .fetch_sub(total_weight, Ordering::Relaxed);
+                    if total_weight > 0 {
+                        for target in &healthy {
+                            target.current_weight.fetch_add(
+                                target.pool.config().lb_weight as i64,
+                                Ordering::Relaxed,
+                            );
+                        }
 
-                    candidates.swap(0, max_idx);
+                        let max_idx = healthy
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, t)| t.current_weight.load(Ordering::Relaxed))
+                            .map(|(idx, _)| idx)
+                            .unwrap_or_default();
+
+                        healthy[max_idx]
+                            .current_weight
+                            .fetch_sub(total_weight, Ordering::Relaxed);
+
+                        healthy.swap(0, max_idx);
+                    }
                 }
             }
         }
 
-        // Only ban a candidate pool if there are more than one
-        // and we have alternates.
-        let bannable = candidates.len() > 1;
+        // Only ban a candidate pool if there are other healthy alternates.
+        let bannable = healthy.len() > 1;
 
-        for target in &candidates {
-            if target.ban.banned() {
+        for target in &healthy {
+            // we still check banned state since the candidate
+            // could be banned in the middle of `get` awaiting
+            if target.ban.banned() && !ignore_ban {
                 continue;
             }
             match target.pool.get(request).await {
                 Ok(conn) => return Ok(conn),
                 Err(Error::Offline) => {
-                    continue;
+                    // We never mark one pool as offline and leave it in the load balancer.
+                    // All pools are replaced at the same time.
+                    return Err(Error::Offline);
                 }
                 Err(err) => {
                     if bannable {
@@ -465,6 +625,13 @@ impl LoadBalancer {
         candidates
             .iter()
             .for_each(|target| target.ban.unban(true, UnbanReason::AllTargetsBanned));
+
+        // If all targets are banned (manually), this should still
+        // check that all pools are indeed offline and return the correct
+        // error the cluster connection manager can re-load its cluster reference.
+        if candidates.iter().all(|target| target.pool.offline()) {
+            return Err(Error::Offline);
+        }
 
         Err(Error::AllReplicasDown)
     }

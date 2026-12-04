@@ -20,7 +20,7 @@ impl QueryParser {
         let mut parser = StatementParser::new(
             stmt.into(),
             context.router_context.bind,
-            &context.sharding_schema,
+            context.sharding_schema,
         )
         .with_explain(self.recorder_mut().is_some());
 
@@ -125,7 +125,7 @@ impl QueryParser {
             true
         } else {
             parser.is_sharded(
-                &context.router_context.schema,
+                context.router_context.schema,
                 context.router_context.cluster.user(),
                 context.router_context.parameter_hints.search_path,
             )
@@ -151,7 +151,17 @@ impl QueryParser {
                     .shards_calculator
                     .push(ShardWithPriority::new_table_omni(Shard::All));
             } else {
-                let shard = Shard::Direct(round_robin::next(context.shards));
+                // check if we have sticky setting somewhere and if do
+                // read the data from the sticked shard
+                let sharded_tables = context.sharding_schema.tables();
+                let index = if sharded_tables.is_system_catalog_sticky()
+                    || sharded_tables.is_omnisharded_sticky_default()
+                {
+                    context.router_context.sticky.omni_index % context.shards
+                } else {
+                    round_robin::next(context.shards)
+                };
+                let shard = Shard::Direct(index);
 
                 if let Some(recorder) = self.recorder_mut() {
                     recorder.record_entry(Some(shard.clone()), "SELECT omnishard no table");
@@ -203,7 +213,7 @@ impl QueryParser {
         }
 
         let shard = Self::converge(&shards, ConvergeAlgorithm::default());
-        let aggregates = Aggregate::parse(stmt, &context.router_context.schema);
+        let aggregates = Aggregate::parse(stmt, context.router_context.schema);
         let limit = LimitClause::new(stmt, context.router_context.bind).limit_offset()?;
         let distinct = Distinct::new(stmt).distinct();
 
@@ -257,13 +267,13 @@ impl QueryParser {
                         .push(ShardWithPriority::new_table_omni(Shard::All));
                 } else {
                     // Any single shard can answer a read.
+                    let sharded_tables = context.sharding_schema.tables();
                     let sticky = tables.is_some_and(|tables| {
                         tables.iter().any(|table| {
-                            context
-                                .sharding_schema
-                                .tables()
-                                .is_omnisharded_sticky(table.name)
-                                == Some(true)
+                            sharded_tables.is_omnisharded_sticky(table.name) == Some(true)
+                            // TODO: do we need to store and manage system_catalogs if we have `is_pg_catalog`?
+                                || (table.is_pg_catalog()
+                                    && sharded_tables.is_system_catalog_sticky())
                         })
                     });
 
@@ -327,19 +337,25 @@ impl QueryParser {
     ) -> Vec<OrderBy> {
         stmt.sort_clause()
             .into_iter()
-            .filter_map(|sort_by| {
+            .enumerate()
+            .filter_map(|(sort_key_position, sort_by)| {
                 use pg_raw_parse::{
                     ConstValue,
-                    raw::{A_Expr_Kind::*, SortByDir::*},
+                    raw::{A_Expr_Kind::*, SortByDir::*, SortByNulls},
                 };
 
                 let asc = matches!(sort_by.sortby_dir, SORTBY_DEFAULT | SORTBY_ASC);
+                let nulls = match sort_by.sortby_nulls {
+                    SortByNulls::SORTBY_NULLS_FIRST => Nulls::First,
+                    SortByNulls::SORTBY_NULLS_LAST => Nulls::Last,
+                    _ => Nulls::Default,
+                };
                 match sort_by.node() {
                     Node::A_Const(c) if let Some(ConstValue::Integer(i)) = c.val() => {
                         if asc {
-                            Some(OrderBy::Asc(i as _))
+                            Some(OrderBy::Asc(i as _, nulls))
                         } else {
-                            Some(OrderBy::Desc(i as _))
+                            Some(OrderBy::Desc(i as _, nulls))
                         }
                     }
 
@@ -348,9 +364,9 @@ impl QueryParser {
                         // when reading data with RowDescription as context.
                         let col_name = c.fields().into_iter().next_back()?.as_str()?;
                         if asc {
-                            Some(OrderBy::AscColumn(col_name.into()))
+                            Some(OrderBy::AscColumn(col_name.into(), nulls))
                         } else {
-                            Some(OrderBy::DescColumn(col_name.into()))
+                            Some(OrderBy::DescColumn(col_name.into(), nulls))
                         }
                     }
 
@@ -385,7 +401,15 @@ impl QueryParser {
                         }
                     }
 
-                    _ => None,
+                    _ => {
+                        let helper_column_alias = OrderBy::helper_column_name(sort_key_position);
+
+                        if asc {
+                            Some(OrderBy::AscColumn(helper_column_alias, nulls))
+                        } else {
+                            Some(OrderBy::DescColumn(helper_column_alias, nulls))
+                        }
+                    }
                 }
             })
             .collect()

@@ -4,7 +4,7 @@ use derive_more::Display;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::Databases;
+use crate::{Databases, ReplicationStatus, ReshardingId};
 
 /// The full migration one reshard task runs, and which phases it was asked
 /// to skip.
@@ -16,10 +16,19 @@ pub struct ReshardDefinition {
     pub replicate_only: bool,
     pub sync_only: bool,
     pub auto_cutover: bool,
+    #[serde(default = "default_cleanup_on_cancel")]
+    pub cleanup_on_cancel: bool,
+    #[serde(default)]
+    pub resumed: Option<ReshardingId>,
+}
+
+pub(crate) fn default_cleanup_on_cancel() -> bool {
+    true
 }
 
 /// Stages of the migration, reported as the task's status. The fine-grained
-/// schema-sync, copy, and replication stages live on the child tasks.
+/// schema-sync and copy stages live on the child tasks. The reshard task
+/// drives the replication itself, so it reports the replication stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ReshardStatus {
@@ -34,11 +43,20 @@ pub enum ReshardStatus {
     FinalizingSchema,
     #[display("synchronizing tables")]
     SynchronizingTables,
-    /// Running the replication child task.
-    #[display("replicating")]
-    Replication,
+    /// Replicating; `stage` is the current replication stage.
+    #[display("{stage}")]
+    Replication {
+        #[serde(default)]
+        stage: ReplicationStatus,
+    },
     /// A stage this build does not know.
     #[display("")]
     #[serde(other)]
     Other,
+}
+
+impl From<ReplicationStatus> for ReshardStatus {
+    fn from(stage: ReplicationStatus) -> Self {
+        Self::Replication { stage }
+    }
 }

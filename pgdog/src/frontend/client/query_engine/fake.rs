@@ -4,9 +4,9 @@ use tracing::error;
 use crate::parameters::ParameterStatusBuffer;
 
 use crate::net::{
-    BindComplete, CloseComplete, CommandComplete, DataRow, Field, NoData, NoticeResponse,
-    ParameterDescription, ParameterStatus, ParseComplete, Protocol, ProtocolMessage, ReadyForQuery,
-    RowDescription, parameter::ParameterValue,
+    BindComplete, CloseComplete, CommandComplete, DataRow, EmptyQueryResponse, Field, NoData,
+    NoticeResponse, ParameterDescription, ParameterStatus, ParseComplete, Protocol,
+    ProtocolMessage, ReadyForQuery, RowDescription, parameter::ParameterValue,
 };
 
 use super::*;
@@ -28,6 +28,10 @@ impl FakeResponse {
 
     pub(super) fn command(command: impl Into<String>) -> Self {
         Self::new([FakeCommand::new(command)])
+    }
+
+    pub(super) fn empty_query() -> Self {
+        Self::new([FakeCommand::default()])
     }
 
     pub(super) fn with_error(mut self, error: ErrorResponse) -> Self {
@@ -110,9 +114,9 @@ impl FakeResponse {
 }
 
 /// Command completion and its optional result and notifications.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct FakeCommand {
-    command: String,
+    command: Option<String>,
     row_description: Option<RowDescription>,
     rows: Vec<DataRow>,
     notice: Option<NoticeResponse>,
@@ -122,11 +126,8 @@ pub(super) struct FakeCommand {
 impl FakeCommand {
     pub(super) fn new(command: impl Into<String>) -> Self {
         Self {
-            command: command.into(),
-            row_description: None,
-            rows: Vec::new(),
-            notice: None,
-            parameter_status: Vec::new(),
+            command: Some(command.into()),
+            ..Self::default()
         }
     }
 
@@ -181,7 +182,10 @@ impl FakeCommand {
         for row in &self.rows {
             messages.push(row.message());
         }
-        messages.push(CommandComplete::new(&self.command).message());
+        messages.push(match &self.command {
+            Some(command) => CommandComplete::new(command).message(),
+            None => EmptyQueryResponse.message(),
+        });
     }
 }
 
@@ -199,6 +203,8 @@ impl QueryEngine {
             && !context.pipeline.is_done()
         {
             None
+        } else if context.in_error() {
+            Some(ReadyForQuery::error())
         } else {
             Some(ReadyForQuery::in_transaction(context.in_transaction()))
         };

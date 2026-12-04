@@ -12,12 +12,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{TimestampMilliSeconds, serde_as, skip_serializing_none};
 
+pub mod abort_resharding;
 pub mod copy_data;
 pub mod replication;
 pub mod reshard;
 pub mod schema_sync;
 pub mod synchronize_tables;
 
+pub use abort_resharding::*;
 pub use copy_data::*;
 pub use replication::*;
 pub use reshard::*;
@@ -83,27 +85,26 @@ pub enum TaskStatus {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Display, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[display(rename_all = "snake_case")]
 pub enum TaskProgress {
-    #[display("started")]
     Started,
-    #[display("running")]
     Running,
-    #[display("finished")]
     Finished,
     /// Cancellation has been requested; the task is winding down
     /// cooperatively and has not yet reached a terminal state.
-    #[display("cancelling")]
     Cancelling,
-    #[display("cancelled")]
     Cancelled,
     #[display("failed: {message}")]
-    Error { message: String },
+    Error {
+        message: String,
+    },
     #[display("panicked: {message}")]
-    Panic { message: String },
+    Panic {
+        message: String,
+    },
     /// Fallback value for the communication protocol,
     /// to cover versions mismatches
     #[default]
-    #[display("unknown")]
     #[serde(other)]
     Unknown,
 }
@@ -355,11 +356,13 @@ pub enum TaskDefinitionKind {
     SchemaShard(SchemaShardDefinition),
     CopyData(CopyDataDefinition),
     TableCopy(TableCopyDefinition),
+    SynchronizeTables(SynchronizeTablesDefinition),
     // In progress, not used yet
     Replication(ReplicationDefinition),
     ReplicationCluster(ReplicationClusterDefinition),
     ReplicationShard(ReplicationShardDefinition),
     Reshard(ReshardDefinition),
+    AbortResharding(AbortReshardingDefinition),
     /// No detail beyond the name, or a `kind` this build does not know.
     #[default]
     #[display("")]
@@ -372,8 +375,10 @@ impl TaskDefinitionKind {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::Reshard(_) => "reshard",
+            Self::AbortResharding(_) => "abort_resharding",
             Self::CopyData(_) => "copy_data",
             Self::TableCopy(_) => "table_copy",
+            Self::SynchronizeTables(_) => "synchronize_tables",
             Self::SchemaSync(_) => "schema_sync",
             Self::SchemaShard(_) => "schema_shard",
             Self::Replication(_) => "replication",
@@ -385,7 +390,7 @@ impl TaskDefinitionKind {
 }
 
 /// The two ends of a migration.
-#[derive(Debug, Clone, PartialEq, Display, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Display, Serialize, Deserialize, JsonSchema)]
 #[display("{source} -> {destination}")]
 pub struct Databases {
     pub source: String,
@@ -404,7 +409,7 @@ pub struct RatioProgress {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::{Lsn, MissedRows, SyncState};
+    use crate::{CommandKind, Lsn, MissedRows, ReshardingId, SyncState};
     use pgdog_config::CopyFormat;
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -425,7 +430,7 @@ mod test {
 
     /// One definition per kind. The exhaustive `match` in
     /// [`test_definition_round_trip`] forces a new kind into this list.
-    fn definitions() -> [TaskDefinition; 9] {
+    fn definitions() -> [TaskDefinition; 11] {
         [
             "test task".into(),
             ReshardDefinition {
@@ -434,6 +439,8 @@ mod test {
                 replicate_only: false,
                 sync_only: false,
                 auto_cutover: true,
+                cleanup_on_cancel: false,
+                resumed: Some(ReshardingId::generate()),
             }
             .into(),
             CopyDataDefinition {
@@ -446,17 +453,24 @@ mod test {
                 sync_state: SyncState::PreData,
                 ignore_errors: false,
                 dry_run: false,
+                direction: ReshardingDirection::Reverse,
             }
             .into(),
             table_copy().into(),
+            SynchronizeTablesDefinition {
+                databases: databases(),
+            }
+            .into(),
             ReplicationDefinition {
                 databases: databases(),
                 auto_cutover: false,
+                cleanup_on_cancel: true,
+                resumed: Some(ReshardingId::generate()),
             }
             .into(),
             ReplicationClusterDefinition {
                 databases: databases(),
-                direction: ReplicationDirection::Reverse,
+                direction: ReshardingDirection::Reverse,
             }
             .into(),
             ReplicationShardDefinition {
@@ -474,6 +488,11 @@ mod test {
                     destination: "new".into(),
                 },
                 sync_state: SyncState::PostData,
+            }
+            .into(),
+            AbortReshardingDefinition {
+                databases: databases(),
+                command: CommandKind::Reshard,
             }
             .into(),
         ]
@@ -494,8 +513,10 @@ mod test {
 
             match back.kind {
                 TaskDefinitionKind::Reshard(_)
+                | TaskDefinitionKind::AbortResharding(_)
                 | TaskDefinitionKind::CopyData(_)
                 | TaskDefinitionKind::TableCopy(_)
+                | TaskDefinitionKind::SynchronizeTables(_)
                 | TaskDefinitionKind::SchemaSync(_)
                 | TaskDefinitionKind::SchemaShard(_)
                 | TaskDefinitionKind::Replication(_)
@@ -519,6 +540,8 @@ mod test {
                 replicate_only: false,
                 sync_only: false,
                 auto_cutover: true,
+                cleanup_on_cancel: true,
+                resumed: None,
             })
             .to_string(),
             "reshard prod -> prod_sharded"
@@ -533,22 +556,34 @@ mod test {
             "copy_data prod -> prod_sharded"
         );
 
-        for (sync_state, expected) in [
+        assert_eq!(
+            TaskDefinition::from(SynchronizeTablesDefinition {
+                databases: databases(),
+            })
+            .to_string(),
+            "synchronize_tables prod -> prod_sharded"
+        );
+
+        for (sync_state, direction, expected) in [
             (
                 SyncState::PreData,
+                ReshardingDirection::Forward,
                 "schema_sync(pre_data) prod -> prod_sharded",
             ),
             (
                 SyncState::PostData,
+                ReshardingDirection::Forward,
                 "schema_sync(post_data) prod -> prod_sharded",
             ),
             (
                 SyncState::Cutover,
-                "schema_sync(cutover) prod -> prod_sharded",
+                ReshardingDirection::Reverse,
+                "reverse schema_sync(cutover) prod -> prod_sharded",
             ),
             (
                 SyncState::PostDataValidation,
-                "schema_sync(post_data_validation) prod -> prod_sharded",
+                ReshardingDirection::Reverse,
+                "reverse schema_sync(post_data_validation) prod -> prod_sharded",
             ),
         ] {
             assert_eq!(
@@ -557,6 +592,7 @@ mod test {
                     sync_state,
                     ignore_errors: false,
                     dry_run: false,
+                    direction,
                 })
                 .to_string(),
                 expected
@@ -565,12 +601,12 @@ mod test {
 
         for (direction, expected) in [
             (
-                ReplicationDirection::Forward,
-                "replication stream prod -> prod_sharded (forward)",
+                ReshardingDirection::Forward,
+                "forward replication prod -> prod_sharded",
             ),
             (
-                ReplicationDirection::Reverse,
-                "replication stream prod -> prod_sharded (reverse)",
+                ReshardingDirection::Reverse,
+                "reverse replication prod -> prod_sharded",
             ),
         ] {
             assert_eq!(
@@ -672,7 +708,7 @@ mod test {
             }),
             TaskStatus::Replication(ReplicationStatus::Replicating),
             TaskStatus::ReplicationCluster(ReplicationClusterStatus::Replicating {
-                direction: ReplicationDirection::Reverse,
+                direction: ReshardingDirection::Reverse,
                 progress: ReplicationProgress {
                     lag_bytes: Some(2048),
                     last_transaction_ms: Some(150),
@@ -818,6 +854,89 @@ mod test {
                 TaskStatus::Reshard(ReshardStatus::Other),
                 TaskStatus::Reshard(ReshardStatus::SyncingData)
             ]
+        );
+    }
+
+    #[test]
+    fn test_missing_optional_fields_read_as_defaults() {
+        assert_eq!(
+            serde_json::from_str::<TaskDefinition>(
+                r#"{"name":"reshard","kind":"reshard","databases":{"source":"prod","destination":"prod_sharded"},"skip_schema_sync":false,"replicate_only":false,"sync_only":false,"auto_cutover":true}"#
+            )
+            .unwrap(),
+            TaskDefinition::from(ReshardDefinition {
+                databases: databases(),
+                skip_schema_sync: false,
+                replicate_only: false,
+                sync_only: false,
+                auto_cutover: true,
+                cleanup_on_cancel: true,
+                resumed: None,
+            })
+        );
+        assert_eq!(
+            serde_json::from_str::<TaskDefinition>(
+                r#"{"name":"replication","kind":"replication","databases":{"source":"prod","destination":"prod_sharded"},"auto_cutover":true}"#
+            )
+            .unwrap(),
+            TaskDefinition::from(ReplicationDefinition {
+                databases: databases(),
+                auto_cutover: true,
+                cleanup_on_cancel: true,
+                resumed: None,
+            })
+        );
+    }
+
+    #[test]
+    fn test_unknown_field_in_known_kind_is_ignored() {
+        assert_eq!(
+            serde_json::from_str::<TaskDefinition>(
+                r#"{"name":"reshard","kind":"reshard","databases":{"source":"prod","destination":"prod_sharded"},"skip_schema_sync":false,"replicate_only":false,"sync_only":false,"auto_cutover":true,"cleanup_on_cancel":false,"resume":true}"#
+            )
+            .unwrap(),
+            TaskDefinition::from(ReshardDefinition {
+                databases: databases(),
+                skip_schema_sync: false,
+                replicate_only: false,
+                sync_only: false,
+                auto_cutover: true,
+                cleanup_on_cancel: false,
+                resumed: None,
+            })
+        );
+    }
+
+    #[test]
+    fn test_unknown_abort_command_reads_as_unknown() {
+        assert_eq!(
+            serde_json::from_str::<TaskDefinition>(
+                r#"{"name":"abort_resharding","kind":"abort_resharding","databases":{"source":"prod","destination":"prod_sharded"},"command":"rebalance"}"#
+            )
+            .unwrap(),
+            TaskDefinition::from(AbortReshardingDefinition {
+                databases: databases(),
+                command: CommandKind::Unknown,
+            })
+        );
+    }
+
+    #[test]
+    fn test_abort_resharding_definition() {
+        let definition = TaskDefinition::from(AbortReshardingDefinition {
+            databases: databases(),
+            command: CommandKind::Reshard,
+        });
+        assert_eq!(definition.to_string(), "abort reshard prod -> prod_sharded");
+
+        let json = r#"{"name":"abort_resharding","kind":"abort_resharding","databases":{"source":"prod","destination":"prod_sharded"},"command":"reshard"}"#;
+        assert_eq!(
+            serde_json::to_value(&definition).unwrap(),
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_str::<TaskDefinition>(json).unwrap(),
+            definition
         );
     }
 
