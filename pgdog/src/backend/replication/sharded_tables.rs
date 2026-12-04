@@ -164,6 +164,10 @@ impl ShardedTables {
         &self.inner.omnisharded
     }
 
+    pub(crate) fn is_omnisharded(&self, name: &str) -> bool {
+        self.omnishards().contains_key(name)
+    }
+
     pub(crate) fn is_omnisharded_sticky(&self, name: &str) -> Option<bool> {
         self.omnishards().get(name).cloned()
     }
@@ -188,7 +192,7 @@ impl ShardedTables {
         user: &str,
         search_path: Option<&ParameterValue>,
     ) -> bool {
-        if self.omnishards().contains_key(table.name) {
+        if self.is_omnisharded(table.name) {
             return false;
         }
 
@@ -219,33 +223,37 @@ impl ShardedTables {
         &self.inner.common_mapping
     }
 
-    /// Determine if the column is sharded and return its data type,
-    /// as declared in the schema.
-    pub(crate) fn get_table(&self, column: Column<'_>) -> Option<&ShardedTable> {
-        // Only fully-qualified columns can be matched.
-        let table = column.table()?;
+    /// Rules eligible to supply a sharding key, with named rules first.
+    pub(crate) fn sharding_rules(
+        &self,
+        table: Option<Table<'_>>,
+    ) -> impl Iterator<Item = &ShardedTable> {
+        let rules = if table.is_some_and(|table| self.is_omnisharded(table.name)) {
+            &[]
+        } else {
+            self.tables()
+        };
 
-        for candidate in &self.inner.tables {
-            if let Some(table_name) = candidate.name.as_ref()
-                && !table.name_match(table_name)
-                && !candidate.name_matches(table.name)
-            {
-                continue;
-            }
+        rules
+            .iter()
+            .filter(move |rule| {
+                table.is_some_and(|table| {
+                    rule.name_matches(table.name)
+                        && rule
+                            .schema
+                            .as_deref()
+                            .zip(table.schema)
+                            .is_none_or(|(configured, actual)| configured == actual)
+                })
+            })
+            .chain(rules.iter().filter(|rule| rule.name.is_none()))
+    }
 
-            if let Some(schema_name) = candidate.schema.as_ref()
-                && let Some(schema) = table.schema()
-                && schema.name != schema_name
-            {
-                continue;
-            }
-
-            if column.name == candidate.column {
-                return Some(candidate);
-            }
-        }
-
-        None
+    /// Named rule for a table, when its sharding key value is unavailable.
+    pub(crate) fn named_sharding_rule(&self, table: Table<'_>) -> Option<&ShardedTable> {
+        self.sharding_rules(Some(table))
+            .next()
+            .filter(|rule| rule.name.is_some())
     }
 
     /// Sharded table config for a column, if the column is a sharding key.
@@ -253,25 +261,8 @@ impl ShardedTables {
     /// Configs that name a table match that table's column. Configs with only
     /// a column match that column on any table.
     pub(crate) fn sharding_key(&self, column: Column<'_>) -> Option<&ShardedTable> {
-        // Omnisharded config takes priority over sharded tables:
-        // a sharding key on an omnisharded table doesn't route.
-        if column
-            .table
-            .is_some_and(|name| self.omnishards().contains_key(name))
-        {
-            return None;
-        }
-
-        if let Some(table) = self.get_table(column)
-            && table.name.is_some()
-        {
-            return Some(table);
-        }
-
-        // Column-only config: user explicitly wants any table with this column to be sharded
-        self.tables()
-            .iter()
-            .find(|table| table.name.is_none() && table.column == column.name)
+        self.sharding_rules(column.table())
+            .find(|rule| rule.column == column.name)
     }
 }
 

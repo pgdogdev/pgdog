@@ -256,7 +256,8 @@ impl StreamSubscriber {
             .tables
             .values()
             .filter(|t| {
-                t.is_identity_full() && !t.is_sharded(&self.cluster.sharding_schema().tables)
+                t.is_identity_full()
+                    && !t.is_destination_sharded(&self.cluster.sharding_schema().tables)
             })
             .cloned()
             .collect();
@@ -730,7 +731,7 @@ impl StreamSubscriber {
 
                 debug!("queries for table {} already prepared", dest_key);
             } else {
-                let omni = !table.is_sharded(&self.cluster.sharding_schema().tables);
+                let omni = !table.is_destination_sharded(&self.cluster.sharding_schema().tables);
 
                 let statements = if table.is_identity_full() {
                     // ── FULL identity path ──────────────────────────────────────────────

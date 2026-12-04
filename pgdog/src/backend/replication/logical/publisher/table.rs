@@ -2,7 +2,7 @@
 
 use crate::backend::replication::publisher::Lsn;
 use crate::backend::{Server, ShardedTables};
-use crate::frontend::router::parser::Column;
+use crate::frontend::router::parser::Table as QueryTable;
 use crate::util::escape_identifier;
 
 use super::super::{Error, TableValidationError, TableValidationErrorKind};
@@ -423,21 +423,29 @@ impl Table {
         self.identity.identity == "f"
     }
 
-    /// Check if this table is sharded.
+    /// Check if this table is sharded on the source.
     pub(crate) fn is_sharded(&self, tables: &ShardedTables) -> bool {
-        for column in &self.columns {
-            let c = Column {
-                name: &column.name,
-                table: Some(&self.table.name),
-                schema: Some(&self.table.schema),
-            };
+        self.has_sharding_key(tables, &self.table.name, &self.table.schema)
+    }
 
-            if tables.get_table(c).is_some() {
-                return true;
-            }
-        }
+    /// Check the relation that receives replicated rows on the destination.
+    pub(crate) fn is_destination_sharded(&self, tables: &ShardedTables) -> bool {
+        self.has_sharding_key(
+            tables,
+            self.table.destination_name(),
+            self.table.destination_schema(),
+        )
+    }
 
-        false
+    fn has_sharding_key(&self, tables: &ShardedTables, name: &str, schema: &str) -> bool {
+        let table = QueryTable {
+            name,
+            schema: Some(schema),
+            alias: None,
+        };
+        tables
+            .sharding_rules(Some(table))
+            .any(|rule| self.columns.iter().any(|column| column.name == rule.column))
     }
 }
 
