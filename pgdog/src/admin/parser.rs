@@ -36,6 +36,7 @@ pub(crate) enum ParseResult {
     ShowClientMemory(ShowClientMemory),
     ShowTableCopies(ShowTableCopies),
     ShowReplicationSlots(ShowReplicationSlots),
+    ShowResharding(ShowResharding),
     ShowSchemaSync(ShowSchemaSync),
     Set(Set),
     Ban(Ban),
@@ -87,6 +88,7 @@ impl ParseResult {
             ShowClientMemory(show_client_memory) => show_client_memory.execute().await,
             ShowTableCopies(show_table_copies) => show_table_copies.execute().await,
             ShowReplicationSlots(cmd) => cmd.execute().await,
+            ShowResharding(cmd) => cmd.execute().await,
             ShowSchemaSync(cmd) => cmd.execute().await,
             Set(set) => set.execute().await,
             Ban(ban) => ban.execute().await,
@@ -138,6 +140,7 @@ impl ParseResult {
             ShowClientMemory(show_client_memory) => show_client_memory.name(),
             ShowTableCopies(show_table_copies) => show_table_copies.name(),
             ShowReplicationSlots(cmd) => cmd.name(),
+            ShowResharding(cmd) => cmd.name(),
             ShowSchemaSync(cmd) => cmd.name(),
             Set(set) => set.name(),
             Ban(ban) => ban.name(),
@@ -194,6 +197,7 @@ impl Parser {
                 "replication_slots" => {
                     ParseResult::ShowReplicationSlots(ShowReplicationSlots::parse(sql)?)
                 }
+                "resharding" => ParseResult::ShowResharding(ShowResharding::parse(sql)?),
                 "schema_sync" => ParseResult::ShowSchemaSync(ShowSchemaSync::parse(sql)?),
                 "table_copies" => ParseResult::ShowTableCopies(ShowTableCopies::parse(sql)?),
                 "tasks" => ParseResult::ShowTasks(ShowTasks::parse(sql)?),
@@ -206,7 +210,7 @@ impl Parser {
         let sql = sql.replace(";", "").to_lowercase();
         let mut iter = sql.split(" ");
 
-        Ok(match iter.next().ok_or(Error::Syntax)?.trim() {
+        Ok(match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
             "pause" | "resume" => ParseResult::Pause(Pause::parse(&sql)?),
             "shutdown" => ParseResult::Shutdown(Shutdown::parse(&sql)?),
             "reconnect" => ParseResult::Reconnect(Reconnect::parse(&sql)?),
@@ -216,19 +220,19 @@ impl Parser {
             "healthcheck" => ParseResult::Healthcheck(Healthcheck::parse(&sql)?),
             // These are not covered by the show handler above
             // because they are not valid SQL syntax.
-            "show" => match iter.next().ok_or(Error::Syntax)?.trim() {
+            "show" => match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
                 // These two are duplicated because they support selecting columns from their output.
                 "clients" => ParseResult::ShowClients(ShowClients::parse(&sql)?),
                 "servers" => ParseResult::ShowServers(ShowServers::parse(&sql)?),
 
-                "server" => match iter.next().ok_or(Error::Syntax)?.trim() {
+                "server" => match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
                     "memory" => ParseResult::ShowServerMemory(ShowServerMemory::parse(&sql)?),
                     command => {
                         debug!("unknown admin show server command: '{}'", command);
                         return Err(Error::Syntax);
                     }
                 },
-                "client" => match iter.next().ok_or(Error::Syntax)?.trim() {
+                "client" => match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
                     "memory" => ParseResult::ShowClientMemory(ShowClientMemory::parse(&sql)?),
                     command => {
                         debug!("unknown admin show client command: '{}'", command);
@@ -241,7 +245,7 @@ impl Parser {
                     return Err(Error::Syntax);
                 }
             },
-            "reset" => match iter.next().ok_or(Error::Syntax)?.trim() {
+            "reset" => match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
                 "prepared" => ParseResult::ResetPrepared(ResetPrepared::parse(&sql)?),
                 "query_cache" => ParseResult::ResetQueryCache(ResetQueryCache::parse(&sql)?),
                 "stats" => ParseResult::ResetStats(ResetStats::parse(&sql)?),
@@ -250,7 +254,7 @@ impl Parser {
                     return Err(Error::Syntax);
                 }
             },
-            "setup" => match iter.next().ok_or(Error::Syntax)?.trim() {
+            "setup" => match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
                 "schema" => ParseResult::SetupSchema(SetupSchema::parse(&sql)?),
                 command => {
                     debug!("unknown admin show command: '{}'", command);
@@ -328,6 +332,7 @@ mod tests {
             "SHOW REPLICATION_SLOTS",
             ParseResult::ShowReplicationSlots(_)
         );
+        assert_parses!("SHOW RESHARDING", ParseResult::ShowResharding(_));
         assert_parses!("SHOW SCHEMA_SYNC", ParseResult::ShowSchemaSync(_));
         assert_parses!("SHOW TABLE_COPIES", ParseResult::ShowTableCopies(_));
         assert_parses!("SHOW TASKS", ParseResult::ShowTasks(_));
@@ -362,6 +367,30 @@ mod tests {
         );
         assert_parses!(
             "REPLICATE source target publication",
+            ParseResult::Replicate(_)
+        );
+        assert_parses!(
+            "RESHARD source target publication WITH (cleanup_on_cancel false)",
+            ParseResult::Reshard(_)
+        );
+        assert_parses!(
+            "COPY_DATA source target publication WITH (cleanup_on_cancel false)",
+            ParseResult::CopyData(_)
+        );
+        assert_parses!(
+            "REPLICATE source target publication slot WITH (cleanup_on_cancel false)",
+            ParseResult::Replicate(_)
+        );
+        assert_parses!(
+            "RESHARD source target publication WITH (abort)",
+            ParseResult::Reshard(_)
+        );
+        assert_parses!(
+            "COPY_DATA source target publication WITH (abort)",
+            ParseResult::CopyData(_)
+        );
+        assert_parses!(
+            "REPLICATE source target publication WITH (abort)",
             ParseResult::Replicate(_)
         );
         assert_parses!("STOP_TASK 1", ParseResult::StopTask(_));

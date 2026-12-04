@@ -124,6 +124,7 @@ impl From<DataRow> for Column {
                 data_type: value.get_text(6).unwrap_or_default(),
                 ordinal_position: value.get::<i32>(7, Format::Text).unwrap_or(0),
                 is_primary_key: value.get_text(8).unwrap_or_default() == "true",
+                is_generated: value.get_text(9).unwrap_or_default() == "true",
                 foreign_keys: Vec::new(),
             },
         }
@@ -132,9 +133,52 @@ impl From<DataRow> for Column {
 
 #[cfg(test)]
 mod test {
+    use super::Error;
     use crate::backend::pool::Request;
     use crate::backend::pool::test::pool;
     use crate::backend::schema::columns::Column;
+
+    #[tokio::test]
+    async fn test_load_partitioned_primary_keys() -> Result<(), Error> {
+        let pool = pool();
+        let mut conn = pool.get(&Request::default()).await?;
+        conn.execute_checked("BEGIN").await?;
+        conn.execute_checked(
+            "CREATE SCHEMA pk_partition_test;
+             CREATE TABLE pk_partition_test.parted (
+                 tenant_id BIGINT,
+                 id BIGINT,
+                 payload TEXT,
+                 PRIMARY KEY (tenant_id, id)
+             ) PARTITION BY HASH (tenant_id);
+             CREATE TABLE pk_partition_test.parted_0
+                 PARTITION OF pk_partition_test.parted
+                 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+             CREATE TABLE pk_partition_test.parted_1
+                 PARTITION OF pk_partition_test.parted
+                 FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+        )
+        .await?;
+
+        let columns = Column::load(&mut conn).await?;
+        for table in ["parted", "parted_0", "parted_1"] {
+            let table_columns = columns
+                .get(&("pk_partition_test".to_owned(), table.to_owned()))
+                .expect("parent and partition columns should be loaded");
+            let primary_keys: Vec<_> = table_columns
+                .iter()
+                .map(|column| (column.column_name.as_str(), column.is_primary_key))
+                .collect();
+            assert_eq!(
+                primary_keys,
+                [("tenant_id", true), ("id", true), ("payload", false)],
+                "unexpected primary key columns for {table}"
+            );
+        }
+
+        conn.execute_checked("ROLLBACK").await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_load_columns() {
@@ -218,6 +262,35 @@ mod test {
         conn.execute("DROP TABLE IF EXISTS fk_test_customers CASCADE")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_load_generated_columns() {
+        let pool = pool();
+        let mut conn = pool.get(&Request::default()).await.unwrap();
+
+        conn.execute("DROP TABLE IF EXISTS generated_test")
+            .await
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE generated_test (
+                price INT,
+                doubled INT GENERATED ALWAYS AS (price * 2) STORED
+            )",
+        )
+        .await
+        .unwrap();
+
+        let columns = Column::load(&mut conn).await.unwrap();
+        let generated = columns
+            .get(&("pgdog".to_string(), "generated_test".to_string()))
+            .expect("generated_test table should exist")
+            .iter()
+            .map(|column| (column.column_name.as_str(), column.is_generated))
+            .collect::<Vec<_>>();
+        assert_eq!(generated, [("price", false), ("doubled", true)]);
+
+        conn.execute("DROP TABLE generated_test").await.unwrap();
     }
 
     #[tokio::test]
