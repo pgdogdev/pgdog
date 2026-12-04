@@ -41,4 +41,12 @@ impl ShardedTable {
             }
         })
     }
+
+    /// A configured schema restricts the rule when the table's schema is known.
+    pub(crate) fn schema_matches(&self, schema: Option<&str>) -> bool {
+        self.schema
+            .as_deref()
+            .zip(schema)
+            .is_none_or(|(configured, actual)| configured == actual)
+    }
 }

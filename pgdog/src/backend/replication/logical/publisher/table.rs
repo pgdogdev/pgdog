@@ -494,6 +494,23 @@ mod test {
     }
 
     #[test]
+    fn source_table_respects_column_only_rule_schema() {
+        use crate::frontend::router::sharding::ShardedTable;
+
+        let rules = [ShardedTable {
+            schema: Some("sales".into()),
+            column: "tenant_id".into(),
+            ..Default::default()
+        }];
+        let tables = ShardedTables::from(rules.as_slice());
+        let mut widgets = make_table(vec![("tenant_id", true)]);
+        widgets.table.schema = "sales".into();
+        assert!(widgets.is_sharded(&tables));
+        widgets.table.schema = "archive".into();
+        assert!(!widgets.is_sharded(&tables));
+    }
+
+    #[test]
     fn valid_with_pk() {
         let t = make_table(vec![("id", true), ("name", false)]);
         assert!(t.valid().is_ok());

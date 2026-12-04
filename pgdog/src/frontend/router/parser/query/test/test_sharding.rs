@@ -314,6 +314,36 @@ fn test_omnisharded_overrides_sharded_table_config() {
     );
 }
 
+#[test]
+fn test_named_rule_overrides_column_only_rule_in_either_order() {
+    use crate::frontend::router::sharding::{Mapping, ShardedTable};
+    use pgdog_config::ShardedMappingConfig;
+
+    let column_only = ShardedTable {
+        column: "tenant_id".into(),
+        mapping: Mapping::new(vec![ShardedMappingConfig::Default { shard: 0 }]),
+        ..Default::default()
+    };
+    let named = ShardedTable {
+        name: Some("orders".into()),
+        mapping: Mapping::new(vec![ShardedMappingConfig::Default { shard: 1 }]),
+        ..column_only.clone()
+    };
+
+    for rules in [[column_only.clone(), named.clone()], [named, column_only]] {
+        let mut test = QueryParserTest::new().with_sharded_tables(rules.as_slice().into());
+        for (table, expected_shard) in [("orders", 1), ("invoices", 0)] {
+            let sql = format!("SELECT * FROM {table} WHERE tenant_id = 42");
+            let command = test.execute(vec![Query::new(&sql).into()]);
+            assert_eq!(
+                command.route().shard(),
+                &Shard::Direct(expected_shard),
+                "{sql}"
+            );
+        }
+    }
+}
+
 fn lookup_rule_tables() -> crate::backend::ShardedTables {
     use crate::backend::ShardedTables;
     use crate::frontend::router::sharding::ShardedTable;

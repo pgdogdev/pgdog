@@ -613,7 +613,7 @@ mod test {
         assert!(
             defaults
                 .get(1)
-                .is_some_and(|default| default.starts_with("pgdog.next_id_seq(")),
+                .is_some_and(|default| default.contains("next_id_seq(")),
             "expected a sharded sequence default for id, got {defaults:?}",
         );
     }

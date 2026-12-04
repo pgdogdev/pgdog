@@ -214,7 +214,10 @@ impl ShardedTables {
             && db_schema
                 .table(table, user, search_path)
                 .is_some_and(|relation| {
-                    nameless().any(|config| relation.has_column(&config.column))
+                    nameless().any(|config| {
+                        config.schema_matches(Some(relation.schema()))
+                            && relation.has_column(&config.column)
+                    })
                 })
     }
 
@@ -234,19 +237,12 @@ impl ShardedTables {
             self.tables()
         };
 
+        let schema = table.and_then(|table| table.schema);
         rules
             .iter()
-            .filter(move |rule| {
-                table.is_some_and(|table| {
-                    rule.name_matches(table.name)
-                        && rule
-                            .schema
-                            .as_deref()
-                            .zip(table.schema)
-                            .is_none_or(|(configured, actual)| configured == actual)
-                })
-            })
+            .filter(move |rule| table.is_some_and(|table| rule.name_matches(table.name)))
             .chain(rules.iter().filter(|rule| rule.name.is_none()))
+            .filter(move |rule| rule.schema_matches(schema))
     }
 
     /// Named rule for a table, when its sharding key value is unavailable.
@@ -259,7 +255,7 @@ impl ShardedTables {
     /// Sharded table config for a column, if the column is a sharding key.
     ///
     /// Configs that name a table match that table's column. Configs with only
-    /// a column match that column on any table.
+    /// a column match that column on any table within their schema scope.
     pub(crate) fn sharding_key(&self, column: Column<'_>) -> Option<&ShardedTable> {
         self.sharding_rules(column.table())
             .find(|rule| rule.column == column.name)
@@ -440,6 +436,14 @@ mod is_table_sharded_test {
         assert!(!is_sharded(&tables, table(None, "countries")));
         assert!(!is_sharded(&tables, table(None, "invoices")));
         assert!(!is_sharded(&tables, table(None, "unknown")));
+    }
+
+    #[test]
+    fn test_nameless_config_with_schema_uses_resolved_relation() {
+        let tables = sharded_tables(vec![config(None, Some("tenants"), "tenant_id")], &[]);
+        assert!(is_sharded(&tables, table(Some("tenants"), "invoices")));
+        assert!(!is_sharded(&tables, table(Some("public"), "orders")));
+        assert!(!is_sharded(&tables, table(None, "orders")));
     }
 
     #[test]
