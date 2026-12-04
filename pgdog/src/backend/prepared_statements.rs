@@ -88,6 +88,10 @@ pub(super) enum HandleResult {
         rewrite: ProtocolMessage,
     },
     PrependProtocolMessage(ProtocolMessage),
+    PrependProtocolMessageRewrite {
+        prepend: ProtocolMessage,
+        rewrite: ProtocolMessage,
+    },
 }
 
 /// Server-specific prepared statements.
