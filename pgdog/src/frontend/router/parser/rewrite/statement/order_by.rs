@@ -1,8 +1,12 @@
-use pg_raw_parse::{ConstValue, Node, make, nodes};
+use pg_raw_parse::{ConstValue, Node, make, nodes, walk};
 
-use crate::frontend::router::parser::Column;
+use crate::backend::schema::Schema;
+use crate::frontend::router::parser::aggregate::AggregateFunction;
+use crate::frontend::router::parser::{Column, Function, OrderBy};
 
-use super::projection::{OrderByHelper, OrderBySource, ProjectionRewritePlan};
+use super::projection::{
+    OrderByHelper, OrderBySource, ProjectionRewritePlan, column_name, is_star, target_output_name,
+};
 
 impl OrderBySource {
     fn name(&self) -> &str {
@@ -10,21 +14,6 @@ impl OrderBySource {
             Self::Column(name) | Self::Vector(name) => name,
         }
     }
-}
-
-fn column_name(column: &nodes::ColumnRef) -> Option<&str> {
-    column
-        .fields()
-        .into_iter()
-        .next_back()
-        .and_then(Node::as_str)
-}
-
-fn is_star(column: &nodes::ColumnRef) -> bool {
-    matches!(
-        column.fields().into_iter().next_back(),
-        Some(Node::A_Star(_))
-    )
 }
 
 /// Compare complete column references so `a.price` and `b.price` remain distinct.
@@ -57,16 +46,6 @@ fn star_covers(star: &nodes::ColumnRef, column: &nodes::ColumnRef) -> bool {
                         .map(Node::as_str))))
 }
 
-fn target_output_name(target: &nodes::ResTarget) -> Option<&str> {
-    if let Some(alias) = target.name() {
-        return Some(alias);
-    }
-    match target.val() {
-        Node::ColumnRef(column) if !is_star(column) => column_name(column),
-        _ => None,
-    }
-}
-
 fn single_relation(select: &nodes::SelectStmtMut<'_, '_>) -> bool {
     let from = select.from_clause();
     from.len() == 1 && matches!(from.first(), Some(Node::RangeVar(_)))
@@ -78,9 +57,6 @@ fn explicit_output_name(
     name: &str,
     unqualified: bool,
 ) -> Option<String> {
-    if unqualified && target.name() == Some(name) {
-        return Some(name.to_owned());
-    }
     let Node::ColumnRef(projected) = target.val() else {
         return None;
     };
@@ -96,12 +72,16 @@ fn explicit_output_name(
 
 /// Cross-shard sort looks up a RowDescription name. Reuse a projected column
 /// only when that name is unique; stars and duplicate names get a helper.
-fn unique_output_name(
+pub(super) fn unique_output_name(
     select: &nodes::SelectStmtMut<'_, '_>,
     column: &nodes::ColumnRef,
 ) -> Option<String> {
     let name = column_name(column)?;
     let unqualified = column.fields().len() == 1;
+
+    if unqualified && select.target_list().iter().any(|t| t.name() == Some(name)) {
+        return Some(name.to_owned());
+    }
 
     let mut star_match = false;
     let mut output = None;
@@ -154,17 +134,89 @@ fn push_helper(
     });
 }
 
+pub(super) fn is_computed_sort_key(sort_key: Node) -> bool {
+    match sort_key {
+        Node::ColumnRef(_) => false,
+        Node::A_Const(sort_constant) => {
+            !matches!(sort_constant.val(), Some(ConstValue::Integer(_)))
+        }
+        Node::A_Expr(sort_expression) => {
+            sort_expression.name().iter().next().and_then(Node::as_str) != Some("<->")
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn contains_aggregate(sort_key: Node, schema: &Schema) -> bool {
+    let mut found_aggregate = false;
+
+    walk::walk(sort_key, |sort_key_node| {
+        found_aggregate |= Function::try_from(sort_key_node).is_ok_and(|sort_key_function| {
+            AggregateFunction::from_name(sort_key_function.name, schema).is_some()
+        });
+    });
+
+    found_aggregate
+}
+
+/// Whether the sort key is a whole call to an aggregate PgDog merges.
+pub(super) fn is_aggregate_call(sort_key: Node<'_>, schema: &Schema) -> bool {
+    matches!(sort_key, Node::FuncCall(call) if call
+        .funcname()
+        .iter()
+        .filter_map(Node::as_str)
+        .next_back()
+        .is_some_and(|name| AggregateFunction::from_name(name, schema).is_some()))
+}
+
+/// Append `ORDER BY` aggregates at `positions` as hidden SELECT-list entries,
+/// so they're merged across shards like visible ones.
+pub(super) fn append_hidden_aggregates<'a>(
+    select: &mut nodes::SelectStmtMut<'a, '_>,
+    mem: make::MemoryToken<'a>,
+    positions: &[usize],
+) {
+    let hidden = select
+        .sort_clause()
+        .into_iter()
+        .enumerate()
+        .filter(|(position, _)| positions.contains(position))
+        .map(|(position, sort)| {
+            mem.make_res_target(
+                Some(&OrderBy::helper_column_name(position)),
+                mem.empty(),
+                mem.make_unique(sort.node()).uncast(),
+            )
+        })
+        .collect::<Vec<_>>();
+    select.target_list_mut().extend(mem, mem.make_list(&hidden));
+}
+
 /// Project missing or ambiguous sort values so PgDog can merge shard results.
 /// Helpers use aliases rather than AST target positions because `*` expands
 /// only in Postgres.
+///
+/// `hidden_aggregates` are sort positions already projected by
+/// [`append_hidden_aggregates`].
 pub(super) fn rewrite_select<'a>(
     select: &mut nodes::SelectStmtMut<'a, '_>,
     mem: make::MemoryToken<'a>,
     plan: &mut ProjectionRewritePlan,
+    hidden_aggregates: &[usize],
 ) {
     let mut helpers = Vec::new();
-    let mut sort_position = 0;
-    for sort in select.sort_clause() {
+    for (current_sort_position, sort) in select.sort_clause().into_iter().enumerate() {
+        if hidden_aggregates.contains(&current_sort_position) {
+            let alias = OrderBy::helper_column_name(current_sort_position);
+            push_helper(
+                plan,
+                current_sort_position,
+                OrderBySource::Column(alias.clone()),
+                alias,
+                true,
+            );
+            continue;
+        }
         let node = sort.node();
         let source = match node {
             Node::ColumnRef(column) => {
@@ -178,6 +230,9 @@ pub(super) fn rewrite_select<'a>(
                     .find_map(|node| Column::try_from(node).ok())
                     .map(|column| OrderBySource::Vector(column.name.to_owned()))
             }
+            sort_key if is_computed_sort_key(sort_key) => Some(OrderBySource::Column(
+                OrderBy::helper_column_name(current_sort_position),
+            )),
             _ => None,
         };
         let supported = source.is_some()
@@ -186,9 +241,6 @@ pub(super) fn rewrite_select<'a>(
         if !supported {
             continue;
         }
-
-        let current_sort_position = sort_position;
-        sort_position += 1;
 
         match node {
             Node::ColumnRef(column) => match unique_output_name(select, column) {
@@ -201,7 +253,7 @@ pub(super) fn rewrite_select<'a>(
                     false,
                 ),
                 None => {
-                    let alias = format!("__pgdog_order_col{current_sort_position}");
+                    let alias = OrderBy::helper_column_name(current_sort_position);
                     helpers.push(mem.make_res_target(
                         Some(&alias),
                         mem.empty(),
@@ -216,8 +268,8 @@ pub(super) fn rewrite_select<'a>(
                     );
                 }
             },
-            Node::A_Expr(_) if source.is_some() => {
-                let alias = format!("__pgdog_order_col{current_sort_position}");
+            _ if source.is_some() => {
+                let alias = OrderBy::helper_column_name(current_sort_position);
                 helpers.push(mem.make_res_target(
                     Some(&alias),
                     mem.empty(),
@@ -226,7 +278,7 @@ pub(super) fn rewrite_select<'a>(
                 push_helper(
                     plan,
                     current_sort_position,
-                    source.expect("vector sorts always have a source"),
+                    source.expect("expression and vector sorts always have a source"),
                     alias,
                     true,
                 );
@@ -255,7 +307,7 @@ mod tests {
                 panic!("expected SELECT");
             };
             let mut select = mem.make_unique(select);
-            rewrite_select(&mut select.as_mut(), mem, &mut plan);
+            rewrite_select(&mut select.as_mut(), mem, &mut plan, &[]);
             select
         });
         (
@@ -265,6 +317,28 @@ mod tests {
                 .to_owned(),
             plan,
         )
+    }
+
+    #[test]
+    fn adds_helper_column_for_case_sort_key() {
+        let (sql, plan) = rewrite(
+            "SELECT id, name FROM tenant_items ORDER BY CASE name WHEN 'pay' THEN 0 ELSE 1 END, id",
+        );
+
+        assert_eq!(
+            sql,
+            "SELECT id, name, CASE name WHEN 'pay' THEN 0 ELSE 1 END AS __pgdog_order_col0 \
+             FROM tenant_items ORDER BY CASE name WHEN 'pay' THEN 0 ELSE 1 END, id"
+        );
+        assert_eq!(
+            plan.order_by_helpers,
+            [OrderByHelper {
+                sort_position: 0,
+                source: OrderBySource::Column("__pgdog_order_col0".into()),
+                alias: "__pgdog_order_col0".into(),
+                injected: true,
+            }]
+        );
     }
 
     #[test]
@@ -298,6 +372,27 @@ mod tests {
     #[test]
     fn skips_sort_by_output_alias() {
         let (sql, plan) = rewrite("SELECT price AS item_price FROM products ORDER BY item_price");
+
+        assert!(!sql.contains("__pgdog_order_col"));
+        assert!(plan.is_noop());
+    }
+
+    #[test]
+    fn skips_sort_by_output_alias_in_star_select() {
+        for star in ["*", "persons.*"] {
+            let (sql, plan) = rewrite(&format!(
+                "SELECT {star}, length(email) AS score FROM persons ORDER BY score"
+            ));
+
+            assert!(!sql.contains("__pgdog_order_col"));
+            assert!(plan.is_noop());
+        }
+    }
+
+    #[test]
+    fn skips_sort_by_output_alias_shadowing_input_column() {
+        let (sql, plan) =
+            rewrite("SELECT price AS item_price, x AS price FROM products ORDER BY price");
 
         assert!(!sql.contains("__pgdog_order_col"));
         assert!(plan.is_noop());
