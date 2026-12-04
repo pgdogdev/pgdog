@@ -578,12 +578,6 @@ impl Pool {
         self.lock().set_role(role)
     }
 
-    /// Update pool configuration used in internals.
-    #[cfg(test)]
-    pub(crate) fn update_config(&self, config: Config) {
-        self.lock().config = config;
-    }
-
     #[cfg(test)]
     pub(crate) async fn get_test(&self) -> Result<Guard, Error> {
         self.get(&Request::default()).await
