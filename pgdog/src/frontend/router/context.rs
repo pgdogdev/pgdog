@@ -43,6 +43,8 @@ pub(crate) struct RouterContext<'a> {
     pub(super) resolved_lookups: ResolvedLookups,
     /// Using extended protocol.
     pub(super) extended: bool,
+    /// `ClientRequest::aliases_of_fetched_rows`
+    pub(super) aliases_of_fetched_rows: &'a [String],
 }
 
 impl<'a> RouterContext<'a> {
@@ -76,6 +78,7 @@ impl<'a> RouterContext<'a> {
             comment: buffer.routing_comment.as_deref(),
             schema: cluster.loaded_schema(),
             resolved_lookups: ResolvedLookups::default(),
+            aliases_of_fetched_rows: &buffer.aliases_of_fetched_rows,
         })
     }
 

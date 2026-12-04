@@ -52,6 +52,10 @@ pub(crate) struct SubqueryMulti<'ast> {
 
     // The Ast of the top-level statement for us to reference for subquery planning
     pub(super) top_level_statement: Node<'ast>,
+
+    /// `ClientRequest::aliases_of_fetched_rows`, which we send once we rewrite `top_level_statement`
+    /// These are the aliases that came with `top_level_statement` in addition to the aliases of the rows that we fetch for JOINs in this rewrite.
+    pub(super) aliases_of_fetched_rows_after_rewrite: Vec<String>,
 }
 
 impl<'ast> SubqueryMulti<'ast> {
@@ -121,6 +125,25 @@ impl<'ast> SubqueryMulti<'ast> {
 
         let current_level_bind = top_level_bind.cloned().unwrap_or(Bind::default());
 
+        let aliases_of_fetched_rows_after_rewrite = {
+            let aliases_fetched_in_this_rewrite =
+                subqueries.iter().filter_map(|subquery| match subquery {
+                    Subquery::JoinFrom(join_fetch) => Some(join_fetch.name.clone()),
+                    Subquery::FromClause
+                    | Subquery::WhereClause
+                    | Subquery::InsertSelect
+                    | Subquery::Cte(_)
+                    | Subquery::WhereClauseCte(_) => None,
+                });
+
+            client_request
+                .aliases_of_fetched_rows
+                .iter()
+                .cloned()
+                .chain(aliases_fetched_in_this_rewrite)
+                .collect()
+        };
+
         Self {
             subqueries,
             top_level_bind,
@@ -128,21 +151,19 @@ impl<'ast> SubqueryMulti<'ast> {
             subquery_results: Vec::new(),
             is_extended_protocol,
             top_level_statement,
+            aliases_of_fetched_rows_after_rewrite,
         }
     }
 
     pub fn new_sub_engine<'b>(
         parent_engine: &'b SubqueryMulti<'ast>,
-        new_parent_ast: Node<'ast>,
         subqueries: Vec<Subquery>,
+        client_request: &'ast ClientRequest,
     ) -> Self {
         Self {
-            subqueries,
             top_level_bind: parent_engine.top_level_bind,
-            current_level_bind: parent_engine.current_level_bind.clone(),
-            subquery_results: Vec::new(),
             is_extended_protocol: parent_engine.is_extended_protocol,
-            top_level_statement: new_parent_ast,
+            ..Self::new(subqueries, client_request)
         }
     }
 
@@ -167,11 +188,11 @@ impl<'ast> SubqueryMulti<'ast> {
         // Send the re-written statement
         self.send_query_string(
             engine,
-            self.top_level_statement,
             rewritten_outer_statement.to_string(),
             context,
             // `is_subquery` = false will send the response right back to the client
             false,
+            self.aliases_of_fetched_rows_after_rewrite.clone(),
         )
         .await?;
 
@@ -204,11 +225,12 @@ impl<'ast> SubqueryMulti<'ast> {
             let results = self
                 .send_query_string(
                     engine,
-                    Node::SelectStmt(&rewritten_subquery_ast),
                     subquery_sql.to_string(),
                     context,
                     // 'is_subquery' will allow us to get the response back
                     true,
+                    // This SELECT is a subquery or a table from the statement which means we didn't put fetched rows in place of tables
+                    Vec::new(),
                 )
                 .await;
 
