@@ -1,10 +1,12 @@
-use pgdog_config::{PassthroughAuth, Role};
+use pgdog_config::{PassthroughAuth, Role, users::PassthroughUser};
 
 use crate::{
-    backend::databases::{
-        add, databases, from_config, reload_from_existing, replace_databases, reset_stats,
+    auth::AuthResult,
+    backend::{
+        databases::{databases, from_config, reload_from_existing, replace_databases, reset_stats},
+        passthrough_auth::{check_db, check_or_add},
     },
-    config::{ConfigAndUsers, Database, User, set},
+    config::{ConfigAndUsers, Database, set},
 };
 
 use super::{Pool, Request};
@@ -16,7 +18,9 @@ fn config() -> ConfigAndUsers {
     config.config.databases.push(Database {
         name: "passthrough_stats".into(),
         host: "127.0.0.1".into(),
-        port: 5432,
+        port: std::env::var("PGDOG_TEST_PG_PORT")
+            .map(|port| port.parse().expect("valid PostgreSQL test port"))
+            .unwrap_or(5432),
         role: Role::Primary,
         database_name: Some("pgdog".into()),
         ..Default::default()
@@ -24,8 +28,15 @@ fn config() -> ConfigAndUsers {
     config
 }
 
-fn user() -> User {
-    User::new("pgdog", "pgdog", "passthrough_stats")
+async fn authenticate() {
+    let result = check_or_add(PassthroughUser {
+        name: "pgdog",
+        database: "passthrough_stats",
+        password: "pgdog",
+    })
+    .await
+    .expect("authenticate passthrough user");
+    assert_eq!(result, AuthResult::Ok);
 }
 
 fn current_pool() -> Pool {
@@ -42,13 +53,14 @@ fn current_pool() -> Pool {
 fn reload(config: &ConfigAndUsers, preserve: bool) {
     set(config.clone()).expect("configuration");
     replace_databases(from_config(config), preserve).expect("reload");
+    check_db::reset();
 }
 
 #[tokio::test]
 async fn test_passthrough_stats_survive_reload_without_static_users() {
     let config = config();
     reload(&config, false);
-    add(user()).expect("passthrough user");
+    authenticate().await;
     let original = current_pool();
     {
         let mut inner = original.lock();
@@ -71,7 +83,7 @@ async fn test_passthrough_stats_survive_reload_without_static_users() {
         );
         assert!(!original.state().online);
     }
-    add(user()).expect("authenticate again");
+    authenticate().await;
     let restored = current_pool();
     assert_ne!(original.id(), restored.id());
     let state = restored.state();
@@ -109,7 +121,7 @@ async fn test_passthrough_retained_stats_respect_reset_and_reconnect() {
     for reset in [true, false] {
         let config = config();
         reload(&config, false);
-        add(user()).expect("passthrough user");
+        authenticate().await;
         current_pool().lock().stats.counts.query_count = 40;
         reload(&config, true);
         if reset {
@@ -118,7 +130,7 @@ async fn test_passthrough_retained_stats_respect_reset_and_reconnect() {
             // RECONNECT uses replace_databases without preserving the old pools.
             reload(&config, false);
         }
-        add(user()).expect("authenticate again");
+        authenticate().await;
         assert_eq!(current_pool().state().stats.counts.query_count, 0);
     }
 }
@@ -127,13 +139,13 @@ async fn test_passthrough_retained_stats_respect_reset_and_reconnect() {
 async fn test_disabling_passthrough_discards_retained_stats() {
     let mut config = config();
     reload(&config, false);
-    add(user()).expect("passthrough user");
+    authenticate().await;
     current_pool().lock().stats.counts.query_count = 40;
     reload(&config, true);
     config.config.general.passthrough_auth = PassthroughAuth::Disabled;
     reload(&config, true);
     config.config.general.passthrough_auth = PassthroughAuth::EnabledPlain;
     reload(&config, true);
-    add(user()).expect("authenticate again");
+    authenticate().await;
     assert_eq!(current_pool().state().stats.counts.query_count, 0);
 }
