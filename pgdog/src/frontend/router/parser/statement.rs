@@ -48,7 +48,7 @@ use crate::{
         round_robin,
         sharding::{
             ContextBuilder, LookupTable, PendingLookup, ResolvedLookups, SchemaSharder,
-            ShardedTable, Tables, lookup,
+            ShardedTable, lookup,
         },
     },
     net::{messages::Format, parameter::ParameterValue},
@@ -1342,9 +1342,8 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
 
         // Round-robin fallback: if table is sharded but no sharding key found,
         // pick a shard at random
-        let tables = Tables::new(self.schema);
         if let Some(table) = ctx.table
-            && let Some(sharded_table) = tables.sharded(table)
+            && let Some(sharded_table) = self.schema.tables().named_sharding_rule(table)
         {
             if self.select_sends_keys_without_shards(stmt, sharded_table) {
                 return Err(Error::InsertSelectWithoutShardingKey);

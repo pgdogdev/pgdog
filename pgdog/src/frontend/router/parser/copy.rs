@@ -10,7 +10,7 @@ use crate::{
     frontend::router::{
         CopyRow,
         parser::Shard,
-        sharding::{ContextBuilder, ShardedTable, Tables, Value as ShardingValue, lookup},
+        sharding::{ContextBuilder, ShardedTable, Value as ShardingValue, lookup},
     },
     net::messages::{CopyData, ToBytes},
 };
@@ -117,15 +117,11 @@ impl CopyParser {
             };
 
             let table = Table::from(rel);
+            let tables = cluster.sharded_tables();
 
             // Without the columns, PgDog can't find the sharding key and would
             // copy every row to every shard.
-            if stmt.is_from
-                && columns.is_empty()
-                && Tables::new(cluster.sharding_schema())
-                    .sharded(table)
-                    .is_some()
-            {
+            if stmt.is_from && columns.is_empty() && tables.named_sharding_rule(table).is_some() {
                 return Err(Error::CopyColumnsUnknown(table.name.to_owned()));
             }
 
@@ -136,9 +132,14 @@ impl CopyParser {
                 parser.schema_shard = Some(schema.shard().into());
             }
 
-            if let Some(key) = Tables::new(cluster.sharding_schema()).key(table, &columns) {
-                parser.sharded_table = Some(key.table.clone());
-                parser.sharded_column = key.position;
+            if let Some((rule, position)) = tables.sharding_rules(Some(table)).find_map(|rule| {
+                let position = columns
+                    .iter()
+                    .position(|column| column.name == rule.column)?;
+                Some((rule, position))
+            }) {
+                parser.sharded_table = Some(rule.clone());
+                parser.sharded_column = position;
             }
 
             parser.columns = columns.len();
@@ -413,6 +414,51 @@ mod test {
         let sharded = copy.shard(&[one, two]).await.unwrap();
         assert_eq!(sharded[0].message().data(), b"5\thello world\n");
         assert_eq!(sharded[1].message().data(), b"10\thowdy mate\n");
+    }
+
+    #[tokio::test]
+    async fn test_copy_omnisharded_table_with_a_sharding_column() {
+        use crate::backend::ShardedTables;
+        use pgdog_config::{OmnishardedTable, SystemCatalogsBehavior};
+
+        let mut cluster = Cluster::new_test(&config());
+        let wildcard = ShardedTable {
+            column: "tenant_id".into(),
+            ..Default::default()
+        };
+        cluster.set_sharded_tables(ShardedTables::new(
+            vec![
+                ShardedTable {
+                    name: Some("widgets".into()),
+                    ..wildcard.clone()
+                },
+                wildcard,
+            ],
+            vec![OmnishardedTable {
+                name: "widgets".into(),
+                sticky_routing: true,
+            }],
+            false,
+            SystemCatalogsBehavior::default(),
+        ));
+
+        let data = CopyData::new(b"1\t1\n2\t2\n3\t\\N\n");
+        let stmt = parse("COPY public.widgets (id, tenant_id) FROM STDIN");
+        let mut copy = CopyParser::new(&stmt, &cluster).expect("widgets COPY parser");
+        let rows = copy
+            .shard(std::slice::from_ref(&data))
+            .await
+            .expect("widgets COPY rows");
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.shard() == &Shard::All));
+
+        let stmt = parse("COPY public.orders (id, tenant_id) FROM STDIN");
+        let mut copy = CopyParser::new(&stmt, &cluster).expect("orders COPY parser");
+        let rows = copy.shard(&[data]).await.expect("orders COPY rows");
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(rows[0].shard(), Shard::Direct(_)));
+        assert!(matches!(rows[1].shard(), Shard::Direct(_)));
+        assert_eq!(rows[2].shard(), &Shard::All);
     }
 
     #[tokio::test]

@@ -655,7 +655,7 @@ impl QueryParser {
 
     fn copy_reads_omnisharded(table: Table<'_>, context: &QueryParserContext) -> bool {
         let sharded_tables = context.sharding_schema.tables();
-        if sharded_tables.omnishards().contains_key(table.name) {
+        if sharded_tables.is_omnisharded(table.name) {
             return true;
         }
 

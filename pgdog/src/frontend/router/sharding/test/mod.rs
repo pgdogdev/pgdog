@@ -565,7 +565,7 @@ fn route(schema: &ShardingSchema, table_name: &str, value: i64) -> Shard {
 
     let t = schema
         .tables()
-        .get_table(col)
+        .sharding_key(col)
         .expect("table/column not found in schema");
 
     ContextBuilder::new(t)

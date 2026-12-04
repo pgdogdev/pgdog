@@ -261,7 +261,7 @@ impl<'a> StatementRewrite<'a> {
         let Some(shard_key_assignment) = stmt.target_list().into_iter().find(|c| {
             Column::try_from(*c).is_ok_and(|mut c| {
                 c.qualify(table);
-                self.schema.tables().get_table(c).is_some()
+                self.schema.tables().sharding_key(c).is_some()
             })
         }) else {
             return Ok(None);

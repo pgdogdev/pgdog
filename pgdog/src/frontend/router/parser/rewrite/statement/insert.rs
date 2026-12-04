@@ -6,7 +6,6 @@ use pgdog_postgres_types::{Array, DataType, Datum};
 use smallvec::SmallVec;
 
 use crate::frontend::router::parser::{Cache, Shard, Table};
-use crate::frontend::router::sharding::Tables;
 use crate::frontend::{ClientRequest, PreparedStatements};
 use crate::net::{
     Bind, Parse, ProtocolMessage, Query,
@@ -806,12 +805,11 @@ impl StatementRewrite<'_> {
             return Ok(());
         }
 
-        let tables = Tables::new(self.schema);
         if let Node::SelectStmt(select) = insert.select_stmt()
             && let Some((unnest_range_function, unnest_call)) = find_unnest_call(select)
             && let Some(relation) = insert.relation()
-            && tables
-                .sharded(Table::from(relation))
+            && self.schema.tables()
+                .named_sharding_rule(Table::from(relation))
                 .is_some_and(|sharded_table| sharded_table.insert_sends_key_column(insert))
 
             // Without a column list, the router reads the columns from the schema, so we only split if the schema has the table (otherwise, the router can't find the keys, and the rows would go to random shards).
