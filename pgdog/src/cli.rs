@@ -1,19 +1,21 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use tokio::{select, signal::ctrl_c};
-use tracing::{info, warn};
+use tracing::info;
 
-use crate::api::Task;
+use crate::api::abort_resharding::AbortReshardingTask;
 use crate::api::resharding::ReshardTask;
-use crate::api::run_task;
 use crate::api::schema_sync::{SchemaSyncPhase, SchemaSyncTask};
-use crate::api::tasks_storage;
+use crate::api::task::TaskError;
+use crate::api::{ReshardingError, run_task};
 use crate::backend::databases::databases;
+use crate::backend::replication::logical::Error::ReplicationAborted;
+use crate::backend::replication::logical::run::RunMode;
 use crate::backend::replication::resharding_state::ReshardingState;
 use crate::backend::schema::sync::config::ShardConfig;
+use crate::frontend::comms::comms;
 use crate::frontend::router::cli::RouterCli;
-use pgdog_stats::Databases;
+use pgdog_stats::{CommandKind, Databases};
 
 /// PgDog is a PostgreSQL pooler, proxy, load balancer and query router.
 #[derive(Parser, Debug)]
@@ -94,6 +96,12 @@ pub(crate) enum Commands {
         #[arg(long, default_value = "false")]
         replicate_only: bool,
 
+        /// Copy only the publication's tables: schema sync creates just those
+        /// tables, referenced tables must already exist on the destination,
+        /// and replication runs until stopped, without cutover.
+        #[arg(long)]
+        tables_only: bool,
+
         /// Only copy data and synchronize tables; skip replication and cutover.
         #[arg(long, default_value = "false")]
         sync_only: bool,
@@ -105,6 +113,27 @@ pub(crate) enum Commands {
         /// Don't perform pre-data or post-data schema sync.
         #[arg(long)]
         skip_schema_sync: bool,
+
+        /// Drop the replication slots that the run created, and all its origins,
+        /// when the run stops before it ends. Slots that existed before the run
+        /// stay. With `false`, the run keeps them and can be aborted later.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        cleanup_on_cancel: bool,
+
+        /// Abort the unfinished resharding from source to destination: drop
+        /// every slot with its slot name, also slots that existed before the
+        /// run, all its origins and its state.
+        #[arg(
+            long,
+            conflicts_with_all = ["cleanup_on_cancel", "replicate_only", "tables_only", "sync_only", "skip_schema_sync"]
+        )]
+        abort: bool,
+
+        /// Resume the paused or crashed resharding from source to destination.
+        /// The other options must match the stored run. Without
+        /// `--replication-slot`, the stored slot is used.
+        #[arg(long, conflicts_with_all = ["cleanup_on_cancel", "abort"])]
+        resume: bool,
     },
 
     /// Copy schema from source to destination cluster.
@@ -185,7 +214,7 @@ pub(crate) enum Commands {
 /// Generate and print a SCRAM-SHA-256 hash from a plaintext password.
 #[allow(clippy::print_stdout)]
 pub(crate) fn hash_password(password: &str) {
-    use rand::Rng;
+    use rand::RngExt;
 
     let salt: [u8; 16] = rand::rng().random();
     let iterations = std::num::NonZeroU32::new(4096).unwrap();
@@ -193,30 +222,6 @@ pub(crate) fn hash_password(password: &str) {
         "{}",
         crate::auth::scram::generate_hash(password, iterations, &salt)
     );
-}
-
-/// Run an api task to completion in the foreground, cancelling it on Ctrl-C so
-/// it can wind down (e.g. stop replication) instead of the process being
-/// hard-killed. Returns the task output, or its error/cancellation outcome.
-async fn run_to_completion<T: Task + 'static>(
-    task: T,
-) -> Result<T::Output, Box<dyn std::error::Error>>
-where
-    T::Error: std::error::Error + 'static,
-{
-    let mut waiter = run_task(task);
-    let id = waiter.id();
-
-    loop {
-        select! {
-            result = &mut waiter => return Ok(result?),
-            signal = ctrl_c() => {
-                signal?;
-                warn!("interrupt received, cancelling task {id}");
-                tasks_storage().cancel_task(id);
-            }
-        }
-    }
 }
 
 /// FOR TESTING PURPOSES ONLY.
@@ -237,7 +242,7 @@ pub(crate) async fn replicate_and_cutover(
             .maybe_replication_slot(replication_slot.clone())
             .build()?;
 
-        run_to_completion(
+        run_task(
             ReshardTask::builder()
                 .state(state)
                 .auto_cutover(true)
@@ -255,27 +260,64 @@ pub(crate) async fn data_sync(commands: Commands) -> Result<(), Box<dyn std::err
         to_database,
         publication,
         replicate_only,
+        tables_only,
         sync_only,
         replication_slot,
         skip_schema_sync,
+        cleanup_on_cancel,
+        abort,
+        resume,
     } = commands
     {
-        let state = ReshardingState::builder()
+        let mode = if resume {
+            RunMode::Resume
+        } else {
+            RunMode::Run { cleanup_on_cancel }
+        };
+        let mut state = ReshardingState::builder()
             .source(&from_database)
             .destination(&to_database)
             .publication(&publication)
-            .maybe_replication_slot(replication_slot)
+            .maybe_replication_slot(replication_slot.clone())
+            .mode(mode)
             .build()?;
 
-        run_to_completion(
+        if abort {
+            run_task(
+                Box::pin(AbortReshardingTask::checked(
+                    state,
+                    CommandKind::Reshard,
+                    replication_slot,
+                ))
+                .await?,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let resumed =
+            Box::pin(state.check_resume(CommandKind::Reshard, replication_slot.as_deref())).await?;
+        let result = run_task(
             ReshardTask::builder()
                 .state(state)
+                .tables_only(tables_only)
                 .skip_schema_sync(skip_schema_sync)
                 .replicate_only(replicate_only)
                 .sync_only(sync_only)
+                .maybe_resumed(resumed)
                 .build(),
         )
-        .await?;
+        .await;
+
+        if let Err(TaskError::Failed(ReshardingError::Replication(ReplicationAborted))) = result
+            && comms().offline()
+        {
+            // pgdog is shutting down, that's why the replication process is aborted.
+            // Consider this as a success replication and other errors as fail.
+            info!("replication stopped due to shutdown");
+        } else {
+            result?;
+        }
     }
 
     Ok(())
@@ -311,7 +353,7 @@ pub(crate) async fn schema_sync(commands: Commands) -> Result<(), Box<dyn std::e
     } = commands
     {
         let phase = legacy_phase(data_sync_complete, cutover, validation).unwrap_or(phase);
-        run_to_completion(
+        run_task(
             SchemaSyncTask::builder()
                 .databases(Databases {
                     source: from_database,
@@ -360,6 +402,104 @@ pub(crate) async fn route(commands: Commands) -> Result<(), Box<dyn std::error::
 
 #[cfg(test)]
 mod test {
+    mod data_sync {
+        use crate::cli::*;
+
+        fn parse(args: &[&str]) -> Result<Commands, clap::Error> {
+            let mut argv = vec![
+                "pgdog",
+                "data-sync",
+                "--from-database",
+                "a",
+                "--to-database",
+                "b",
+            ];
+            argv.extend_from_slice(args);
+            Ok(Cli::try_parse_from(argv)?
+                .command
+                .expect("data-sync is a command"))
+        }
+
+        #[test]
+        fn test_tables_only() {
+            for (args, expected) in [
+                (vec!["--publication", "p"], false),
+                (vec!["--publication", "p", "--tables-only"], true),
+            ] {
+                let Commands::DataSync { tables_only, .. } = parse(&args).unwrap() else {
+                    panic!("not a data sync command");
+                };
+                assert_eq!(tables_only, expected, "{args:?}");
+            }
+        }
+
+        #[test]
+        fn test_cleanup_on_cancel_and_abort() {
+            for (args, cleanup, abort) in [
+                (vec!["--publication", "p"], true, false),
+                (
+                    vec!["--publication", "p", "--cleanup-on-cancel", "false"],
+                    false,
+                    false,
+                ),
+                (
+                    vec!["--publication", "p", "--cleanup-on-cancel=true"],
+                    true,
+                    false,
+                ),
+                (vec!["--publication", "p", "--abort"], true, true),
+            ] {
+                let Commands::DataSync {
+                    cleanup_on_cancel,
+                    abort: parsed_abort,
+                    ..
+                } = parse(&args).unwrap()
+                else {
+                    panic!("not a data sync command");
+                };
+                assert_eq!(cleanup_on_cancel, cleanup, "{args:?}");
+                assert_eq!(parsed_abort, abort, "{args:?}");
+            }
+
+            for args in [
+                vec![
+                    "--publication",
+                    "p",
+                    "--abort",
+                    "--cleanup-on-cancel",
+                    "false",
+                ],
+                vec!["--publication", "p", "--abort", "--replicate-only"],
+                vec!["--publication", "p", "--abort", "--tables-only"],
+            ] {
+                assert!(parse(&args).is_err(), "{args:?}");
+            }
+        }
+
+        #[test]
+        fn test_resume() {
+            let Commands::DataSync { resume, .. } =
+                parse(&["--publication", "p", "--replicate-only", "--resume"]).unwrap()
+            else {
+                panic!("not a data sync command");
+            };
+            assert!(resume);
+
+            for args in [
+                vec!["--publication", "p", "--resume", "--abort"],
+                vec![
+                    "--publication",
+                    "p",
+                    "--resume",
+                    "--cleanup-on-cancel",
+                    "false",
+                ],
+            ] {
+                assert!(parse(&args).is_err(), "{args:?}");
+            }
+        }
+    }
+
     mod schema_sync {
         use crate::cli::*;
 

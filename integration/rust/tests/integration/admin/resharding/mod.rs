@@ -1,8 +1,10 @@
+pub mod abort;
 pub mod copy_data;
 pub mod replication;
 pub mod replication_slots;
 #[allow(clippy::module_inception)]
 pub mod resharding;
+pub mod resume;
 pub mod schema_sync;
 pub mod table_copies;
 
@@ -11,7 +13,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 
-use crate::setup::connection_sqlx_direct_db;
+use crate::setup::{connection_sqlx_direct, connection_sqlx_direct_db};
 use sqlx::{Executor, Pool, Postgres, Row};
 use tokio::time::{sleep, timeout};
 
@@ -29,7 +31,7 @@ const SLOT_FILTER: &str = "slot_name LIKE '__pgdog_repl_%'";
 const POLL: Duration = Duration::from_millis(200);
 
 async fn drop_test_schema_on(pool: &Pool<Postgres>) {
-    pool.execute(format!("DROP SCHEMA IF EXISTS {TEST_SCHEMA} CASCADE").as_str())
+    pool.execute(unsafe_sql!("DROP SCHEMA IF EXISTS {TEST_SCHEMA} CASCADE"))
         .await
         .expect("test schema cleanup must succeed");
 }
@@ -54,7 +56,7 @@ async fn drain_tasks(admin: &Pool<Postgres>) {
                 }
 
                 if let Some(id) = task.id {
-                    let _ = admin.execute(format!("STOP_TASK {id}").as_str()).await;
+                    let _ = admin.execute(unsafe_sql!("STOP_TASK {id}")).await;
                 }
             }
             sleep(POLL).await;
@@ -66,20 +68,17 @@ async fn drain_tasks(admin: &Pool<Postgres>) {
 
 async fn drop_test_slots(direct: &Pool<Postgres>) {
     let _ = direct
-        .execute(
-            format!(
-                "SELECT pg_terminate_backend(active_pid) \
+        .execute(unsafe_sql!(
+            "SELECT pg_terminate_backend(active_pid) \
                  FROM pg_replication_slots \
                  WHERE ({SLOT_FILTER}) AND active_pid IS NOT NULL"
-            )
-            .as_str(),
-        )
+        ))
         .await;
 
     timeout(Duration::from_secs(10), async {
         loop {
             let any_active = direct
-                .fetch_optional(sqlx::query(&format!(
+                .fetch_optional(sqlx::query(unsafe_sql!(
                     "SELECT bool_or(active) AS active FROM pg_replication_slots WHERE {SLOT_FILTER}"
                 )))
                 .await
@@ -97,24 +96,45 @@ async fn drop_test_slots(direct: &Pool<Postgres>) {
     .expect("replication slots did not deactivate");
 
     let _ = direct
-        .execute(
-            format!(
-                "SELECT pg_drop_replication_slot(slot_name) \
+        .execute(unsafe_sql!(
+            "SELECT pg_drop_replication_slot(slot_name) \
                  FROM pg_replication_slots \
                  WHERE ({SLOT_FILTER}) AND NOT active"
-            )
-            .as_str(),
-        )
+        ))
         .await;
 }
 
 async fn test_slot_names(pool: &Pool<Postgres>) -> Vec<String> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(unsafe_sql!(
         "SELECT slot_name FROM pg_replication_slots WHERE {SLOT_FILTER} ORDER BY slot_name"
     ))
     .fetch_all(pool)
     .await
     .expect("replication slots must be readable")
+}
+
+/// Wait until the forward slot of shard 0 exists on the source and has a
+/// confirmed flush position. Changes are streamed only after the slot is
+/// ready, and the task status can come first.
+async fn wait_for_source_slot(admin: &Pool<Postgres>, task_id: i64, slot: Option<&str>) {
+    let (condition, value) = match slot {
+        Some(slot) => ("slot_name = $1", format!("{slot}_0")),
+        None => ("slot_name LIKE $1", r"\_\_pgdog\_repl\_%\_0".to_owned()),
+    };
+    let direct = connection_sqlx_direct().await;
+    table_copies::poll("the source replication slot", || async {
+        fail_if_task_errored(admin, task_id).await;
+        let slots: i64 = sqlx::query_scalar(unsafe_sql!(
+            "SELECT count(*) FROM pg_replication_slots \
+             WHERE {condition} AND confirmed_flush_lsn IS NOT NULL"
+        ))
+        .bind(&value)
+        .fetch_one(&direct)
+        .await
+        .expect("replication slots must be readable");
+        (slots > 0).then_some(())
+    })
+    .await;
 }
 
 async fn drop_all_test_slots(direct: &Pool<Postgres>) {
@@ -124,6 +144,15 @@ async fn drop_all_test_slots(direct: &Pool<Postgres>) {
     }
 }
 
+async fn drop_test_origins(pool: &Pool<Postgres>) {
+    let _ = pool
+        .execute(
+            r"SELECT pg_replication_origin_drop(roname) FROM pg_replication_origin
+              WHERE roname LIKE '\_\_pgdog\_origin\_\_\_pgdog\_repl\_%'",
+        )
+        .await;
+}
+
 async fn cleanup(admin: &Pool<Postgres>, direct: &Pool<Postgres>) {
     drain_tasks(admin).await;
 
@@ -131,9 +160,16 @@ async fn cleanup(admin: &Pool<Postgres>, direct: &Pool<Postgres>) {
     sleep(Duration::from_millis(500)).await;
 
     drop_all_test_slots(direct).await;
+    for db in &["shard_0", "shard_1"] {
+        drop_test_origins(&connection_sqlx_direct_db(db).await).await;
+    }
+    let _ = connection_sqlx_direct_db("shard_0")
+        .await
+        .execute("DROP TABLE IF EXISTS pgdog.resharding")
+        .await;
 
     let _ = direct
-        .execute(format!("DROP PUBLICATION IF EXISTS {TEST_PUB}").as_str())
+        .execute(unsafe_sql!("DROP PUBLICATION IF EXISTS {TEST_PUB}"))
         .await;
 
     drop_test_schemas(direct).await;
@@ -176,6 +212,15 @@ async fn wait_for_task_status(admin: &Pool<Postgres>, task_id: i64, status: Task
     }
 }
 
+async fn stop_task(admin: &Pool<Postgres>, task_id: i64, status: TaskProgress) {
+    let stopped = admin
+        .fetch_one(unsafe_sql!("STOP_TASK {task_id}"))
+        .await
+        .expect("task stop must succeed");
+    assert_eq!(stopped.get::<String, _>("stop_task"), "OK");
+    wait_for_task_status(admin, task_id, status).await;
+}
+
 async fn task_status_line(admin: &Pool<Postgres>, task_id: i64) -> String {
     match Tasks::fetch(admin).await.find(task_id) {
         Some(t) => format!("status {}, inner_status {:?}", t.status, t.inner_status),
@@ -195,9 +240,9 @@ async fn fail_if_task_errored(admin: &Pool<Postgres>, task_id: i64) {
 }
 
 async fn relation_present(pool: &Pool<Postgres>, name: &str) -> bool {
-    pool.fetch_one(
-        format!("SELECT to_regclass('{TEST_SCHEMA}.{name}') IS NOT NULL AS present").as_str(),
-    )
+    pool.fetch_one(unsafe_sql!(
+        "SELECT to_regclass('{TEST_SCHEMA}.{name}') IS NOT NULL AS present"
+    ))
     .await
     .unwrap()
     .get::<bool, _>("present")
@@ -229,10 +274,12 @@ async fn shard_row_count(db: &str, table: &str) -> i64 {
     if !relation_present(&pool, table).await {
         return 0;
     }
-    pool.fetch_one(format!("SELECT COUNT(*)::bigint AS n FROM {TEST_SCHEMA}.{table}").as_str())
-        .await
-        .unwrap()
-        .get::<i64, _>("n")
+    pool.fetch_one(unsafe_sql!(
+        "SELECT COUNT(*)::bigint AS n FROM {TEST_SCHEMA}.{table}"
+    ))
+    .await
+    .unwrap()
+    .get::<i64, _>("n")
 }
 
 async fn wait_for_rows_each_shard(
@@ -281,14 +328,13 @@ async fn wait_for_task(admin: &Pool<Postgres>, desc: &str, pred: impl Fn(&Task) 
 
 async fn create_test_table(direct: &Pool<Postgres>) {
     direct
-        .execute(format!("CREATE SCHEMA IF NOT EXISTS {TEST_SCHEMA}").as_str())
+        .execute(unsafe_sql!("CREATE SCHEMA IF NOT EXISTS {TEST_SCHEMA}"))
         .await
         .expect("test schema creation must succeed");
     direct
-        .execute(
-            format!("CREATE TABLE {TEST_SCHEMA}.{TEST_TABLE} (id BIGSERIAL PRIMARY KEY, val TEXT)")
-                .as_str(),
-        )
+        .execute(unsafe_sql!(
+            "CREATE TABLE {TEST_SCHEMA}.{TEST_TABLE} (id BIGSERIAL PRIMARY KEY, val TEXT)"
+        ))
         .await
         .unwrap();
 }
@@ -296,10 +342,9 @@ async fn create_test_table(direct: &Pool<Postgres>) {
 async fn seed_rows(direct: &Pool<Postgres>, n: i64) {
     direct
         .execute(
-            format!(
+            unsafe_sql!(
                 "INSERT INTO {TEST_SCHEMA}.{TEST_TABLE} (val) SELECT 'v' || g FROM generate_series(1, {n}) g"
-            )
-            .as_str(),
+            ),
         )
         .await
         .unwrap();
@@ -307,14 +352,14 @@ async fn seed_rows(direct: &Pool<Postgres>, n: i64) {
 
 async fn create_publication(direct: &Pool<Postgres>) {
     direct
-        .execute(
-            format!("CREATE PUBLICATION {TEST_PUB} FOR TABLE {TEST_SCHEMA}.{TEST_TABLE}").as_str(),
-        )
+        .execute(unsafe_sql!(
+            "CREATE PUBLICATION {TEST_PUB} FOR TABLE {TEST_SCHEMA}.{TEST_TABLE}"
+        ))
         .await
         .unwrap();
 }
 
-async fn run_task_command(admin: &Pool<Postgres>, command: &str) -> i64 {
+async fn run_task_command(admin: &Pool<Postgres>, command: impl sqlx::SqlSafeStr + Send) -> i64 {
     admin
         .fetch_one(command)
         .await

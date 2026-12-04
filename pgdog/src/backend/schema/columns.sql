@@ -7,22 +7,25 @@ SELECT
     (c.is_nullable != 'NO')::text AS is_nullable,
     c.data_type::text,
     c.ordinal_position::int,
-    (pk.column_name IS NOT NULL)::text AS is_primary_key
+    (pk.column_name IS NOT NULL)::text AS is_primary_key,
+    (c.is_generated = 'ALWAYS')::text AS is_generated
 FROM
     information_schema.columns c
 LEFT JOIN (
     SELECT
-        kcu.table_schema,
-        kcu.table_name,
-        kcu.column_name
+        n.nspname AS table_schema,
+        cl.relname AS table_name,
+        a.attname AS column_name
     FROM
-        information_schema.table_constraints tc
+        pg_catalog.pg_constraint con
     JOIN
-        information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name
-        AND tc.table_schema = kcu.table_schema
+        pg_catalog.pg_class cl ON cl.oid = con.conrelid
+    JOIN
+        pg_catalog.pg_namespace n ON n.oid = cl.relnamespace
+    JOIN
+        pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ANY (con.conkey)
     WHERE
-        tc.constraint_type = 'PRIMARY KEY'
+        con.contype = 'p'
 ) pk ON c.table_schema = pk.table_schema
     AND c.table_name = pk.table_name
     AND c.column_name = pk.column_name
@@ -41,7 +44,8 @@ SELECT
     (NOT a.attnotnull)::text AS is_nullable,
     pg_catalog.format_type(a.atttypid, a.atttypmod)::text AS data_type,
     a.attnum::int AS ordinal_position,
-    'false'::text AS is_primary_key
+    'false'::text AS is_primary_key,
+    'false'::text AS is_generated
 FROM
     pg_catalog.pg_class cls
 JOIN

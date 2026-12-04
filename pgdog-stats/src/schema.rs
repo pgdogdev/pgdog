@@ -59,6 +59,8 @@ pub struct Column {
     pub data_type: String,
     pub ordinal_position: i32,
     pub is_primary_key: bool,
+    #[serde(default)]
+    pub is_generated: bool,
     pub foreign_keys: Vec<ForeignKey>,
 }
 
