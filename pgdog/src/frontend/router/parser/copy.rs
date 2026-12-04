@@ -6,7 +6,7 @@ use pgdog_config::LookupResult;
 use std::sync::Arc;
 
 use crate::{
-    backend::{Cluster, ShardingSchema},
+    backend::{Cluster, ShardingSchema, schema::StatsRelation},
     frontend::router::{
         CopyRow,
         parser::Shard,
@@ -79,6 +79,17 @@ impl Default for CopyParser {
 impl CopyParser {
     /// Create new copy parser from a COPY statement.
     pub(crate) fn new(stmt: &nodes::CopyStmt, cluster: &Cluster) -> Result<Self, Error> {
+        Self::with_relation(stmt, cluster, None)
+    }
+
+    /// Create new copy parser from a COPY statement and the table's loaded
+    /// schema. Without a column list, Postgres reads every column but the
+    /// generated ones, in table order ([`CopyGetAttnums()`]).
+    pub(crate) fn with_relation(
+        stmt: &nodes::CopyStmt,
+        cluster: &Cluster,
+        relation: Option<&StatsRelation>,
+    ) -> Result<Self, Error> {
         let mut parser = Self {
             is_from: stmt.is_from,
             ..Default::default()
@@ -88,15 +99,35 @@ impl CopyParser {
         let mut null_string = "\\N".to_owned();
 
         if let Some(rel) = stmt.relation() {
-            let columns = stmt
-                .attlist()
-                .iter()
-                .map(|column| {
-                    Column::from(column.as_str().expect("attlist is empty or all strings"))
-                })
-                .collect::<Vec<_>>();
+            let attlist = stmt.attlist();
+            let columns: Vec<_> = if attlist.is_empty() {
+                relation
+                    .into_iter()
+                    .flat_map(|relation| relation.columns().values())
+                    .filter(|column| !column.is_generated)
+                    .map(|column| Column::from(column.column_name.as_str()))
+                    .collect()
+            } else {
+                attlist
+                    .iter()
+                    .map(|column| {
+                        Column::from(column.as_str().expect("attlist is empty or all strings"))
+                    })
+                    .collect()
+            };
 
             let table = Table::from(rel);
+
+            // Without the columns, PgDog can't find the sharding key and would
+            // copy every row to every shard.
+            if stmt.is_from
+                && columns.is_empty()
+                && Tables::new(cluster.sharding_schema())
+                    .sharded(table)
+                    .is_some()
+            {
+                return Err(Error::CopyColumnsUnknown(table.name.to_owned()));
+            }
 
             // The CopyParser is used for replicating
             // data during data-sync. This will ensure all rows
@@ -105,7 +136,7 @@ impl CopyParser {
                 parser.schema_shard = Some(schema.shard().into());
             }
 
-            if let Some(key) = Tables::new(&cluster.sharding_schema()).key(table, &columns) {
+            if let Some(key) = Tables::new(cluster.sharding_schema()).key(table, &columns) {
                 parser.sharded_table = Some(key.table.clone());
                 parser.sharded_column = key.position;
             }
@@ -159,7 +190,7 @@ impl CopyParser {
                 &null_string,
             )))
         };
-        parser.sharding_schema = cluster.sharding_schema();
+        parser.sharding_schema = cluster.sharding_schema().clone();
         parser.lookup_cluster = Some(cluster.clone());
         parser.null_string = null_string;
 
@@ -256,7 +287,7 @@ impl CopyParser {
                         } else if let Some(table) = &self.sharded_table {
                             let key = record
                                 .get(self.sharded_column)
-                                .ok_or(Error::NoShardingColumn)?;
+                                .ok_or_else(|| Error::NoShardingColumn)?;
 
                             if key == self.null_string {
                                 Shard::All
@@ -264,7 +295,7 @@ impl CopyParser {
                                 let translated = Self::translate_key(
                                     self.lookup_cluster
                                         .as_ref()
-                                        .ok_or(Error::NoShardingColumn)?,
+                                        .ok_or_else(|| Error::NoShardingColumn)?,
                                     &self.sharding_schema,
                                     table,
                                     key,
@@ -312,17 +343,18 @@ impl CopyParser {
                         let shard = if let Some(table) = &self.sharded_table {
                             let key = tuple
                                 .get(self.sharded_column)
-                                .ok_or(Error::NoShardingColumn)?;
+                                .ok_or_else(|| Error::NoShardingColumn)?;
                             if let Data::Column(key) = key {
                                 if table.lookup_query.is_some() {
                                     // Binary values are decoded to their text
                                     // form to translate through the lookup.
                                     let value = ShardingValue::new(&key[..], table.data_type);
-                                    let text = value.to_text()?.ok_or(Error::LookupBinaryCopy)?;
+                                    let text =
+                                        value.to_text()?.ok_or_else(|| Error::LookupBinaryCopy)?;
                                     let translated = Self::translate_key(
                                         self.lookup_cluster
                                             .as_ref()
-                                            .ok_or(Error::NoShardingColumn)?,
+                                            .ok_or_else(|| Error::NoShardingColumn)?,
                                         &self.sharding_schema,
                                         table,
                                         &text,
@@ -528,6 +560,53 @@ mod test {
         assert_eq!(sharded[1].shard(), &Shard::Direct(1));
         assert_eq!(sharded[2].message().data(), b"\\.\n");
         assert_eq!(sharded[2].shard(), &Shard::All);
+    }
+
+    #[tokio::test]
+    async fn test_copy_without_column_list_uses_table_columns() {
+        // Rows hold `value` and `id`: COPY skips the generated column.
+        let columns = [("value", false), ("doubled", true), ("id", false)]
+            .into_iter()
+            .map(|(name, is_generated)| {
+                let column = pgdog_stats::Column {
+                    column_name: name.into(),
+                    is_generated,
+                    ..Default::default()
+                };
+                (name.to_owned(), column.into())
+            })
+            .collect();
+        let relation = crate::backend::schema::Relation::test_table("public", "sharded", columns);
+
+        let copy = parse("COPY sharded FROM STDIN");
+        let cluster = Cluster::new_test(&config());
+        let mut copy = CopyParser::with_relation(&copy, &cluster, Some(&relation)).unwrap();
+
+        let rows = copy
+            .shard(&[CopyData::new(b"Alice\t1\nBob\t6\n")])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].shard(), &Shard::Direct(0));
+        assert_eq!(rows[1].shard(), &Shard::Direct(1));
+    }
+
+    #[test]
+    fn test_copy_without_column_list_or_schema_errors() {
+        let copy = parse("COPY sharded FROM STDIN");
+        let result = CopyParser::new(&copy, &Cluster::new_test(&config()));
+        assert!(matches!(result, Err(Error::CopyColumnsUnknown(table)) if table == "sharded"));
+    }
+
+    #[test]
+    fn test_copy_without_column_list_into_unsharded_table_is_allowed() {
+        for query in ["COPY sharded TO STDOUT", "COPY sharded_omni FROM STDIN"] {
+            let copy = parse(query);
+            assert!(
+                CopyParser::new(&copy, &Cluster::new_test(&config())).is_ok(),
+                "{query}"
+            );
+        }
     }
 
     #[tokio::test]
