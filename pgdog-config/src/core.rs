@@ -31,9 +31,11 @@ use super::vault::Vault;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigAndUsers {
-    /// parsed pgdog.toml or default [Config]
+    /// parsed pgdog.toml or default
+    #[serde(default)]
     pub config: Config,
-    /// parsed users.toml or default [Users]
+    /// parsed users.toml or default
+    #[serde(default)]
     pub users: Users,
     /// Path to pgdog.toml.
     #[serde(default = "ConfigAndUsers::default_config_path")]
