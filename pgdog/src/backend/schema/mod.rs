@@ -148,19 +148,17 @@ impl Schema {
         );
 
         for table in tables {
-            for column in table.columns().iter().filter(|column| {
-                column.1.is_primary_key // Only primary keys.
-                    && matches!(column.1.data_type.as_str(), "bigint" | "int8") // Only BIGINT.
-                // Only the ones that rely on a sequence.
+            for column in table.columns().values().filter(|column| {
+                column.is_primary_key && column.is_bigint() && column.has_sequence_default()
             }) {
                 info!(
                     "[schema] creating sharded sequence for \"{}\".\"{}\".\"{}\"",
-                    column.1.table_schema, column.1.table_name, column.1.column_name,
+                    column.table_schema, column.table_name, column.column_name,
                 );
 
                 let query = format!(
                     "SELECT pgdog.install_sharded_sequence('{}', '{}', '{}')",
-                    column.1.table_schema, column.1.table_name, column.1.column_name,
+                    column.table_schema, column.table_name, column.column_name,
                 );
 
                 server.execute_checked(&query).await?;
@@ -598,6 +596,26 @@ mod test {
                 default.first(),
             );
         }
+
+        let defaults = server
+            .fetch_all::<String>(
+                "SELECT COALESCE(column_default, '') FROM information_schema.columns
+                 WHERE table_schema = 'pgdog_schema_test' AND table_name = 'compound_identity_pk'
+                 ORDER BY ordinal_position",
+            )
+            .await
+            .expect("load defaults for the composite key");
+        assert_eq!(
+            defaults.first().map(String::as_str),
+            Some(""),
+            "tenant_id should have no default",
+        );
+        assert!(
+            defaults
+                .get(1)
+                .is_some_and(|default| default.starts_with("pgdog.next_id_seq(")),
+            "expected a sharded sequence default for id, got {defaults:?}",
+        );
     }
 
     #[tokio::test]
