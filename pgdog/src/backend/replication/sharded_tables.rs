@@ -262,10 +262,8 @@ impl ShardedTables {
             return None;
         }
 
-        if let Some(table) = self.get_table(column)
-            && table.name.is_some()
-        {
-            return Some(table);
+        if column.table.is_some() {
+            return self.get_table(column);
         }
 
         // Column-only config: user explicitly wants any table with this column to be sharded
