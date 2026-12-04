@@ -258,7 +258,6 @@ async fn post_data_validation_off_does_not_validate() -> TestResult {
             let task = fixture.start(CutoverMode::Manual);
             let id = task.id();
             wait_for_replication_status(id, ReplicationStatus::Replicating).await?;
-            tokio::time::sleep(Duration::from_secs(2)).await;
             assert_eq!(validation_tasks(id), Vec::<TaskProgress>::new());
 
             let outcome = stop(task).await?;
@@ -335,7 +334,6 @@ async fn post_data_validation_after_cutover_keeps_replicating() -> TestResult {
 
             assert!(ReplicationTask::trigger_cutover(Some(id)));
             wait_for_replication_status(id, ReplicationStatus::Replicating).await?;
-            tokio::time::sleep(Duration::from_secs(2)).await;
             let validations = validation_tasks(id);
             assert_eq!(
                 validations.len(),
@@ -371,7 +369,22 @@ async fn post_data_validation_during_replication_gates_cutover() -> TestResult {
             let task = fixture.start(CutoverMode::Auto);
             let id = task.id();
             wait_for_validation(id, |validations| !validations.is_empty()).await?;
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let waiting: Vec<i64> = lock
+                        .fetch_all(format!(
+                            "SELECT count(*) FROM pg_locks \
+                             WHERE NOT granted AND relation = '{}.children'::regclass",
+                            fixture.schema
+                        ))
+                        .await?;
+                    if waiting.first() > Some(&0) {
+                        return Ok::<_, Box<dyn std::error::Error>>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
             let validations = validation_tasks(id);
             assert!(
                 validations.iter().all(|progress| !progress.is_terminal()),

@@ -1,13 +1,11 @@
 //! Pool tests.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use pgdog_config::ServerAuth;
 use tokio::spawn;
+use tokio::task::{JoinSet, yield_now};
 use tokio::time::{sleep, timeout};
-use tokio_util::task::TaskTracker;
 
 use crate::backend::ConnectReason;
 use crate::backend::pool::token_cache::TokenCache;
@@ -159,7 +157,6 @@ async fn test_pause() {
         min: 1,
         ..Config::default()
     });
-    let tracker = TaskTracker::new();
 
     let hold = pool.get(&Request::default()).await.unwrap();
     pool.get(&Request::default())
@@ -177,16 +174,17 @@ async fn test_pause() {
 
     // Spin up a bunch of clients and make them wait for
     // a connection while the pool is paused.
+    let mut waiters = JoinSet::new();
     for _ in 0..clients {
         let pool = pool.clone();
-        tracker.spawn(async move {
-            let _conn = pool.get(&Request::default()).await.unwrap();
-        });
+        waiters.spawn(async move { pool.get(&Request::default()).await.map(drop) });
     }
+    yield_now().await;
 
     pool.resume();
-    tracker.close();
-    tracker.wait().await;
+    while let Some(result) = waiters.join_next().await {
+        assert_eq!(result.unwrap(), Ok(()));
+    }
 
     assert!(pool.get(&Request::default()).await.is_ok());
 
@@ -194,27 +192,17 @@ async fn test_pause() {
     // Makes sure they get woken up and kicked out of
     // the pool.
     pool.pause();
-    let tracker = TaskTracker::new();
-    let didnt_work = Arc::new(AtomicBool::new(false));
+    let mut waiters = JoinSet::new();
     for _ in 0..clients {
-        let didnt_work = didnt_work.clone();
         let pool = pool.clone();
-        tracker.spawn(async move {
-            if !pool
-                .get(&Request::default())
-                .await
-                .is_err_and(|err| err == Error::Offline)
-            {
-                didnt_work.store(true, Ordering::Relaxed);
-            }
-        });
+        waiters.spawn(async move { pool.get(&Request::default()).await.map(drop) });
     }
 
     sleep(Duration::from_millis(100)).await;
     pool.shutdown();
-    tracker.close();
-    tracker.wait().await;
-    assert!(!didnt_work.load(Ordering::Relaxed));
+    while let Some(result) = waiters.join_next().await {
+        assert_eq!(result.unwrap(), Err(Error::Offline));
+    }
 }
 
 #[tokio::test]
