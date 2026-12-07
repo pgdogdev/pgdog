@@ -38,10 +38,6 @@ jobs:
             prefix: clippy-v1
             shared: clippy
             run: cargo clippy --all-targets
-          - name: plugin-unit
-            prefix: plugin-unit-v2
-            shared: plugin-unit
-            run: cargo nextest run -E 'package(pgdog-example-plugin)' --no-run
           - name: build
             prefix: build-cov-debug-v2
             shared: build

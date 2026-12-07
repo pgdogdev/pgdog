@@ -765,19 +765,19 @@ async fn source_slots(
     Ok(slots)
 }
 
-async fn wait_for_temporary_source_slot(
+async fn wait_for_lock_waiter(
     server: &mut Server,
+    table: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let slots: Vec<String> = server
-                .fetch_all(
-                    "SELECT slot_name FROM pg_replication_slots \
-                     WHERE temporary AND left(slot_name, 8) = '__pgdog_'"
-                        .to_string(),
-                )
+            let waiting: Vec<i64> = server
+                .fetch_all(format!(
+                    "SELECT count(*) FROM pg_locks \
+                     WHERE NOT granted AND relation = '{table}'::regclass"
+                ))
                 .await?;
-            if !slots.is_empty() {
+            if waiting.first() > Some(&0) {
                 return Ok::<_, Box<dyn std::error::Error>>(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -870,25 +870,30 @@ async fn copy_data_cancelled_during_copy_removes_its_slots()
     let mut admin = test_server().await;
     let result = async {
         setup_replication_test(&mut admin, schema, destination).await?;
-        let (mut server, _dest_server) = create_tables(schema, destination, 200_000).await?;
+        let (mut server, mut dest_server) = create_tables(schema, destination, 10).await?;
+        dest_server
+            .execute_checked(format!("BEGIN; LOCK TABLE {schema}.main IN SHARE MODE"))
+            .await?;
 
         let (task, _state) = copy_data_task(schema, destination).await?;
         let id = task.id();
 
-        wait_for_reshard_status(id, ReshardStatus::SyncingData).await?;
-        wait_for_temporary_source_slot(&mut server).await?;
+        wait_for_lock_waiter(&mut dest_server, &format!("{schema}.main")).await?;
+        let slots = source_slots(&mut server, schema).await?;
 
         tasks_storage().cancel_task(id);
         let outcome = tokio::time::timeout(Duration::from_secs(90), task).await?;
+        dest_server.execute_checked("COMMIT").await?;
         let leftover = source_slots(&mut server, schema).await?;
 
-        Ok::<_, Box<dyn std::error::Error>>((outcome, leftover))
+        Ok::<_, Box<dyn std::error::Error>>((slots, outcome, leftover))
     }
     .await;
 
     cleanup_replication_test(&mut admin, &original_config, [schema, destination]).await?;
 
-    let (outcome, leftover) = result?;
+    let (slots, outcome, leftover) = result?;
+    assert!(!slots.is_empty(), "the copy must run with its slots");
     assert!(
         outcome.is_err(),
         "a cancelled copy must not report success: {outcome:?}"
