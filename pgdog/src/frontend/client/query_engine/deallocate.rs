@@ -19,6 +19,18 @@ impl QueryEngine {
             return Ok(());
         }
 
+        // Drivers parse and describe a statement before running it.
+        // Only the request that executes it releases anything.
+        if !client_request.runs_statement() {
+            return self
+                .fake_command_response(
+                    context,
+                    &client_request.messages,
+                    &FakeResponse::command("DEALLOCATE"),
+                )
+                .await;
+        }
+
         let response = match target {
             DeallocateTarget::Statement(name) => {
                 match context.prepared_statements.deallocate(name) {

@@ -167,3 +167,68 @@ async fn test_deallocate_forwards_server_prepare() {
     assert_eq!(error.code, "26000");
     assert_eq!(simple_command(&mut client, "ROLLBACK").await, "ROLLBACK");
 }
+
+/// Read one response up to ReadyForQuery, returning message codes and the error, if any.
+async fn read_codes(client: &mut TestClient) -> (Vec<char>, Option<ErrorResponse>) {
+    let mut codes = vec![];
+    let mut error = None;
+    loop {
+        let message = client.read().await;
+        codes.push(message.code());
+        match message.code() {
+            'E' => error = Some(ErrorResponse::try_from(message).unwrap()),
+            'Z' => return (codes, error),
+            _ => (),
+        }
+    }
+}
+
+/// Postgrex sends a query in two requests: Parse + Describe + Sync,
+/// then Bind + Execute + Close + Sync.
+async fn postgrex_query(
+    client: &mut TestClient,
+    query: &str,
+    statements_after_describe: usize,
+) -> (Vec<char>, Option<ErrorResponse>) {
+    client.send(Parse::new_anonymous(query)).await;
+    client.send(Describe::new_statement("")).await;
+    client.send(Sync).await;
+    client.try_process().await.unwrap();
+    let (codes, error) = read_codes(client).await;
+    assert_eq!(codes, ['1', 't', 'n', 'Z']);
+    assert!(error.is_none());
+    // Describing DEALLOCATE doesn't release anything.
+    assert_eq!(
+        client.client().prepared_statements.num_statements(),
+        statements_after_describe
+    );
+
+    client.send(Bind::new_statement("")).await;
+    client.send(Execute::new()).await;
+    client.send(Close::named("")).await;
+    client.send(Sync).await;
+    client.try_process().await.unwrap();
+    read_codes(client).await
+}
+
+#[tokio::test]
+async fn test_deallocate_postgrex_flow() {
+    for full in [false, true] {
+        let mut client = new_client().await;
+        if full {
+            client = client.with_full_prepared_statements();
+        }
+        prepare(&mut client, "stmt", "SELECT $1::bigint").await;
+
+        let (codes, error) = postgrex_query(&mut client, "DEALLOCATE stmt", 1).await;
+        assert_eq!(codes, ['2', 'C', '3', 'Z'], "full: {full}");
+        assert!(error.is_none());
+        assert_eq!(client.client().prepared_statements.num_statements(), 0);
+
+        // Released: PgDog (full) or the server (extended) reports 26000,
+        // in place of the Execute result.
+        let (codes, error) = postgrex_query(&mut client, "DEALLOCATE stmt", 0).await;
+        assert_eq!(codes, ['2', 'E', 'Z'], "full: {full}");
+        assert_eq!(error.unwrap().code, "26000");
+    }
+}
