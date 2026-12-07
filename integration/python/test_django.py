@@ -9,10 +9,10 @@ import threading
 import time
 
 import django
-import psycopg
 import pytest
 from django.conf import settings
 from django.db import connections, models, transaction
+from globals import admin, no_out_of_sync
 
 ROWS = 2000
 CLIENTS = 6
@@ -69,11 +69,9 @@ def items():
     # The xfail test leaves WITH HOLD cursors open on whichever server
     # connections its FETCH missed. Replace those connections so later tests
     # start clean.
-    with psycopg.connect(
-        "dbname=admin user=admin password=pgdog host=127.0.0.1 port=6432",
-        autocommit=True,
-    ) as conn:
-        conn.execute("RECONNECT")
+    adm = admin()
+    adm.cursor().execute("RECONNECT")
+    adm.close()
 
 
 def count_rows(using="default"):
@@ -115,18 +113,21 @@ def test_iterator_inside_transaction():
     results, errors = run_clients(work)
     assert errors == []
     assert results == [ROWS] * CLIENTS
+    no_out_of_sync()
 
 
 def test_iterator_session_mode_user():
     results, errors = run_clients(lambda: count_rows("session"))
     assert errors == []
     assert results == [ROWS] * CLIENTS
+    no_out_of_sync()
 
 
 def test_iterator_client_side_cursors():
     results, errors = run_clients(lambda: count_rows("client_side"))
     assert errors == []
     assert results == [ROWS] * CLIENTS
+    no_out_of_sync()
 
 
 @pytest.mark.xfail(
