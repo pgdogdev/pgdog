@@ -106,17 +106,23 @@ impl LsnStats {
 }
 
 impl LsnStats {
-    fn from_row(value: DataRow, aurora: bool) -> Self {
-        StatsLsnStats {
-            replica: value.get(0, Format::Text).unwrap_or_default(),
-            lsn: value.get(1, Format::Text).unwrap_or_default(),
-            offset_bytes: value.get(2, Format::Text).unwrap_or_default(),
+    /// Decode an LSN query row. Returns `None` if the replica, LSN, offset or
+    /// timeline column is missing or malformed, or if the stats are not valid.
+    /// The timestamp falls back to its default because its text form depends
+    /// on the server's `DateStyle` and time zone, and must not block writer
+    /// detection.
+    fn from_row(value: DataRow, aurora: bool) -> Option<Self> {
+        let stats: Self = StatsLsnStats {
+            replica: value.get(0, Format::Text)?,
+            lsn: value.get(1, Format::Text)?,
+            offset_bytes: value.get(2, Format::Text)?,
             timestamp: value.get(3, Format::Text).unwrap_or_default(),
             fetched: SystemTime::now(),
             aurora,
-            timeline: value.get(4, Format::Text).unwrap_or_default(),
+            timeline: value.get(4, Format::Text)?,
         }
-        .into()
+        .into();
+        stats.valid().then_some(stats)
     }
 }
 
@@ -156,16 +162,29 @@ impl LsnMonitor {
     async fn detect_aurora(&self, conn: &mut Server) -> Option<bool> {
         match safe_timeout(
             self.pool.config().lsn_check_timeout,
-            conn.fetch_all::<bool>(AURORA_DETECTION_QUERY),
+            conn.fetch_all::<DataRow>(AURORA_DETECTION_QUERY),
         )
         .await
         {
             Ok(Ok(rows)) => {
-                let is_aurora = rows[0]; // SAFETY: Aurora detection query will return one row and one column.
-                if is_aurora {
-                    debug!("aurora detected [{}]", self.pool.addr());
+                let row_count = rows.len();
+                let is_aurora = if row_count == 1 {
+                    rows.into_iter()
+                        .next()
+                        .and_then(|row| row.get::<bool>(0, Format::Text))
+                } else {
+                    None
+                };
+                match is_aurora {
+                    Some(true) => debug!("aurora detected [{}]", self.pool.addr()),
+                    Some(false) => {}
+                    None => error!(
+                        "lsn monitor aurora detection returned unexpected result ({} rows) [{}]",
+                        row_count,
+                        self.pool.addr()
+                    ),
                 }
-                Some(is_aurora)
+                is_aurora
             }
             Ok(Err(err)) => {
                 error!(
@@ -235,6 +254,7 @@ impl LsnMonitor {
             Err(Error::Offline) => return Err(Error::Offline),
             Err(err) => {
                 error!("lsn monitor checkout error: {} [{}]", err, self.pool.addr());
+                self.invalidate_if_auto();
                 return Err(err);
             }
         };
@@ -245,24 +265,39 @@ impl LsnMonitor {
 
         // Aurora detection failed, try again next iteration.
         let Some(aurora) = aurora_detected else {
+            self.invalidate_if_auto();
             return Ok(None);
         };
 
         let query = if aurora { AURORA_LSN_QUERY } else { LSN_QUERY };
 
-        if let Some(row) = self.run_query(&mut conn, query).await {
-            drop(conn);
-            let stats = LsnStats::from_row(row, aurora);
-            let previous = self.pool.set_lsn_stats(stats);
-            // Notify that the role changed and the shard monitor
-            // should immediately resynchronize.
-            if stats.replica != previous.replica {
-                self.pool.inner().lsn_role_change.notify_one();
+        match self.run_query(&mut conn, query).await {
+            Some(row) => {
+                drop(conn);
+                match LsnStats::from_row(row, aurora) {
+                    Some(stats) => {
+                        self.pool.set_lsn_stats(stats);
+                        trace!("lsn monitor stats updated [{}]", self.pool.addr());
+                    }
+                    None => {
+                        error!("lsn monitor malformed row [{}]", self.pool.addr());
+                        self.invalidate_if_auto();
+                    }
+                }
             }
-            trace!("lsn monitor stats updated [{}]", self.pool.addr());
+            None => self.invalidate_if_auto(),
         }
 
         Ok(aurora_detected)
+    }
+
+    /// Stale writer stats must not keep routing writes to a server whose
+    /// role can no longer be confirmed, while preserving standby LSN samples
+    /// for replica lag tracking.
+    fn invalidate_if_auto(&self) {
+        if self.pool.config().role_detection {
+            self.pool.revoke_writer_evidence();
+        }
     }
 
     async fn get_connection(&self) -> Result<LsnConnection, Error> {
@@ -320,9 +355,70 @@ mod test {
         row.add("18446744073709551615");
         row.add("2026-07-01 13:33:10.000000+00");
         row.add(1i64);
-        let stats = LsnStats::from_row(row, false);
+        let stats = LsnStats::from_row(row, false).expect("row should decode");
         assert_eq!(stats.lsn.lsn, u64::MAX);
         assert_eq!(stats.offset_bytes, u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn test_writer_evidence_cleared_on_failed_observation() {
+        let pool = Pool::new(&PoolConfig {
+            address: Address::new_test(),
+            config: Config {
+                role_detection: true,
+                ..Config::default()
+            },
+        });
+        let role_changed = || {
+            timeout(
+                Duration::from_millis(100),
+                pool.inner().lsn_role_change.notified(),
+            )
+        };
+        let stats = |replica| -> LsnStats {
+            StatsLsnStats {
+                replica,
+                lsn: Lsn::from_u64(42),
+                offset_bytes: 42,
+                timestamp: TimestampTz::default(),
+                fetched: SystemTime::now(),
+                aurora: false,
+                timeline: 1,
+            }
+            .into()
+        };
+        let lsn = pool.subscribe_lsn();
+
+        // A malformed row (bad boolean, missing columns) is not an observation.
+        let mut row = DataRow::new();
+        row.add("not a bool");
+        row.add("0/2A");
+        assert!(LsnStats::from_row(row, false).is_none());
+
+        for revoke in [false, true] {
+            pool.set_lsn_stats(stats(false));
+            assert!(pool.lsn_stats().valid());
+            assert_eq!(*lsn.borrow(), 42);
+            assert!(role_changed().await.is_ok());
+
+            if revoke {
+                assert!(pool.revoke_writer_evidence());
+            } else {
+                pool.invalidate_lsn_stats();
+            }
+            assert!(!pool.lsn_stats().valid());
+            assert_eq!(*lsn.borrow(), 0);
+            assert!(role_changed().await.is_ok(), "clearing should notify");
+        }
+
+        // A published standby observation is kept.
+        pool.set_lsn_stats(stats(true));
+        assert!(role_changed().await.is_ok());
+        assert!(!pool.revoke_writer_evidence());
+        assert!(pool.lsn_stats().valid());
+        assert!(pool.lsn_stats().replica);
+        assert_eq!(*lsn.borrow(), 42);
+        assert!(role_changed().await.is_err());
     }
 
     // A launched pool against the local Postgres. The default `lsn_check_delay`
