@@ -5,17 +5,17 @@ reach the server connection that ran DECLARE.
 See https://github.com/pgdogdev/pgdog/issues/1889
 """
 
-import threading
-import time
+from itertools import islice
 
 import django
+import psycopg
 import pytest
 from django.conf import settings
 from django.db import connections, models, transaction
 from globals import admin, no_out_of_sync
 
 ROWS = 2000
-CLIENTS = 6
+CHUNK = 100
 
 BASE = {
     "ENGINE": "django.db.backends.postgresql",
@@ -30,7 +30,9 @@ if not settings.configured:
     settings.configure(
         DATABASES={
             "default": BASE,
+            "other": {**BASE},
             "session": {**BASE, "USER": "pgdog_session"},
+            "session_other": {**BASE, "USER": "pgdog_session"},
             "client_side": {**BASE, "DISABLE_SERVER_SIDE_CURSORS": True},
         },
         INSTALLED_APPS=[],
@@ -74,68 +76,41 @@ def items():
     adm.close()
 
 
-def count_rows(using="default"):
-    count = 0
-    for _ in Item.objects.using(using).iterator(chunk_size=100):
-        count += 1
-        if count % 100 == 0:
-            time.sleep(0.01)  # let other clients run between FETCH calls
+def read_with_other_client(using, other):
+    """Read all rows with iterator(). Between the first and the second FETCH,
+    the `other` client holds a server connection in a transaction. The pool
+    reuses the most recent idle connection, so `other` gets the connection
+    that ran DECLARE if `using` released it.
+    """
+    rows = Item.objects.using(using).iterator(chunk_size=CHUNK)
+    count = sum(1 for _ in islice(rows, CHUNK))
+    with transaction.atomic(using=other):
+        Item.objects.using(other).filter(pk=0).update(value="")
+        count += sum(1 for _ in rows)
     return count
 
 
-def run_clients(work):
-    """Run `work` in CLIENTS threads at once. Returns (results, errors)."""
-    results, errors = [], []
-    start = threading.Barrier(CLIENTS)
-
-    def client():
-        try:
-            start.wait(timeout=10)
-            results.append(work())
-        except Exception as error:
-            errors.append(error)
-        finally:
-            connections.close_all()
-
-    threads = [threading.Thread(target=client) for _ in range(CLIENTS)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=60)
-    return results, errors
-
-
 def test_iterator_inside_transaction():
-    def work():
-        with transaction.atomic():
-            return count_rows()
-
-    results, errors = run_clients(work)
-    assert errors == []
-    assert results == [ROWS] * CLIENTS
+    with transaction.atomic():
+        assert read_with_other_client("default", "other") == ROWS
     no_out_of_sync()
 
 
 def test_iterator_session_mode_user():
-    results, errors = run_clients(lambda: count_rows("session"))
-    assert errors == []
-    assert results == [ROWS] * CLIENTS
+    assert read_with_other_client("session", "session_other") == ROWS
     no_out_of_sync()
 
 
 def test_iterator_client_side_cursors():
-    results, errors = run_clients(lambda: count_rows("client_side"))
-    assert errors == []
-    assert results == [ROWS] * CLIENTS
+    assert read_with_other_client("client_side", "other") == ROWS
     no_out_of_sync()
 
 
 @pytest.mark.xfail(
     reason="WITH HOLD cursors are not pinned to one server connection yet: "
     "https://github.com/pgdogdev/pgdog/issues/1889",
-    strict=False,
+    raises=psycopg.errors.InvalidCursorName,
+    strict=True,
 )
 def test_iterator_autocommit_with_hold():
-    results, errors = run_clients(count_rows)
-    assert errors == []
-    assert results == [ROWS] * CLIENTS
+    assert read_with_other_client("default", "other") == ROWS
