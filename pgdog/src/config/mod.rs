@@ -49,13 +49,13 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use once_cell::sync::Lazy;
 
-#[cfg(not(test))]
-static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> =
-    Lazy::new(|| ArcSwap::from_pointee(ConfigAndUsers::default()));
-
-#[cfg(test)]
-static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> =
-    Lazy::new(|| ArcSwap::from_pointee(ConfigAndUsers::new_test()));
+static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> = Lazy::new(|| {
+    #[cfg(not(test))]
+    let config = ConfigAndUsers::default();
+    #[cfg(test)]
+    let config = ConfigAndUsers::new_test();
+    ArcSwap::from_pointee(config)
+});
 
 static LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
@@ -246,7 +246,6 @@ pub(crate) fn overrides(overrides: Overrides) {
 }
 
 // Test helper functions
-
 #[cfg(test)]
 pub(crate) fn load_test() {
     load_test_with_pooler_mode(PoolerMode::Transaction)

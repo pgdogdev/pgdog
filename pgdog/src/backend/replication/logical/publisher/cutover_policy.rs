@@ -14,6 +14,8 @@ pub(crate) struct CutoverConfig {
     /// Check when replication_lag becomes less than this value
     /// to stop the traffic on source.
     pub(crate) traffic_stop_threshold: u64,
+    /// How often to compare replication_lag with traffic_stop_threshold.
+    pub(crate) traffic_stop_check_interval: Duration,
     /// Start the cutover if replication_lag is less than this value
     pub(crate) replication_lag_threshold: u64,
     /// Start the cutover if last_transaction was more than this value time ago
@@ -28,6 +30,9 @@ impl From<&ConfigAndUsers> for CutoverConfig {
         let general = &config.config.general;
         Self {
             traffic_stop_threshold: general.cutover_traffic_stop_threshold,
+            traffic_stop_check_interval: Duration::from_millis(
+                config.config.resharding.cutover_traffic_stop_check_interval,
+            ),
             replication_lag_threshold: general.cutover_replication_lag_threshold,
             last_transaction_delay: Duration::from_millis(general.cutover_last_transaction_delay),
             timeout: Duration::from_millis(general.cutover_timeout),
@@ -72,7 +77,7 @@ impl CutoverPolicy {
             format_bytes(traffic_stop)
         );
 
-        let mut check = safe_interval(Duration::from_secs(1));
+        let mut check = safe_interval(self.config.traffic_stop_check_interval);
 
         loop {
             check.tick().await;
@@ -197,6 +202,7 @@ mod tests {
     fn cutover_config() -> CutoverConfig {
         CutoverConfig {
             traffic_stop_threshold: 1000,
+            traffic_stop_check_interval: Duration::from_secs(1),
             replication_lag_threshold: 100,
             last_transaction_delay: Duration::from_millis(500),
             timeout: Duration::from_secs(10),

@@ -63,6 +63,18 @@ pub struct Resharding {
     #[serde(default = "Resharding::retry_delay")]
     pub retry_delay: u64,
 
+    /// How often, in milliseconds, a cutover compares the replication lag
+    /// with `cutover_traffic_stop_threshold`.
+    /// _Default:_ `1000` (1 second)
+    #[serde(default = "Resharding::cutover_traffic_stop_check_interval")]
+    pub cutover_traffic_stop_check_interval: u64,
+
+    /// How often, in milliseconds, replication updates its task status
+    /// with the current progress and lag.
+    /// _Default:_ `1000` (1 second)
+    #[serde(default = "Resharding::replication_status_interval")]
+    pub replication_status_interval: u64,
+
     /// TCP settings of all resharding connections: copy, replication and the
     /// resharding state.
     /// Fields not set here take these defaults:
@@ -93,6 +105,14 @@ impl Resharding {
         1_000
     }
 
+    fn cutover_traffic_stop_check_interval() -> u64 {
+        1_000
+    }
+
+    fn replication_status_interval() -> u64 {
+        1_000
+    }
+
     pub fn tcp(&self) -> Tcp {
         self.tcp.clone().with_defaults(Tcp {
             time: Some(60_000),
@@ -113,6 +133,8 @@ impl Default for Resharding {
             replication_slot_drop_timeout: Self::replication_slot_drop_timeout(),
             retry_max_attempts: Self::retry_max_attempts(),
             retry_delay: Self::retry_delay(),
+            cutover_traffic_stop_check_interval: Self::cutover_traffic_stop_check_interval(),
+            replication_status_interval: Self::replication_status_interval(),
             tcp: Tcp::default(),
         }
     }
@@ -124,6 +146,8 @@ impl Resharding {
         Self {
             state_heartbeat_interval: 500,
             retry_delay: 50,
+            cutover_traffic_stop_check_interval: 50,
+            replication_status_interval: 50,
             ..Self::default()
         }
     }

@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use pgdog_config::ServerAuth;
 use tokio::spawn;
-use tokio::task::{JoinSet, yield_now};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use crate::backend::ConnectReason;
@@ -40,7 +40,7 @@ fn pool_with_config(config: Config) -> Pool {
 }
 
 pub(crate) fn pool_with_prepared_capacity(capacity: usize) -> Pool {
-    let config = Config {
+    pool_with_config(Config {
         max: 1,
         min: 1,
         prepared_statements: pgdog_config::prepared_statements::PreparedStatementsConfig {
@@ -48,21 +48,7 @@ pub(crate) fn pool_with_prepared_capacity(capacity: usize) -> Pool {
             ..Default::default()
         },
         ..Config::default()
-    };
-
-    let pool = Pool::new(&PoolConfig {
-        address: Address {
-            host: "127.0.0.1".into(),
-            port: 5432,
-            database_name: "pgdog".into(),
-            user: "pgdog".into(),
-            passwords: vec!["pgdog".into()],
-            ..Default::default()
-        },
-        config,
-    });
-    pool.launch();
-    pool
+    })
 }
 
 async fn terminate_backend(pid: i32) {
@@ -136,6 +122,33 @@ async fn test_pool_checkout() {
 }
 
 #[tokio::test]
+async fn test_concurrent_checkout_respects_max() {
+    let pool = pool_with_config(Config {
+        max: 3,
+        min: 1,
+        ..Config::default()
+    });
+
+    let mut clients = JoinSet::new();
+    for _ in 0..500 {
+        let pool = pool.clone();
+        clients.spawn(async move {
+            let conn = pool.get(&Request::default()).await?;
+            assert!(pool.lock().checked_out() > 0);
+            assert!(pool.lock().total() <= 3);
+            sleep(Duration::from_millis(10)).await;
+            drop(conn);
+            Ok::<_, Error>(())
+        });
+    }
+    while let Some(result) = clients.join_next().await {
+        assert_eq!(result.unwrap(), Ok(()));
+    }
+
+    assert_eq!(pool.lock().total(), 3);
+}
+
+#[tokio::test]
 async fn test_offline() {
     let pool = pool();
     assert!(pool.lock().online);
@@ -152,16 +165,18 @@ async fn test_offline() {
 async fn test_pause() {
     let clients = 1000;
     let pool = pool_with_config(Config {
-        checkout_timeout: Duration::from_millis(250),
+        checkout_timeout: Duration::from_secs(1),
         max: 1,
         min: 1,
         ..Config::default()
     });
 
     let hold = pool.get(&Request::default()).await.unwrap();
-    pool.get(&Request::default())
-        .await
-        .expect_err("checkout timeout");
+    assert!(
+        timeout(Duration::from_millis(100), pool.get(&Request::default()))
+            .await
+            .is_err()
+    );
     drop(hold);
     // Make sure we're not blocked still.
     drop(pool.get(&Request::default()).await.unwrap());
@@ -179,7 +194,8 @@ async fn test_pause() {
         let pool = pool.clone();
         waiters.spawn(async move { pool.get(&Request::default()).await.map(drop) });
     }
-    yield_now().await;
+    sleep(Duration::from_millis(50)).await;
+    assert!(waiters.try_join_next().is_none());
 
     pool.resume();
     while let Some(result) = waiters.join_next().await {

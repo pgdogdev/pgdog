@@ -1,3 +1,5 @@
+#![allow(clippy::large_futures)]
+
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -41,12 +43,10 @@ async fn setup_replication_test(
     schema: &str,
     destination: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut test_config = ConfigAndUsers::default();
+    let mut test_config = ConfigAndUsers::new_test();
     test_config.config.replication.pg_dump_path = config().config.replication.pg_dump_path.clone();
     for database in [schema, destination] {
-        admin
-            .execute_checked(format!("CREATE DATABASE {database} TEMPLATE template0"))
-            .await?;
+        reset_test_database(admin, database).await?;
         test_config.config.databases.push(Database {
             name: database.into(),
             host: "127.0.0.1".into(),
@@ -216,55 +216,100 @@ async fn create_tables(
     Ok((source_server, dest_server))
 }
 
+async fn reset_test_database(
+    admin: &mut Server,
+    database: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match admin
+        .execute_checked(format!("CREATE DATABASE {database} TEMPLATE template0"))
+        .await
+    {
+        Ok(_) => return Ok(()),
+        Err(BackendError::ExecutionError(error)) if error.code == "42P04" => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    admin
+        .fetch_all::<String>(format!(
+            "SELECT pg_terminate_backend(pid)::text FROM pg_stat_activity \
+             WHERE datname = '{database}' AND pid <> pg_backend_pid()"
+        ))
+        .await?;
+    drop_test_slots(admin, database).await?;
+
+    let mut server = Server::connect(
+        &Address {
+            database_name: database.into(),
+            ..Address::new_test()
+        },
+        ServerOptions::default(),
+        ConnectReason::Resharding,
+        Default::default(),
+    )
+    .await?;
+    server
+        .execute_checked(
+            "DO $$ DECLARE item record; BEGIN \
+             FOR item IN SELECT pubname FROM pg_publication LOOP \
+             EXECUTE format('DROP PUBLICATION %I', item.pubname); END LOOP; \
+             FOR item IN SELECT nspname FROM pg_namespace \
+             WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' LOOP \
+             EXECUTE format('DROP SCHEMA %I CASCADE', item.nspname); END LOOP; \
+             END $$; \
+             CREATE SCHEMA public",
+        )
+        .await?;
+    Ok(())
+}
+
+async fn drop_test_slots(
+    admin: &mut Server,
+    database: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let slots: Vec<String> = admin
+        .fetch_all(format!(
+            "SELECT slot_name::text FROM pg_replication_slots WHERE database = '{database}'"
+        ))
+        .await?;
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let mut server = Server::connect(
+        &Address {
+            database_name: database.into(),
+            ..Address::new_test()
+        },
+        ServerOptions::new_replication(),
+        ConnectReason::Resharding,
+        Default::default(),
+    )
+    .await?;
+    for slot in slots {
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            server.execute_checked(format!("DROP_REPLICATION_SLOT {slot} WAIT")),
+        )
+        .await?
+        {
+            Ok(_) => {}
+            Err(BackendError::ExecutionError(error)) if error.code == "42704" => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 async fn cleanup_replication_test(
     admin: &mut Server,
     original_config: &ConfigAndUsers,
     test_databases: [&str; 2],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cleanup = Box::pin(async {
-        for database in test_databases {
-            let slots: Vec<String> = admin
-                .fetch_all(format!(
-                    "SELECT slot_name FROM pg_replication_slots WHERE database = '{database}'"
-                ))
-                .await?;
-            if slots.is_empty() {
-                continue;
-            }
-            let mut server = Server::connect(
-                &Address {
-                    database_name: database.into(),
-                    ..Address::new_test()
-                },
-                ServerOptions::new_replication(),
-                ConnectReason::Resharding,
-                Default::default(),
-            )
-            .await?;
-            for slot in slots {
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    server.execute_checked(format!("DROP_REPLICATION_SLOT {slot} WAIT")),
-                )
-                .await?
-                {
-                    Ok(_) => {}
-                    Err(BackendError::ExecutionError(error)) if error.code == "42704" => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        Ok::<_, Box<dyn std::error::Error>>(())
-    })
-    .await;
     set(original_config.clone())?;
     databases::reload_from_existing()?;
     for database in test_databases {
-        admin
-            .execute_checked(format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
-            .await?;
+        reset_test_database(admin, database).await?;
     }
-    cleanup
+    Ok(())
 }
 
 #[tokio::test]

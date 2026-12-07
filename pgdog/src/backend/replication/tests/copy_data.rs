@@ -14,9 +14,12 @@ async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()
         set(parallel)?;
         databases::init()?;
 
-        let (_server, mut dest_server) = create_tables(schema, destination, 200_000).await?;
+        let (_server, mut dest_server) = create_tables(schema, destination, 100).await?;
         dest_server
             .execute_checked(format!("INSERT INTO {schema}.small VALUES (1)"))
+            .await?;
+        dest_server
+            .execute_checked(format!("BEGIN; LOCK TABLE {schema}.main IN SHARE MODE"))
             .await?;
 
         let state = ReshardingState::builder()
@@ -33,6 +36,7 @@ async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()
         );
         let id = task.id();
         let outcome = tokio::time::timeout(Duration::from_secs(90), task).await?;
+        dest_server.execute_checked("COMMIT").await?;
         tokio::time::timeout(Duration::from_secs(30), async {
             while !subtree_progress(id)
                 .iter()

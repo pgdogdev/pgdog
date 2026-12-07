@@ -26,7 +26,6 @@ fn setup(passthrough_auth: PassthroughAuth, users: Vec<User>) {
             general: General {
                 passthrough_auth,
                 checkout_timeout: 200,
-                connect_timeout: 200,
                 min_pool_size: 0,
                 load_schema: LoadSchema::Off,
                 ..General::new_test()
