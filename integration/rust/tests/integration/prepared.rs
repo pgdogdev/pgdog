@@ -92,8 +92,10 @@ async fn test_prepared_cache_respects_limit() {
         .unwrap();
 
     // Run the average helper query a few times to populate the cache.
+    let mut databases = 0;
     for _ in 0..3 {
         let pools = connections_sqlx().await;
+        databases = pools.len();
         for pool in &pools {
             sqlx::query("/* test_prepared_cache_limit_rust */ SELECT $1")
                 .bind(5)
@@ -117,10 +119,11 @@ async fn test_prepared_cache_respects_limit() {
         row.get::<String, &str>("statement")
             .contains("/* test_prepared_cache_limit_rust")
     });
+    // Each database prepares its own statements.
     assert_eq!(
         prepared.len(),
-        2,
-        "expected the original statement plus its helper"
+        2 * databases,
+        "expected the original statement plus its helper, per database"
     );
 
     // Tighten the cache limit and ensure unused statements are evicted.
@@ -250,8 +253,9 @@ async fn test_prepard_cache_eviction() {
         }
     }
 
+    // Each database prepares its own statements.
     let prepared = admin.fetch_all("SHOW PREPARED").await.unwrap();
-    assert_eq!(prepared.len(), 50);
+    assert_eq!(prepared.len(), 50 * conns.len());
 
     for conn in conns {
         conn.close().await;

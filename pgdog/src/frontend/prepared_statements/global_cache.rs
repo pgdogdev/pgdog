@@ -218,6 +218,19 @@ impl GlobalCache {
             .and_then(|p| p.rewritten_parse().clone().or(p.parse()))
     }
 
+    /// Original Parse of an extended protocol statement named for another
+    /// cluster than `scope`, so it can be named for `scope` instead.
+    pub(crate) fn parse_from_other_cluster(&self, name: &str, scope: Scope) -> Option<Parse> {
+        let stmt = self.names.get(name)?;
+        let named_for = stmt.cache_key().scope();
+
+        if named_for == scope || named_for == Scope::Parsed {
+            return None;
+        }
+
+        stmt.parse()
+    }
+
     /// Returns true if this prepared statement has been
     /// rewritten by the rewrite engine.
     pub(crate) fn is_rewritten(&self, name: &str) -> bool {

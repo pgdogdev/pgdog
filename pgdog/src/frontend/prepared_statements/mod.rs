@@ -43,6 +43,8 @@ pub(crate) struct PreparedStatements {
     pub(super) local: HashMap<String, String>,
     pub(super) level: PreparedStatementsLevel,
     pub(super) memory_used: usize,
+    /// Scope the client's statements are named for.
+    scope: Option<Scope>,
 }
 
 impl Default for PreparedStatements {
@@ -52,6 +54,7 @@ impl Default for PreparedStatements {
             local: HashMap::default(),
             level: PreparedStatementsLevel::Extended,
             memory_used: 0,
+            scope: None,
         }
     }
 }
@@ -94,9 +97,40 @@ impl PreparedStatements {
         message: &mut ProtocolMessage,
         scope: Scope,
     ) -> Result<(), Error> {
+        if self.scope != Some(scope) {
+            self.rebind(scope);
+        }
+
         let mut rewrite = Rewrite::new(self, scope);
         rewrite.rewrite(message)?;
         Ok(())
+    }
+
+    /// Name the client's statements for `scope` when its cluster changed,
+    /// e.g. after a config reload. Their old names hold SQL rewritten for the
+    /// old cluster, which doesn't match plans built for the new one.
+    ///
+    /// Statements from SQL `PREPARE` keep their names: their plan is stored
+    /// with their SQL, so the two always match.
+    fn rebind(&mut self, scope: Scope) {
+        self.scope = Some(scope);
+
+        if self.local.is_empty() || scope == Scope::Parsed {
+            return;
+        }
+
+        let mut global = self.global.write();
+        for global_name in self.local.values_mut() {
+            let Some(parse) = global.parse_from_other_cluster(global_name, scope) else {
+                continue;
+            };
+            let (_, name) = global.insert(&parse, scope);
+            global.close(global_name);
+
+            self.memory_used =
+                self.memory_used.saturating_sub(str_mem(global_name)) + str_mem(&name);
+            *global_name = name;
+        }
     }
 
     /// Register prepared statement with the global cache and rewrite it
@@ -463,5 +497,50 @@ mod test {
         let global = statements.global.read();
         assert_eq!(global.len(), 1);
         assert!(global.names().contains_key(&live));
+    }
+
+    /// A statement rewritten for one cluster.
+    fn cluster_scope() -> Scope {
+        Scope::Rewritten {
+            sharding: crate::backend::Generation::next(),
+            schema: crate::backend::Generation::next(),
+        }
+    }
+
+    #[test]
+    fn test_rebind_statements_for_new_cluster() {
+        let mut statements = PreparedStatements::default();
+        let (before, after) = (cluster_scope(), cluster_scope());
+
+        let mut parse = ProtocolMessage::from(Parse::named("s", "SELECT $1"));
+        statements.maybe_rewrite(&mut parse, before).unwrap();
+        let old_name = statements.name("s").unwrap().clone();
+        statements.insert_prepare(
+            "p",
+            Bytes::from("SELECT 1"),
+            None,
+            None,
+            Default::default(),
+            before,
+        );
+        let prepare_name = statements.name("p").unwrap().clone();
+
+        // Cluster changed: the next Bind uses a statement named for it.
+        let mut bind = ProtocolMessage::from(Bind::new_statement("s"));
+        statements.maybe_rewrite(&mut bind, after).unwrap();
+        let new_name = statements.name("s").unwrap().clone();
+        assert_ne!(new_name, old_name);
+        let ProtocolMessage::Bind(bind) = bind else {
+            panic!("expected bind");
+        };
+        assert_eq!(bind.statement(), new_name);
+
+        let global = statements.global.read();
+        assert_eq!(global.parse(&new_name).unwrap().query(), "SELECT $1");
+        let old = global.statements().values().find(|s| s.name() == old_name);
+        assert_eq!(old.unwrap().used, 0, "old statement is released");
+
+        // SQL PREPARE keeps its name, its plan is stored with its SQL.
+        assert_eq!(statements.name("p").unwrap(), &prepare_name);
     }
 }
