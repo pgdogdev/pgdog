@@ -76,6 +76,7 @@ impl<'a> MultiShardUpgrade<'a> {
                     state: MultiShard::new(total_shards, route).boxed(),
                     transaction_stmt: server.transaction_stmt,
                     is_read: server.is_read,
+                    pending_error: None,
                 }
             }
 

@@ -150,7 +150,7 @@ fn test_order_by_helper_after_star_expansion_is_dropped_after_sorting() {
 
 /// `SELECT customer_id, COUNT(*) ... GROUP BY customer_id HAVING ...`, with
 /// `operand` passed to the HAVING filter and `__pgdog_having_0` hidden.
-fn having_route(operand: &str) -> Route {
+pub(super) fn having_route(operand: &str) -> Route {
     let aggregate = Aggregate::new_count_group_by(1, &[0]);
     let plan = ProjectionRewritePlan {
         having: Some(Box::new(HavingRewriteResult::new(

@@ -335,6 +335,12 @@ mod tests {
                 pool.healthy(),
                 "a backend terminated by Postgres must not mark the pool unhealthy"
             );
+            let mut server = pool.get_test().await.unwrap();
+            server
+                .execute("SELECT 1")
+                .await
+                .expect("the pool must not give out the terminated backend");
+            drop(server);
             pool.shutdown();
         }
     }
