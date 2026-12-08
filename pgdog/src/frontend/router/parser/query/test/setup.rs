@@ -1,5 +1,7 @@
 use std::ops::Deref;
 
+use crate::frontend::router::parser::Scope;
+
 use pgdog_config::{ConfigAndUsers, ReadWriteSplit};
 
 use crate::{
@@ -199,7 +201,9 @@ impl QueryParserTest {
 
         for message in &mut request.messages {
             if let ProtocolMessage::Parse(parse) = message {
-                let (_, name) = PreparedStatements::global().write().insert(parse);
+                let (_, name) = PreparedStatements::global()
+                    .write()
+                    .insert(parse, Scope::Parsed);
                 self.last_parse = Some(name);
             }
 

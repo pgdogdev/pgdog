@@ -1,6 +1,7 @@
 use crate::stats::memory::MemoryUsage;
 
 use super::prelude::*;
+use crate::frontend::router::parser::Scope;
 
 /// Prepared statements cache key.
 ///
@@ -9,13 +10,21 @@ use super::prelude::*;
 /// with different data types, we can't re-use it and
 /// need to plan a new one.
 ///
-/// A `Simple` key comes from SQL `PREPARE` and matches nothing but itself.
-/// Its declared argument types are not captured, so two of those
-/// statements are never known to be the same.
+/// A `Simple` key comes from SQL `PREPARE`.
+///
+/// Both carry the [`Scope`] the statement is rewritten for, so a statement
+/// rewritten for one cluster is never shared with another.
 #[derive(Debug, Clone, PartialEq, Hash, Eq)]
 pub(crate) enum CacheKey {
-    Extended { query: Bytes, data_types: Bytes },
-    Simple { query: Bytes },
+    Extended {
+        query: Bytes,
+        data_types: Bytes,
+        scope: Scope,
+    },
+    Simple {
+        query: Bytes,
+        scope: Scope,
+    },
 }
 
 impl MemoryUsage for CacheKey {
@@ -32,6 +41,13 @@ impl CacheKey {
         match self {
             Self::Extended { query, .. } => Ok(from_utf8(&query[0..query.len() - 1])?),
             Self::Simple { query, .. } => Ok(from_utf8(query)?), // Simple queries are regular Rust strings.
+        }
+    }
+
+    /// Scope the statement is rewritten for.
+    pub(crate) fn scope(&self) -> Scope {
+        match self {
+            Self::Extended { scope, .. } | Self::Simple { scope, .. } => *scope,
         }
     }
 }

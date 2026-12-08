@@ -9,7 +9,7 @@ use crate::{
     frontend::{
         prepared_statements::PreparedPlan,
         router::parser::{
-            Limit,
+            Limit, Scope,
             rewrite::statement::{offset::OffsetPlan, plan::BindParam},
         },
     },
@@ -126,6 +126,7 @@ impl StatementRewrite<'_> {
                     new_query,
                     offset_plan,
                     bind_params,
+                    Scope::rewritten(self.schema, self.db_schema),
                 );
 
                 stmt.set_name(Some(mem.copy_string(prepare.name())));

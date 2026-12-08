@@ -5,17 +5,20 @@ use crate::net::{
 };
 
 use super::{Error, PreparedStatements};
+use crate::frontend::router::parser::Scope;
 
 /// Rewrite messages.
 #[derive(Debug)]
 pub(crate) struct Rewrite<'a> {
     statements: &'a mut PreparedStatements,
+    /// What new statements are rewritten for.
+    scope: Scope,
 }
 
 impl<'a> Rewrite<'a> {
     /// New rewrite module.
-    pub(crate) fn new(statements: &'a mut PreparedStatements) -> Self {
-        Self { statements }
+    pub(crate) fn new(statements: &'a mut PreparedStatements, scope: Scope) -> Self {
+        Self { statements, scope }
     }
 
     /// Rewrite a message if needed.
@@ -31,7 +34,7 @@ impl<'a> Rewrite<'a> {
 
     /// Rewrite Parse message.
     fn parse(&mut self, parse: &mut Parse) -> Result<(), Error> {
-        self.statements.insert(parse);
+        self.statements.insert(parse, self.scope);
         Ok(())
     }
 
@@ -84,7 +87,7 @@ mod test {
     fn test_rewrite() {
         // Don't reuse global one for tests.
         let mut statements = PreparedStatements::default();
-        let mut rewrite = Rewrite::new(&mut statements);
+        let mut rewrite = Rewrite::new(&mut statements, Scope::Parsed);
         let parse = Parse::named("__sqlx_1", "SELECT * FROM users");
         let mut parse = ProtocolMessage::from(parse);
         rewrite.rewrite(&mut parse).unwrap();
@@ -114,7 +117,7 @@ mod test {
     #[test]
     fn test_rewrite_anonymous() {
         let mut statements = PreparedStatements::default();
-        let mut rewrite = Rewrite::new(&mut statements);
+        let mut rewrite = Rewrite::new(&mut statements, Scope::Parsed);
 
         let parse = Parse::new_anonymous("SELECT * FROM users");
         let mut parse = ProtocolMessage::from(parse);
@@ -136,10 +139,10 @@ mod test {
         let global = statements.global.clone();
 
         let mut parse = ProtocolMessage::from(Parse::named("foo", "SELECT $1"));
-        statements.maybe_rewrite(&mut parse).unwrap();
+        statements.maybe_rewrite(&mut parse, Scope::Parsed).unwrap();
 
         let mut close = ProtocolMessage::from(Close::portal("foo"));
-        statements.maybe_rewrite(&mut close).unwrap();
+        statements.maybe_rewrite(&mut close, Scope::Parsed).unwrap();
 
         assert_eq!(global.write().close_unused(0), 0);
         assert_eq!(global.read().len(), 1);
@@ -149,7 +152,7 @@ mod test {
         );
 
         let mut close = ProtocolMessage::from(Close::named("foo"));
-        statements.maybe_rewrite(&mut close).unwrap();
+        statements.maybe_rewrite(&mut close, Scope::Parsed).unwrap();
 
         assert_eq!(global.write().close_unused(0), 1);
         assert_eq!(global.read().len(), 0);

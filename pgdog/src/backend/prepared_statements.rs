@@ -675,6 +675,7 @@ impl PreparedStatements {
 pub(crate) mod test {
     use super::*;
     use crate::frontend::PreparedStatements as FrontendPreparedStatements;
+    use crate::frontend::router::parser::Scope;
     use crate::net::{
         Bind, CommandComplete, Describe, ErrorResponse, Execute, Message, Parse,
         Prepare as SimplePrepare, ProtocolMessage, Query, Sync, bind::Parameter,
@@ -910,7 +911,9 @@ pub(crate) mod test {
     /// Insert a prepared statement into the global cache so check_prepared can find it.
     fn insert_global(name: &str, query: &str) -> String {
         let parse = Parse::named(name, query);
-        let (_, rewritten_name) = FrontendPreparedStatements::global().write().insert(&parse);
+        let (_, rewritten_name) = FrontendPreparedStatements::global()
+            .write()
+            .insert(&parse, Scope::Parsed);
         rewritten_name
     }
 

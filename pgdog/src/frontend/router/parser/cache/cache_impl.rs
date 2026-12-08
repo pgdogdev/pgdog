@@ -1,7 +1,6 @@
 use lru::LruCache;
 use once_cell::sync::Lazy;
 use pg_raw_parse::normalize::normalize;
-use std::collections::HashMap;
 use std::time::Duration;
 
 use parking_lot::RwLock;
@@ -11,7 +10,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tracing::debug;
 
 use super::super::{Error, Route};
-use super::{super::parse_edge_comment, Ast, AstContext, AstQuery, ClientQuery};
+use super::{
+    super::parse_edge_comment, Ast, AstContext, AstQuery, CacheKey, ClientQuery, Key, Scope,
+};
 use crate::frontend::{BufferedQuery, PreparedStatements};
 
 static CACHE: Lazy<Cache> = Lazy::new(Cache::new);
@@ -48,7 +49,7 @@ impl Stats {
 #[derive(Debug)]
 pub(super) struct Inner {
     /// Least-recently-used cache.
-    queries: LruCache<Arc<str>, Arc<Ast>, crate::util::LruHasher>,
+    queries: LruCache<CacheKey, Arc<Ast>, crate::util::LruHasher>,
     /// Cache global stats.
     pub(super) stats: Stats,
     /// Cache hits.
@@ -64,16 +65,16 @@ impl Inner {
     ///
     /// - when the cache is full, used statements at the back of the list move to the front with the mark
     ///   cleared, and when the first **unmarked** statement is found, it's evicted.
-    fn insert(&mut self, query: Arc<str>, ast: Arc<Ast>) {
+    fn insert(&mut self, key: CacheKey, ast: Arc<Ast>) {
         if self.queries.len() == self.queries.cap().get() {
             while let Some((oldest, entry)) = self.queries.peek_lru()
                 && entry.used.swap(false, Ordering::Relaxed)
             {
-                let oldest = Arc::clone(oldest);
+                let oldest = oldest.clone();
                 self.queries.promote(&oldest);
             }
         }
-        self.queries.put(query, ast);
+        self.queries.put(key, ast);
     }
 }
 
@@ -146,10 +147,12 @@ impl Cache {
     ) -> Result<ClientQuery, Error> {
         // Separate query from comment, if one is present.
         let query_and_comment = parse_edge_comment(query.query(), ctx.sharding_schema)?;
+        let scope = ctx.scope();
         let ast = {
             let guard = self.inner.read();
 
-            let ast = guard.queries.peek(query_and_comment.query).map(|entry| {
+            let key: &dyn Key = &(scope, query_and_comment.query);
+            let ast = guard.queries.peek(key).map(|entry| {
                 entry.record_hit();
                 Ok::<_, Error>(Arc::clone(entry))
             });
@@ -174,7 +177,10 @@ impl Cache {
             let parse_time = ast.stats.parse_time;
 
             let mut guard = self.inner.write();
-            guard.insert(ast.query_without_comment.clone(), Arc::clone(&ast));
+            guard.insert(
+                CacheKey::new(scope, ast.query_without_comment.clone()),
+                Arc::clone(&ast),
+            );
             guard.stats.misses += 1;
             guard.stats.parse_time += parse_time;
 
@@ -224,7 +230,8 @@ impl Cache {
     pub(crate) fn record(&self, query: &str) -> Result<ClientQuery, ParseError> {
         let ast = {
             let mut guard = self.inner.write();
-            guard.queries.get(query).map(|ast| {
+            let key: &dyn Key = &(Scope::Parsed, query);
+            guard.queries.get(key).map(|ast| {
                 ast.record_hit();
                 Ok::<_, ParseError>(Arc::clone(ast))
             })
@@ -233,7 +240,7 @@ impl Cache {
             let ast = Arc::new(Ast::parse(query)?);
 
             let mut guard = self.inner.write();
-            guard.insert(query.into(), Arc::clone(&ast));
+            guard.insert(CacheKey::new(Scope::Parsed, query.into()), Arc::clone(&ast));
             guard.stats.misses += 1;
 
             Ok(ast)
@@ -263,7 +270,8 @@ impl Cache {
 
         {
             let mut guard = self.inner.write();
-            if let Some(entry) = guard.queries.get(normalized) {
+            let key: &dyn Key = &(Scope::Parsed, normalized);
+            if let Some(entry) = guard.queries.get(key) {
                 entry.update_stats(route);
                 guard.hits.fetch_add(1, Ordering::Relaxed);
 
@@ -275,7 +283,10 @@ impl Cache {
         entry.update_stats(route);
 
         let mut guard = self.inner.write();
-        guard.insert(normalized.into(), Arc::new(entry));
+        guard.insert(
+            CacheKey::new(Scope::Parsed, normalized.into()),
+            Arc::new(entry),
+        );
         guard.stats.misses += 1;
 
         Ok(())
@@ -316,13 +327,15 @@ impl Cache {
     }
 
     /// Get a copy of all queries stored in the cache.
-    pub(crate) fn queries() -> HashMap<Arc<str>, Arc<Ast>> {
+    ///
+    /// The same query appears once for each context it was cached for.
+    pub(crate) fn queries() -> Vec<(Arc<str>, Arc<Ast>)> {
         Self::get()
             .inner
             .read()
             .queries
             .iter()
-            .map(|i| (i.0.clone(), i.1.clone()))
+            .map(|(key, ast)| (key.query().clone(), ast.clone()))
             .collect()
     }
 
@@ -353,13 +366,14 @@ mod test {
         };
 
         let used = Arc::new(Ast::parse("SELECT 1").unwrap());
+        let key = |query: &str| CacheKey::new(Scope::Parsed, query.into());
 
-        inner.insert("SELECT 1".into(), Arc::clone(&used));
-        inner.insert("SELECT 2".into(), Arc::new(Ast::parse("SELECT 2").unwrap()));
+        inner.insert(key("SELECT 1"), Arc::clone(&used));
+        inner.insert(key("SELECT 2"), Arc::new(Ast::parse("SELECT 2").unwrap()));
         used.record_hit();
-        inner.insert("SELECT 3".into(), Arc::new(Ast::parse("SELECT 3").unwrap()));
+        inner.insert(key("SELECT 3"), Arc::new(Ast::parse("SELECT 3").unwrap()));
 
-        assert!(inner.queries.contains("SELECT 1"));
-        assert!(!inner.queries.contains("SELECT 2"));
+        assert!(inner.queries.contains(&key("SELECT 1")));
+        assert!(!inner.queries.contains(&key("SELECT 2")));
     }
 }

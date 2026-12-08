@@ -1,6 +1,6 @@
 use super::*;
 use crate::frontend::router::parser::rewrite::statement::plan::RewriteResult;
-use crate::frontend::router::parser::{AstContext, Cache};
+use crate::frontend::router::parser::{AstContext, Cache, Scope};
 use crate::net::ProtocolMessage;
 use crate::parameters::KnownParameter;
 
@@ -11,11 +11,19 @@ impl QueryEngine {
         context: &mut QueryEngineContext<'_>,
         client_messages: &mut [ProtocolMessage],
     ) -> Result<(), PreparedStatementError> {
+        // Statements are rewritten for the cluster, so they are only
+        // shared with clients of the same cluster. Admin has none.
+        let scope = self
+            .backend
+            .cluster()
+            .map(|cluster| Scope::rewritten(cluster.sharding_schema(), cluster.loaded_schema()))
+            .unwrap_or(Scope::Parsed);
+
         for message in client_messages {
             if message.is_extended() {
                 let level = context.prepared_statements.level;
                 if level.handles_extended() && (level.rewrite_anonymous() || !message.anonymous()) {
-                    context.prepared_statements.maybe_rewrite(message)?;
+                    context.prepared_statements.maybe_rewrite(message, scope)?;
                 }
             }
         }

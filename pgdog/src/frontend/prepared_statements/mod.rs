@@ -8,7 +8,10 @@ use parking_lot::RwLock;
 
 use crate::{
     config::PreparedStatementsLevel,
-    frontend::router::parser::rewrite::statement::{offset::OffsetPlan, plan::BindParams},
+    frontend::router::parser::{
+        Scope,
+        rewrite::statement::{offset::OffsetPlan, plan::BindParams},
+    },
     net::{Parse, Prepare, ProtocolMessage},
 };
 
@@ -84,9 +87,14 @@ impl PreparedStatements {
     /// # Arguments
     ///
     /// * `message`: Any protocol message. Unsupported messages are not rewritten.
+    /// * `scope`: What the client's statements are rewritten for.
     ///
-    pub(crate) fn maybe_rewrite(&mut self, message: &mut ProtocolMessage) -> Result<(), Error> {
-        let mut rewrite = Rewrite::new(self);
+    pub(crate) fn maybe_rewrite(
+        &mut self,
+        message: &mut ProtocolMessage,
+        scope: Scope,
+    ) -> Result<(), Error> {
+        let mut rewrite = Rewrite::new(self, scope);
         rewrite.rewrite(message)?;
         Ok(())
     }
@@ -97,9 +105,10 @@ impl PreparedStatements {
     /// # Arguments
     ///
     /// * `parse`: [`Parse`] message. It will be renamed in-place.
+    /// * `scope`: What the statement is rewritten for.
     ///
-    pub(super) fn insert(&mut self, parse: &mut Parse) {
-        let (_new, name) = { self.global.write().insert(parse) };
+    pub(super) fn insert(&mut self, parse: &mut Parse, scope: Scope) {
+        let (_new, name) = { self.global.write().insert(parse, scope) };
         let key = parse.name();
 
         self.insert_internal(key, &name);
@@ -129,6 +138,7 @@ impl PreparedStatements {
         rewritten_query: Option<Bytes>,
         offset_plan: Option<OffsetPlan>,
         bind_params: BindParams,
+        scope: Scope,
     ) -> Prepare {
         let (_new, prepare) = {
             self.global.write().insert_prepare(
@@ -136,6 +146,7 @@ impl PreparedStatements {
                 rewritten_query,
                 offset_plan,
                 bind_params,
+                scope,
             )
         };
 
@@ -146,7 +157,14 @@ impl PreparedStatements {
 
     #[cfg(test)]
     pub(crate) fn insert_test(&mut self, name: &str, original_query: Bytes) -> Prepare {
-        self.insert_prepare(name, original_query, None, None, Default::default())
+        self.insert_prepare(
+            name,
+            original_query,
+            None,
+            None,
+            Default::default(),
+            Scope::Parsed,
+        )
     }
 
     /// Get the global unique name for a prepared statement
@@ -245,7 +263,7 @@ mod test {
         let mut client = PreparedStatements::new();
 
         let mut first = Parse::named("client_a", "SELECT $1::bigint");
-        client.insert(&mut first);
+        client.insert(&mut first, Scope::Parsed);
         let first_name = first.name();
 
         let mut server = test_server().await;
@@ -259,7 +277,7 @@ mod test {
         assert_eq!(prepared_names(&mut server).await, [first_name]);
 
         let mut second = Parse::named("client_b", "SELECT $1::bigint + 100");
-        client.insert(&mut second);
+        client.insert(&mut second, Scope::Parsed);
         let second_name = second.name();
         assert_ne!(second_name, first_name);
 
@@ -274,7 +292,7 @@ mod test {
         let mut client = PreparedStatements::new();
 
         let mut parse = Parse::named("client_a", "SELECT $1::bigint");
-        client.insert(&mut parse);
+        client.insert(&mut parse, Scope::Parsed);
         let name = parse.name();
 
         let mut warm = test_server().await;
@@ -301,7 +319,7 @@ mod test {
         ];
 
         for message in &mut messages {
-            statements.maybe_rewrite(message).unwrap();
+            statements.maybe_rewrite(message, Scope::Parsed).unwrap();
         }
 
         assert_eq!(statements.local.len(), 1);
@@ -317,7 +335,7 @@ mod test {
         ];
 
         for message in &mut messages {
-            statements.maybe_rewrite(message).unwrap();
+            statements.maybe_rewrite(message, Scope::Parsed).unwrap();
         }
 
         assert_eq!(statements.local.len(), 1);
@@ -339,7 +357,7 @@ mod test {
             ];
 
             for message in &mut messages {
-                statements.maybe_rewrite(message).unwrap();
+                statements.maybe_rewrite(message, Scope::Parsed).unwrap();
             }
         }
 
@@ -382,7 +400,9 @@ mod test {
 
         // First anonymous Parse: "" → __pgdog_1, used: 1
         let mut parse1 = ProtocolMessage::from(Parse::new_anonymous("SELECT 1"));
-        statements.maybe_rewrite(&mut parse1).unwrap();
+        statements
+            .maybe_rewrite(&mut parse1, Scope::Parsed)
+            .unwrap();
 
         let global = statements.global.read();
         let first = global.statements().values().next().unwrap();
@@ -393,7 +413,9 @@ mod test {
         // Second anonymous Parse with DIFFERENT query: "" → __pgdog_2
         // This replaces the local "" mapping.
         let mut parse2 = ProtocolMessage::from(Parse::new_anonymous("SELECT 2"));
-        statements.maybe_rewrite(&mut parse2).unwrap();
+        statements
+            .maybe_rewrite(&mut parse2, Scope::Parsed)
+            .unwrap();
 
         let global = statements.global.read();
         assert_eq!(global.statements().len(), 2);
@@ -411,7 +433,9 @@ mod test {
 
         // Third anonymous Parse with yet another query.
         let mut parse3 = ProtocolMessage::from(Parse::new_anonymous("SELECT 3"));
-        statements.maybe_rewrite(&mut parse3).unwrap();
+        statements
+            .maybe_rewrite(&mut parse3, Scope::Parsed)
+            .unwrap();
 
         let global = statements.global.read();
         assert_eq!(global.statements().len(), 3);
