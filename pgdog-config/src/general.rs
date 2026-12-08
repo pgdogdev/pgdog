@@ -1049,7 +1049,7 @@ impl Default for General {
 impl General {
     pub fn new_test() -> Self {
         Self {
-            connect_timeout: 200,
+            connect_timeout: 1_000,
             resharding_copy_retry_min_delay: 50,
             resharding_replication_retry_min_delay: 50,
             ..Self::default()

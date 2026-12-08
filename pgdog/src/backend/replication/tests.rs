@@ -765,19 +765,43 @@ async fn source_slots(
     Ok(slots)
 }
 
-async fn wait_for_lock_waiter(
+async fn block_copy(
     server: &mut Server,
+    schema: &str,
     table: &str,
+    key: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    server
+        .execute_checked(format!(
+            "CREATE FUNCTION {schema}.block_{table}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock_shared({key}); RETURN NEW; END $$; \
+             CREATE TRIGGER block_copy BEFORE INSERT ON {schema}.{table} \
+             FOR EACH ROW EXECUTE FUNCTION {schema}.block_{table}(); \
+             ALTER TABLE {schema}.{table} ENABLE ALWAYS TRIGGER block_copy"
+        ))
+        .await?;
+    server
+        .execute_checked(format!("SELECT pg_advisory_lock({key})"))
+        .await?;
+    Ok(())
+}
+
+async fn wait_for_blocked_copies(
+    server: &mut Server,
+    count: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let waiting: Vec<i64> = server
-                .fetch_all(format!(
+                .fetch_all(
                     "SELECT count(*) FROM pg_locks \
-                     WHERE NOT granted AND relation = '{table}'::regclass"
-                ))
+                     WHERE locktype = 'advisory' AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database \
+                     WHERE datname = current_database())"
+                        .to_string(),
+                )
                 .await?;
-            if waiting.first() > Some(&0) {
+            if waiting.first() >= Some(&count) {
                 return Ok::<_, Box<dyn std::error::Error>>(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -870,20 +894,20 @@ async fn copy_data_cancelled_during_copy_removes_its_slots()
     let mut admin = test_server().await;
     let result = async {
         setup_replication_test(&mut admin, schema, destination).await?;
-        let (mut server, mut dest_server) = create_tables(schema, destination, 10).await?;
-        dest_server
-            .execute_checked(format!("BEGIN; LOCK TABLE {schema}.main IN SHARE MODE"))
-            .await?;
+        let (mut server, mut dest_server) = create_tables(schema, destination, 50_000).await?;
+        block_copy(&mut dest_server, schema, "main", 1).await?;
 
         let (task, _state) = copy_data_task(schema, destination).await?;
         let id = task.id();
 
-        wait_for_lock_waiter(&mut dest_server, &format!("{schema}.main")).await?;
+        wait_for_blocked_copies(&mut dest_server, 1).await?;
         let slots = source_slots(&mut server, schema).await?;
 
         tasks_storage().cancel_task(id);
         let outcome = tokio::time::timeout(Duration::from_secs(90), task).await?;
-        dest_server.execute_checked("COMMIT").await?;
+        dest_server
+            .execute_checked("SELECT pg_advisory_unlock(1)")
+            .await?;
         let leftover = source_slots(&mut server, schema).await?;
 
         Ok::<_, Box<dyn std::error::Error>>((slots, outcome, leftover))

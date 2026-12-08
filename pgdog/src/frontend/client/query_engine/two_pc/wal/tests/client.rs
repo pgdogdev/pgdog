@@ -135,6 +135,9 @@ impl TwoPcTestClient {
     }
 
     pub(super) async fn recover(&self) -> Manager {
+        if let Some(wal) = self.manager.wal() {
+            wal.shutdown();
+        }
         let manager = Manager::init();
         manager
             .enable_wal(
