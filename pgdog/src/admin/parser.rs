@@ -10,6 +10,7 @@ pub(crate) enum ParseResult {
     Pause(Pause),
     Reconnect(Reconnect),
     ShowClients(ShowClients),
+    ShowConnectedClients(ShowConnectedClients),
     Reload(Reload),
     ForceReload(ForceReload),
     ShowPools(ShowPools),
@@ -62,6 +63,7 @@ impl ParseResult {
             Pause(pause) => pause.execute().await,
             Reconnect(reconnect) => reconnect.execute().await,
             ShowClients(show_clients) => show_clients.execute().await,
+            ShowConnectedClients(cmd) => cmd.execute().await,
             Reload(reload) => reload.execute().await,
             ForceReload(force_reload) => force_reload.execute().await,
             ShowPools(show_pools) => show_pools.execute().await,
@@ -114,6 +116,7 @@ impl ParseResult {
             Pause(pause) => pause.name(),
             Reconnect(reconnect) => reconnect.name(),
             ShowClients(show_clients) => show_clients.name(),
+            ShowConnectedClients(cmd) => cmd.name(),
             Reload(reload) => reload.name(),
             ForceReload(force_reload) => force_reload.name(),
             ShowPools(show_pools) => show_pools.name(),
@@ -179,6 +182,9 @@ impl Parser {
 
             return Ok(match show.as_str() {
                 "clients" => ParseResult::ShowClients(ShowClients::parse(sql)?),
+                "connected_clients" => {
+                    ParseResult::ShowConnectedClients(ShowConnectedClients::parse(sql)?)
+                }
                 "pools" => ParseResult::ShowPools(ShowPools::parse(sql)?),
                 "bans" => ParseResult::ShowBans(ShowBans::parse(sql)?),
                 "config" => ParseResult::ShowConfig(ShowConfig::parse(sql)?),
@@ -313,6 +319,10 @@ mod tests {
     #[test]
     fn parses_show_commands() {
         assert_parses!("SHOW CLIENTS", ParseResult::ShowClients(_));
+        assert_parses!(
+            "SHOW CONNECTED_CLIENTS;",
+            ParseResult::ShowConnectedClients(_)
+        );
         assert_parses!("SHOW POOLS", ParseResult::ShowPools(_));
         assert_parses!("SHOW BANS", ParseResult::ShowBans(_));
         assert_parses!("SHOW CONFIG", ParseResult::ShowConfig(_));
