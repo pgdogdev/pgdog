@@ -26,14 +26,6 @@ use crate::{
     frontend::router::parser::{Column, Sequence, Table},
 };
 
-/// Key for looking up column types during pg_dump parsing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ColumnTypeKey<'a> {
-    schema: &'a str,
-    table: &'a str,
-    column: &'a str,
-}
-
 fn schema_name(relation: &nodes::RangeVar) -> &str {
     relation.schemaname().unwrap_or("public")
 }
@@ -374,10 +366,11 @@ fn needs_space(text: &str, word: &str) -> bool {
 }
 
 impl PgDumpOutput {
-    /// Get integer primary key columns (columns that are part of PRIMARY KEY
-    /// constraints and have integer types like int4, int2, serial, etc.).
-    fn integer_primary_key_columns(&self) -> HashSet<Column<'_>> {
-        let column_types = self.column_types();
+    /// Get primary key columns that will be bigint on the destination.
+    fn integer_primary_key_columns(
+        &self,
+        column_types: &HashMap<Column<'_>, &str>,
+    ) -> HashSet<Column<'_>> {
         let mut result = HashSet::new();
 
         for stmt in self.stmts.stmts() {
@@ -414,23 +407,16 @@ impl PgDumpOutput {
                         continue;
                     };
 
-                    let type_key = ColumnTypeKey {
-                        schema,
-                        table: table_name,
-                        column: col_name,
+                    let column = Column {
+                        name: col_name,
+                        table: Some(table_name),
+                        schema: Some(schema),
                     };
-
-                    let is_integer = column_types
-                        .get(&type_key)
-                        .map(|t| is_integer_type(t))
-                        .unwrap_or(false);
-
-                    if is_integer {
-                        result.insert(Column {
-                            name: col_name,
-                            table: Some(table_name),
-                            schema: Some(schema),
-                        });
+                    if column_types
+                        .get(&column)
+                        .is_some_and(|t| is_integer_type(t) || matches!(*t, "int8" | "bigint"))
+                    {
+                        result.insert(column);
                     }
                 }
             }
@@ -440,8 +426,10 @@ impl PgDumpOutput {
     }
 
     /// Get integer foreign key columns (FK columns that reference integer PKs).
-    fn integer_foreign_key_columns(&self) -> HashSet<Column<'_>> {
-        let integer_pks = self.integer_primary_key_columns();
+    fn integer_foreign_key_columns(
+        &self,
+        integer_pks: &HashSet<Column<'_>>,
+    ) -> HashSet<Column<'_>> {
         let mut result = HashSet::new();
 
         for stmt in self.stmts.stmts() {
@@ -622,7 +610,7 @@ impl PgDumpOutput {
     }
 
     /// Get all column types from CREATE TABLE statements.
-    fn column_types(&self) -> HashMap<ColumnTypeKey<'_>, &str> {
+    fn column_types(&self) -> HashMap<Column<'_>, &str> {
         let mut result = HashMap::new();
 
         for stmt in self.stmts.stmts() {
@@ -646,10 +634,10 @@ impl PgDumpOutput {
                     && let Some(last_name) = type_name.names().iter().next_back()
                 {
                     result.insert(
-                        ColumnTypeKey {
-                            schema,
-                            table: table_name,
-                            column: col_def.colname().unwrap_or_default(),
+                        Column {
+                            schema: Some(schema),
+                            table: Some(table_name),
+                            name: col_def.colname().unwrap_or_default(),
                         },
                         last_name.sval().unwrap_or_default(),
                     );
@@ -665,11 +653,11 @@ impl PgDumpOutput {
         let mut result = vec![];
 
         // Get integer PK and FK columns that need bigint conversion
-        let columns_to_convert: HashSet<Column<'_>> = self
-            .integer_primary_key_columns()
-            .union(&self.integer_foreign_key_columns())
-            .copied()
-            .collect();
+        let column_types = self.column_types();
+        let integer_pks = self.integer_primary_key_columns(&column_types);
+        let mut columns_to_convert = self.integer_foreign_key_columns(&integer_pks);
+        columns_to_convert.extend(integer_pks);
+        columns_to_convert.retain(|col| column_types.get(col).is_some_and(|t| is_integer_type(t)));
 
         // Get partitioned parent column types and parent-child relationships
         let parent_column_types = self.partitioned_parent_column_types(&columns_to_convert);
@@ -1474,7 +1462,7 @@ CREATE TABLE users (id INTEGER, name TEXT);
 ALTER TABLE users ADD CONSTRAINT users_pkey PRIMARY KEY (id);"#,
         );
 
-        let pk_columns = output.integer_primary_key_columns();
+        let pk_columns = output.integer_primary_key_columns(&output.column_types());
 
         // Should have one integer primary key column
         assert_eq!(pk_columns.len(), 1);
@@ -1493,7 +1481,7 @@ CREATE TABLE users (id UUID, name TEXT);
 ALTER TABLE users ADD CONSTRAINT users_pkey PRIMARY KEY (id);"#,
         );
 
-        let pk_columns = output.integer_primary_key_columns();
+        let pk_columns = output.integer_primary_key_columns(&output.column_types());
 
         // UUID primary key should not be included
         assert_eq!(pk_columns.len(), 0);
@@ -1509,7 +1497,8 @@ ALTER TABLE parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id);
 ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id);"#,
         );
 
-        let fk_columns = output.integer_foreign_key_columns();
+        let pk_columns = output.integer_primary_key_columns(&output.column_types());
+        let fk_columns = output.integer_foreign_key_columns(&pk_columns);
 
         // Should have one integer FK column
         assert_eq!(fk_columns.len(), 1);
@@ -1530,7 +1519,8 @@ ALTER TABLE parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id1, id2);
 ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id1, parent_id2) REFERENCES parent(id1, id2);"#,
         );
 
-        let fk_columns = output.integer_foreign_key_columns();
+        let pk_columns = output.integer_primary_key_columns(&output.column_types());
+        let fk_columns = output.integer_foreign_key_columns(&pk_columns);
 
         // Should have two integer FK columns
         assert_eq!(fk_columns.len(), 2);
@@ -1554,7 +1544,7 @@ CREATE TABLE order_items (order_id INTEGER, item_id INTEGER, quantity INTEGER);
 ALTER TABLE order_items ADD CONSTRAINT order_items_pkey PRIMARY KEY (order_id, item_id);"#,
         );
 
-        let pk_columns = output.integer_primary_key_columns();
+        let pk_columns = output.integer_primary_key_columns(&output.column_types());
 
         // Should have two integer primary key columns
         assert_eq!(pk_columns.len(), 2);
@@ -1627,6 +1617,22 @@ ALTER TABLE ONLY child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) RE
         assert_eq!(
             output.statements(SyncState::PostDataValidation).unwrap()[0].sql,
             "ALTER TABLE ONLY \"public\".\"child\" VALIDATE CONSTRAINT \"child_parent_fk\""
+        );
+    }
+
+    #[test]
+    fn test_integer_foreign_key_referencing_bigint_primary_key() {
+        let output = parse(
+            "CREATE TABLE parents (id bigint);
+             CREATE TABLE children (parent_id integer, quantity integer);
+             ALTER TABLE parents ADD CONSTRAINT parents_pkey PRIMARY KEY (id);
+             ALTER TABLE children ADD CONSTRAINT children_parent_fk FOREIGN KEY (parent_id) REFERENCES parents(id);",
+        );
+
+        let statements = output.statements(SyncState::PreData).expect("pre-data SQL");
+        assert_eq!(
+            statements[1].sql,
+            "CREATE TABLE IF NOT EXISTS children (parent_id bigint, quantity int)"
         );
     }
 
