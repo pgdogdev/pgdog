@@ -99,22 +99,7 @@ impl Binding {
             },
 
             Binding::Admin(backend) => Ok(backend.read().await?),
-            Binding::MultiShard(servers) => {
-                if servers.is_empty() {
-                    loop {
-                        safe_sleep(Duration::MAX).await;
-                    }
-                } else {
-                    if let Some(message) = servers.read().await? {
-                        return Ok(message);
-                    }
-
-                    loop {
-                        servers.query_complete();
-                        safe_sleep(Duration::MAX).await;
-                    }
-                }
-            }
+            Binding::MultiShard(servers) => servers.read().await,
         }
     }
 

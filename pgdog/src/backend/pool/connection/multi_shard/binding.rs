@@ -1,4 +1,8 @@
+use std::future::poll_fn;
+use std::pin::pin;
 use std::slice::{Iter, IterMut};
+use std::task::Poll;
+use std::time::Duration;
 
 use futures::future::{join_all, try_join_all};
 
@@ -13,6 +17,7 @@ use crate::frontend::{
 use crate::net::{Bind, FrontendPid, Message, ProtocolMessage};
 
 use crate::parameters::ParameterStore;
+use crate::util::safe_sleep;
 
 use super::{
     super::{Guard, LinkedServer, buffer::having::HavingInputs},
@@ -31,6 +36,7 @@ pub(crate) struct MultiBinding {
     pub(in crate::backend::pool::connection) transaction_stmt: Option<BufferedQuery>,
     // Is the transaction read-only (replicas) or write (primary)?
     pub(in crate::backend::pool::connection) is_read: bool,
+    pub(super) pending_error: Option<Error>,
 }
 
 impl MultiBinding {
@@ -96,6 +102,7 @@ impl MultiBinding {
                 .collect(),
             transaction_stmt,
             is_read,
+            pending_error: None,
         }
     }
 
@@ -146,7 +153,7 @@ impl MultiBinding {
     }
 
     /// Reset cross-shard state after a query finished executing.
-    pub(in crate::backend::pool::connection) fn query_complete(&mut self) {
+    fn query_complete(&mut self) {
         self.state.query_complete();
     }
 
@@ -176,20 +183,38 @@ impl MultiBinding {
     pub(in crate::backend::pool::connection) fn has_more_messages(&self) -> bool {
         self.state.has_more_messages()
             || self.servers.iter().any(|server| server.has_more_messages())
+            || self.pending_error.is_some()
+    }
+
+    async fn drain_pending(&mut self) -> Result<(), Error> {
+        let futures = self.servers.iter_mut().map(|server| server.drain_pending());
+        try_join_all(futures).await?;
+        Ok(())
     }
 
     /// Read 1 message from one of the shards, in the right order.
     ///
-    /// This handles everything, incl. sorting, aggregation, etc.
-    pub(crate) async fn read(&mut self) -> Result<Option<Message>, Error> {
+    /// This handles everything, incl. sorting, aggregation, etc. When no server
+    /// owes a response, wait for a message any server sends without a request,
+    /// e.g., a FATAL error before Postgres closes the connection.
+    pub(crate) async fn read(&mut self) -> Result<Message, Error> {
         loop {
+            // If we couldn't calculate some kind of cross-shard response,
+            // e.g., the aggregate the user requested is not supported,
+            // we drain the servers, abort the request, and return the error.
+            if self.pending_error.is_some() {
+                self.drain_pending().await?;
+                if let Some(err) = self.pending_error.take() {
+                    return Err(err);
+                }
+            }
+
             // Return all sorted data rows if any.
             if let Some(message) = self.state.get_server_message() {
-                return Ok(Some(message));
+                return Ok(message);
             }
 
             let mut read = false;
-            let mut multi_shard_err = None;
 
             for server in &mut self.servers {
                 if !server.has_more_messages() {
@@ -202,12 +227,13 @@ impl MultiBinding {
                 match self.state.handle_server_message(message) {
                     Ok(message) => {
                         if let Some(message) = message {
-                            return Ok(Some(message));
+                            return Ok(message);
                         }
                     }
                     Err(err) => {
                         if err.is_unsupported() {
-                            multi_shard_err = Some(err);
+                            self.pending_error = Some(err.into());
+                            break;
                         } else {
                             return Err(err.into());
                         }
@@ -215,21 +241,32 @@ impl MultiBinding {
                 }
             }
 
-            // If we couldn't calculate some kind of cross-shard response,
-            // e.g., the aggregate the user requested is not supported,
-            // we drain the servers, abort the request, and return the error.
-            if let Some(err) = multi_shard_err.take() {
-                let futures = self.servers.iter_mut().map(|server| server.drain_pending());
-                try_join_all(futures).await?;
-                return Err(err.into());
-            }
-
             if !read {
                 break;
             }
         }
 
-        Ok(None)
+        self.query_complete();
+
+        self.read_any().await
+    }
+
+    async fn read_any(&mut self) -> Result<Message, Error> {
+        if self.servers.is_empty() {
+            loop {
+                safe_sleep(Duration::MAX).await;
+            }
+        }
+
+        poll_fn(|cx| {
+            for server in self.servers.iter_mut() {
+                if let Poll::Ready(message) = pin!(server.read()).poll(cx) {
+                    return Poll::Ready(message);
+                }
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     /// Send client request to the shard(s) it should go to.
@@ -395,11 +432,14 @@ impl MultiBinding {
 pub(crate) mod test {
     use std::ops::{Deref, DerefMut};
 
+    use tokio::time::timeout;
+
     use crate::frontend::router::parser::ShardWithPriority;
-    use crate::net::{Parameter, Query};
+    use crate::net::{Parameter, Protocol, Query};
     use crate::parameters::Parameters;
 
     use super::super::super::linked_server::test::TestLinkedServer;
+    use super::super::test::having_route;
     use super::*;
 
     pub(crate) struct TestMultiBinding {
@@ -451,6 +491,7 @@ pub(crate) mod test {
                     None
                 },
                 is_read,
+                pending_error: None,
             };
 
             Self { binding, links }
@@ -529,5 +570,37 @@ pub(crate) mod test {
             ),
             "direct-to-shard with less shards does not have coverage"
         );
+    }
+
+    #[tokio::test]
+    async fn test_read_returns_unsupported_error_after_cancelled_drain() {
+        let mut binding = TestMultiBinding::new(2, true, false).await;
+        let mut request = ClientRequest::from(vec![
+            Query::new(
+                "SELECT 1::bigint AS customer_id, 2::bigint AS count, 3::bigint AS __pgdog_having_0",
+            )
+            .into(),
+            Query::new("SELECT pg_sleep(1)").into(),
+        ]);
+        request.route = Some(having_route("__pgdog_missing"));
+        binding.send(&request).await.unwrap();
+
+        assert_eq!(binding.read().await.unwrap().code(), 'T');
+
+        let cancelled = timeout(Duration::from_millis(200), binding.read()).await;
+        assert!(
+            cancelled.is_err(),
+            "the drain must wait for pg_sleep: {cancelled:?}"
+        );
+        assert!(binding.has_more_messages());
+
+        let result = timeout(Duration::from_secs(5), binding.read())
+            .await
+            .expect("the drain must finish");
+        assert!(
+            matches!(&result, Err(Error::MultiShard(err)) if err.is_unsupported()),
+            "{result:?}"
+        );
+        assert!(!binding.has_more_messages());
     }
 }

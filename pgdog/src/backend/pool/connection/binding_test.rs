@@ -1,10 +1,11 @@
-//! Tests for the two_pc function in binding.rs
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::{
         backend::{
-            pool::{Pool, PoolConfig, connection::binding::Binding},
+            Error,
+            pool::{Guard, Pool, PoolConfig, connection::binding::Binding},
             server::test::test_server,
         },
         frontend::{
@@ -14,11 +15,12 @@ mod tests {
                 parser::{Shard, ShardWithPriority},
             },
         },
+        state::State,
     };
 
     use super::super::DirectBinding;
     use super::super::multi_shard::MultiBinding;
-    use tokio::time::Instant;
+    use tokio::time::{Instant, sleep, timeout};
 
     async fn create_multishard_binding() -> Binding {
         // Create multiple test servers and pools to simulate shards
@@ -282,5 +284,107 @@ mod tests {
 
             _ => panic!("not an error"),
         };
+    }
+
+    async fn idle_in_transaction(shards: usize) -> (Vec<Pool>, Vec<Guard>) {
+        let mut pools = Vec::with_capacity(shards);
+        let mut guards = Vec::with_capacity(shards);
+
+        for _ in 0..shards {
+            let pool = Pool::new_test();
+            pool.launch();
+            let mut guard = pool.get_test().await.unwrap();
+            guard.execute("BEGIN").await.unwrap();
+            pools.push(pool);
+            guards.push(guard);
+        }
+
+        (pools, guards)
+    }
+
+    async fn terminate_backend(pid: i32) {
+        let mut killer = test_server().await;
+        killer
+            .execute(&format!("SELECT pg_terminate_backend({pid})"))
+            .await
+            .unwrap();
+    }
+
+    async fn assert_reads_fatal(binding: &mut Binding) {
+        let result = timeout(Duration::from_secs(5), binding.read())
+            .await
+            .expect("binding must read the FATAL sent by a terminated backend");
+
+        match result {
+            Err(Error::ExecutionError(err)) => assert_eq!(err.code, "57P01"),
+            other => panic!("expected FATAL 57P01, got {other:?}"),
+        }
+    }
+
+    async fn assert_healthy_after_checkin(pools: &[Pool]) {
+        timeout(Duration::from_secs(5), async {
+            while pools.iter().any(|pool| pool.lock().checked_out() > 0) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("servers must return to their pools");
+
+        for pool in pools {
+            assert!(
+                pool.healthy(),
+                "a backend terminated by Postgres must not mark the pool unhealthy"
+            );
+            let mut server = pool.get_test().await.unwrap();
+            server
+                .execute("SELECT 1")
+                .await
+                .expect("the pool must not give out the terminated backend");
+            drop(server);
+            pool.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_direct_binding_reads_fatal_from_terminated_idle_backend() {
+        let (pools, mut guards) = idle_in_transaction(1).await;
+        let guard = guards.pop().unwrap();
+        let pid = guard.id().pid;
+        let mut binding = Binding::Direct(DirectBinding::new(guard, 0, None, true));
+
+        terminate_backend(pid).await;
+        assert_reads_fatal(&mut binding).await;
+
+        let Binding::Direct(direct) = &binding else {
+            unreachable!("binding is direct");
+        };
+        assert_eq!(direct.stats().get_state(), State::ForceClose);
+
+        drop(binding);
+        assert_healthy_after_checkin(&pools).await;
+    }
+
+    #[tokio::test]
+    async fn test_multishard_binding_reads_fatal_from_terminated_idle_backend() {
+        let (pools, guards) = idle_in_transaction(2).await;
+        let pid = guards[0].id().pid;
+        let route = Route::read(ShardWithPriority::new_default_unset(Shard::All));
+        let mut binding =
+            Binding::MultiShard(MultiBinding::new(guards, vec![0, 1], &route, None, true));
+
+        terminate_backend(pid).await;
+        assert_reads_fatal(&mut binding).await;
+
+        let Binding::MultiShard(servers) = &binding else {
+            unreachable!("binding is multi-shard");
+        };
+        let states: Vec<_> = servers
+            .iter()
+            .map(|server| server.stats().get_state())
+            .collect();
+        assert_eq!(states, vec![State::ForceClose, State::IdleInTransaction]);
+
+        drop(binding);
+        assert_healthy_after_checkin(&pools).await;
     }
 }
