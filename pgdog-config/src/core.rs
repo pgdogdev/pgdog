@@ -254,6 +254,28 @@ impl Default for ConfigAndUsers {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl ConfigAndUsers {
+    /// Test configuration, with lower values for timeouts
+    pub fn new_test() -> Self {
+        Self {
+            config: Config::new_test(),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Config {
+    pub fn new_test() -> Self {
+        Self {
+            general: General::new_test(),
+            resharding: Resharding::new_test(),
+            ..Self::default()
+        }
+    }
+}
+
 pub fn parse_toml<T>(text: &str) -> Result<Deserialized<T>, toml::de::Error>
 where
     T: DeserializeOwned + WithUnknownFields,

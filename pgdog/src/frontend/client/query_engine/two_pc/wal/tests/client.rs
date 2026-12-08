@@ -135,6 +135,9 @@ impl TwoPcTestClient {
     }
 
     pub(super) async fn recover(&self) -> Manager {
+        if let Some(wal) = self.manager.wal() {
+            wal.shutdown();
+        }
         let manager = Manager::init();
         manager
             .enable_wal(
@@ -146,6 +149,15 @@ impl TwoPcTestClient {
             .await
             .unwrap();
         manager
+    }
+
+    pub(super) async fn rotate_wal(&self) {
+        self.manager
+            .wal()
+            .expect("WAL is enabled")
+            .rotate()
+            .await
+            .expect("rotate WAL segment");
     }
 
     pub(super) async fn shutdown(&self) {

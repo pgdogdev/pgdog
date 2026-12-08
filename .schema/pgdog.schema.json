@@ -238,8 +238,10 @@
     "resharding": {
       "$ref": "#/$defs/Resharding",
       "default": {
+        "cutover_traffic_stop_check_interval": 1000,
         "post_data_validation": "during_replication",
         "replication_slot_drop_timeout": 30000,
+        "replication_status_interval": 1000,
         "retry_delay": 1000,
         "retry_max_attempts": 10,
         "state_heartbeat_interval": 5000,
@@ -2120,6 +2122,13 @@
     "Resharding": {
       "type": "object",
       "properties": {
+        "cutover_traffic_stop_check_interval": {
+          "description": "How often, in milliseconds, a cutover compares the replication lag\nwith `cutover_traffic_stop_threshold`.\n_Default:_ `1000` (1 second)",
+          "type": "integer",
+          "format": "uint64",
+          "default": 1000,
+          "minimum": 0
+        },
         "post_data_validation": {
           "$ref": "#/$defs/PostDataValidationStage",
           "default": "during_replication"
@@ -2129,6 +2138,13 @@
           "type": "integer",
           "format": "uint64",
           "default": 30000,
+          "minimum": 0
+        },
+        "replication_status_interval": {
+          "description": "How often, in milliseconds, replication updates its task status\nwith the current progress and lag.\n_Default:_ `1000` (1 second)",
+          "type": "integer",
+          "format": "uint64",
+          "default": 1000,
           "minimum": 0
         },
         "retry_delay": {

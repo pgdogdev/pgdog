@@ -10,9 +10,12 @@ use crate::frontend::client::query_engine::two_pc::wal::SegmentRegistry;
 
 macro_rules! chaos_test {
     ($name:ident, $wal_segment_size:expr) => {
+        chaos_test!($name, $wal_segment_size, None);
+    };
+    ($name:ident, $wal_segment_size:expr, $checkpoint_interval:expr) => {
         #[tokio::test]
         async fn $name() {
-            recovery_cleans_up_aborted_clients($wal_segment_size, None).await;
+            recovery_cleans_up_aborted_clients($wal_segment_size, $checkpoint_interval).await;
         }
     };
 }
@@ -22,6 +25,16 @@ chaos_test!(test_recovery_with_100_byte_segments, 100);
 chaos_test!(test_recovery_with_1000_byte_segments, 1_000);
 chaos_test!(test_recovery_with_1_mb_segments, 1_000_000);
 chaos_test!(test_recovery_with_16_mb_segments, 16_000_000);
+chaos_test!(
+    test_recovery_with_50_byte_segments_and_checkpointer,
+    50,
+    Some(Duration::from_millis(10))
+);
+chaos_test!(
+    test_recovery_with_1000_byte_segments_and_checkpointer,
+    1_000,
+    Some(Duration::from_millis(10))
+);
 
 pub(super) async fn recovery_cleans_up_aborted_clients(
     wal_segment_size: usize,

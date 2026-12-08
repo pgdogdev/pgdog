@@ -6,7 +6,7 @@
     </picture>
 </p>
 
-[![CI](https://github.com/levkk/pgdog/actions/workflows/ci.yml/badge.svg)](https://github.com/levkk/pgdog/actions/workflows/ci.yml)
+[![Integration](https://github.com/pgdogdev/pgdog/actions/workflows/integration.yml/badge.svg)](https://github.com/pgdogdev/pgdog/actions/workflows/integration.yml)
 
 PgDog is an open source proxy for scaling PostgreSQL. It supports connection pooling, load balancing queries and sharding entire databases. Written in Rust, PgDog is fast, secure and can manage thousands of connections on commodity hardware.
 

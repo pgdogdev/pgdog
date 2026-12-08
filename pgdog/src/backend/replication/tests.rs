@@ -1,3 +1,5 @@
+#![allow(clippy::large_futures)]
+
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -41,12 +43,10 @@ async fn setup_replication_test(
     schema: &str,
     destination: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut test_config = ConfigAndUsers::default();
+    let mut test_config = ConfigAndUsers::new_test();
     test_config.config.replication.pg_dump_path = config().config.replication.pg_dump_path.clone();
     for database in [schema, destination] {
-        admin
-            .execute_checked(format!("CREATE DATABASE {database} TEMPLATE template0"))
-            .await?;
+        reset_test_database(admin, database).await?;
         test_config.config.databases.push(Database {
             name: database.into(),
             host: "127.0.0.1".into(),
@@ -216,55 +216,100 @@ async fn create_tables(
     Ok((source_server, dest_server))
 }
 
+async fn reset_test_database(
+    admin: &mut Server,
+    database: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match admin
+        .execute_checked(format!("CREATE DATABASE {database} TEMPLATE template0"))
+        .await
+    {
+        Ok(_) => return Ok(()),
+        Err(BackendError::ExecutionError(error)) if error.code == "42P04" => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    admin
+        .fetch_all::<String>(format!(
+            "SELECT pg_terminate_backend(pid)::text FROM pg_stat_activity \
+             WHERE datname = '{database}' AND pid <> pg_backend_pid()"
+        ))
+        .await?;
+    drop_test_slots(admin, database).await?;
+
+    let mut server = Server::connect(
+        &Address {
+            database_name: database.into(),
+            ..Address::new_test()
+        },
+        ServerOptions::default(),
+        ConnectReason::Resharding,
+        Default::default(),
+    )
+    .await?;
+    server
+        .execute_checked(
+            "DO $$ DECLARE item record; BEGIN \
+             FOR item IN SELECT pubname FROM pg_publication LOOP \
+             EXECUTE format('DROP PUBLICATION %I', item.pubname); END LOOP; \
+             FOR item IN SELECT nspname FROM pg_namespace \
+             WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' LOOP \
+             EXECUTE format('DROP SCHEMA %I CASCADE', item.nspname); END LOOP; \
+             END $$; \
+             CREATE SCHEMA public",
+        )
+        .await?;
+    Ok(())
+}
+
+async fn drop_test_slots(
+    admin: &mut Server,
+    database: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let slots: Vec<String> = admin
+        .fetch_all(format!(
+            "SELECT slot_name::text FROM pg_replication_slots WHERE database = '{database}'"
+        ))
+        .await?;
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let mut server = Server::connect(
+        &Address {
+            database_name: database.into(),
+            ..Address::new_test()
+        },
+        ServerOptions::new_replication(),
+        ConnectReason::Resharding,
+        Default::default(),
+    )
+    .await?;
+    for slot in slots {
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            server.execute_checked(format!("DROP_REPLICATION_SLOT {slot} WAIT")),
+        )
+        .await?
+        {
+            Ok(_) => {}
+            Err(BackendError::ExecutionError(error)) if error.code == "42704" => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 async fn cleanup_replication_test(
     admin: &mut Server,
     original_config: &ConfigAndUsers,
     test_databases: [&str; 2],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cleanup = Box::pin(async {
-        for database in test_databases {
-            let slots: Vec<String> = admin
-                .fetch_all(format!(
-                    "SELECT slot_name FROM pg_replication_slots WHERE database = '{database}'"
-                ))
-                .await?;
-            if slots.is_empty() {
-                continue;
-            }
-            let mut server = Server::connect(
-                &Address {
-                    database_name: database.into(),
-                    ..Address::new_test()
-                },
-                ServerOptions::new_replication(),
-                ConnectReason::Resharding,
-                Default::default(),
-            )
-            .await?;
-            for slot in slots {
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    server.execute_checked(format!("DROP_REPLICATION_SLOT {slot} WAIT")),
-                )
-                .await?
-                {
-                    Ok(_) => {}
-                    Err(BackendError::ExecutionError(error)) if error.code == "42704" => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        Ok::<_, Box<dyn std::error::Error>>(())
-    })
-    .await;
     set(original_config.clone())?;
     databases::reload_from_existing()?;
     for database in test_databases {
-        admin
-            .execute_checked(format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
-            .await?;
+        reset_test_database(admin, database).await?;
     }
-    cleanup
+    Ok(())
 }
 
 #[tokio::test]
@@ -720,19 +765,43 @@ async fn source_slots(
     Ok(slots)
 }
 
-async fn wait_for_temporary_source_slot(
+async fn block_copy(
     server: &mut Server,
+    schema: &str,
+    table: &str,
+    key: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    server
+        .execute_checked(format!(
+            "CREATE FUNCTION {schema}.block_{table}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock_shared({key}); RETURN NEW; END $$; \
+             CREATE TRIGGER block_copy BEFORE INSERT ON {schema}.{table} \
+             FOR EACH ROW EXECUTE FUNCTION {schema}.block_{table}(); \
+             ALTER TABLE {schema}.{table} ENABLE ALWAYS TRIGGER block_copy"
+        ))
+        .await?;
+    server
+        .execute_checked(format!("SELECT pg_advisory_lock({key})"))
+        .await?;
+    Ok(())
+}
+
+async fn wait_for_blocked_copies(
+    server: &mut Server,
+    count: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let slots: Vec<String> = server
+            let waiting: Vec<i64> = server
                 .fetch_all(
-                    "SELECT slot_name FROM pg_replication_slots \
-                     WHERE temporary AND left(slot_name, 8) = '__pgdog_'"
+                    "SELECT count(*) FROM pg_locks \
+                     WHERE locktype = 'advisory' AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database \
+                     WHERE datname = current_database())"
                         .to_string(),
                 )
                 .await?;
-            if !slots.is_empty() {
+            if waiting.first() >= Some(&count) {
                 return Ok::<_, Box<dyn std::error::Error>>(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -825,25 +894,30 @@ async fn copy_data_cancelled_during_copy_removes_its_slots()
     let mut admin = test_server().await;
     let result = async {
         setup_replication_test(&mut admin, schema, destination).await?;
-        let (mut server, _dest_server) = create_tables(schema, destination, 200_000).await?;
+        let (mut server, mut dest_server) = create_tables(schema, destination, 50_000).await?;
+        block_copy(&mut dest_server, schema, "main", 1).await?;
 
         let (task, _state) = copy_data_task(schema, destination).await?;
         let id = task.id();
 
-        wait_for_reshard_status(id, ReshardStatus::SyncingData).await?;
-        wait_for_temporary_source_slot(&mut server).await?;
+        wait_for_blocked_copies(&mut dest_server, 1).await?;
+        let slots = source_slots(&mut server, schema).await?;
 
         tasks_storage().cancel_task(id);
         let outcome = tokio::time::timeout(Duration::from_secs(90), task).await?;
+        dest_server
+            .execute_checked("SELECT pg_advisory_unlock(1)")
+            .await?;
         let leftover = source_slots(&mut server, schema).await?;
 
-        Ok::<_, Box<dyn std::error::Error>>((outcome, leftover))
+        Ok::<_, Box<dyn std::error::Error>>((slots, outcome, leftover))
     }
     .await;
 
     cleanup_replication_test(&mut admin, &original_config, [schema, destination]).await?;
 
-    let (outcome, leftover) = result?;
+    let (slots, outcome, leftover) = result?;
+    assert!(!slots.is_empty(), "the copy must run with its slots");
     assert!(
         outcome.is_err(),
         "a cancelled copy must not report success: {outcome:?}"

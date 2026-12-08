@@ -573,7 +573,9 @@ impl Task for ReplicationClusterTask {
         )
         .await;
 
-        let mut report = safe_interval(Duration::from_secs(1));
+        let mut report = safe_interval(Duration::from_millis(
+            config().config.resharding.replication_status_interval,
+        ));
         let mut stop = stop;
         let mut drain = false;
         let result = async {

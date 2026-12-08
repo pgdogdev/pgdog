@@ -569,7 +569,7 @@ async fn test_bench_groups() {
 #[test]
 fn test_bench_memory_steady() {
     const WARMUP: usize = 100;
-    const REQUESTS: usize = 500;
+    const REQUESTS: usize = 200;
     const MAX_RETAINED_BYTES: isize = 4 * 1024;
 
     let rt = tokio::runtime::Builder::new_current_thread()

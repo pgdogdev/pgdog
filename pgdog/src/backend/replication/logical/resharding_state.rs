@@ -1059,7 +1059,7 @@ mod test {
 
         let reused = inner_with_slots(&source, name).await;
         drop(reused);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(slot_count(&mut publication.server, name).await, created);
 
         drop(owner);

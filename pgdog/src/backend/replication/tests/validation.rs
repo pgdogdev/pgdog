@@ -3,7 +3,8 @@ use std::panic::AssertUnwindSafe;
 use futures::FutureExt;
 use pgdog_config::resharding::PostDataValidationStage;
 use pgdog_stats::{
-    ReplicationStatus, ReshardingDirection, SyncState, TaskDefinitionKind, TaskProgress,
+    ReplicationClusterStatus, ReplicationStatus, ReshardingDirection, SyncState,
+    TaskDefinitionKind, TaskProgress,
 };
 
 use super::*;
@@ -183,6 +184,30 @@ async fn wait_for_validation(
     Ok(validations)
 }
 
+async fn wait_for_replication_lag(root: TaskId) -> Result<(), Box<dyn std::error::Error>> {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let mut known = false;
+            tasks_storage().for_each(|task| {
+                if task.root_id == root
+                    && let TaskStatus::ReplicationCluster(ReplicationClusterStatus::Replicating {
+                        progress,
+                        ..
+                    }) = task.state().status
+                {
+                    known |= progress.lag_bytes.is_some();
+                }
+            });
+            if known {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 async fn fk_validated(database: &str) -> Result<bool, Box<dyn std::error::Error>> {
     let mut server = Server::connect(
         &Address {
@@ -258,7 +283,6 @@ async fn post_data_validation_off_does_not_validate() -> TestResult {
             let task = fixture.start(CutoverMode::Manual);
             let id = task.id();
             wait_for_replication_status(id, ReplicationStatus::Replicating).await?;
-            tokio::time::sleep(Duration::from_secs(2)).await;
             assert_eq!(validation_tasks(id), Vec::<TaskProgress>::new());
 
             let outcome = stop(task).await?;
@@ -335,7 +359,6 @@ async fn post_data_validation_after_cutover_keeps_replicating() -> TestResult {
 
             assert!(ReplicationTask::trigger_cutover(Some(id)));
             wait_for_replication_status(id, ReplicationStatus::Replicating).await?;
-            tokio::time::sleep(Duration::from_secs(2)).await;
             let validations = validation_tasks(id);
             assert_eq!(
                 validations.len(),
@@ -370,11 +393,19 @@ async fn post_data_validation_during_replication_gates_cutover() -> TestResult {
 
             let task = fixture.start(CutoverMode::Auto);
             let id = task.id();
-            wait_for_validation(id, |validations| !validations.is_empty()).await?;
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            wait_for_replication_lag(id).await?;
+            tokio::time::sleep(Duration::from_millis(
+                config()
+                    .config
+                    .resharding
+                    .cutover_traffic_stop_check_interval
+                    * 3,
+            ))
+            .await;
             let validations = validation_tasks(id);
             assert!(
-                validations.iter().all(|progress| !progress.is_terminal()),
+                !validations.is_empty()
+                    && validations.iter().all(|progress| !progress.is_terminal()),
                 "validation must still wait for the lock: {validations:?}"
             );
             assert_eq!(replication_status(id), Some(ReplicationStatus::Replicating));

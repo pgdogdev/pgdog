@@ -486,7 +486,7 @@ mod test {
         let config = Config {
             max: 1,
             min: 1,
-            checkout_timeout: Duration::from_secs(1),
+            checkout_timeout: Duration::from_millis(250),
             ..Config::default()
         };
 

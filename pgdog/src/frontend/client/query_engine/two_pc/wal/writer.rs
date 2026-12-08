@@ -90,6 +90,16 @@ impl WalWriter {
         Ok(())
     }
 
+    pub(super) async fn rotate(&self) -> Result<(), Error> {
+        // Hold the mutex while we swap,
+        // so we can check if the swapping is taking place externally.
+        let mut next_segment_id = self.next_segment_id.lock().await;
+        let segment_id = *next_segment_id;
+        *next_segment_id += 1;
+
+        self.swap(segment_id).await
+    }
+
     /// Create new WAL writer at segment position.
     ///
     /// Segment IDs are monotonically increasing, just like the Postgres LSN.
@@ -159,17 +169,8 @@ impl WalWriter {
                 continue;
             }
 
-            // Hold the mutex while we swap,
-            // so we can check if the swapping is taking place externally.
-            let mut next_segment_id = self.next_segment_id.lock().await;
-            let segment_id = *next_segment_id;
-            *next_segment_id += 1;
-
-            match self.swap(segment_id).await {
-                Ok(_) => (),
-                Err(err) => {
-                    error!("[2pc] writer couldn't rotate WAL segments: {err}");
-                }
+            if let Err(err) = self.rotate().await {
+                error!("[2pc] writer couldn't rotate WAL segments: {err}");
             }
         }
 

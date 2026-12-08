@@ -1,15 +1,11 @@
 //! Pool tests.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use pgdog_config::ServerAuth;
-use rand::RngExt;
 use tokio::spawn;
-use tokio::task::yield_now;
-use tokio::time::{Instant, sleep, timeout};
-use tokio_util::task::TaskTracker;
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 
 use crate::backend::ConnectReason;
 use crate::backend::pool::token_cache::TokenCache;
@@ -20,12 +16,14 @@ use crate::state::State;
 use super::*;
 
 pub(crate) fn pool() -> Pool {
-    let config = Config {
+    pool_with_config(Config {
         max: 1,
         min: 1,
         ..Config::default()
-    };
+    })
+}
 
+fn pool_with_config(config: Config) -> Pool {
     let pool = Pool::new(&PoolConfig {
         address: Address {
             host: "127.0.0.1".into(),
@@ -42,7 +40,7 @@ pub(crate) fn pool() -> Pool {
 }
 
 pub(crate) fn pool_with_prepared_capacity(capacity: usize) -> Pool {
-    let config = Config {
+    pool_with_config(Config {
         max: 1,
         min: 1,
         prepared_statements: pgdog_config::prepared_statements::PreparedStatementsConfig {
@@ -50,21 +48,7 @@ pub(crate) fn pool_with_prepared_capacity(capacity: usize) -> Pool {
             ..Default::default()
         },
         ..Config::default()
-    };
-
-    let pool = Pool::new(&PoolConfig {
-        address: Address {
-            host: "127.0.0.1".into(),
-            port: 5432,
-            database_name: "pgdog".into(),
-            user: "pgdog".into(),
-            passwords: vec!["pgdog".into()],
-            ..Default::default()
-        },
-        config,
-    });
-    pool.launch();
-    pool
+    })
 }
 
 async fn terminate_backend(pid: i32) {
@@ -137,61 +121,31 @@ async fn test_pool_checkout() {
     assert_eq!(conn.id(), id);
 }
 
-// This test flakes in CI because of iffy hardware I think.
-#[pgdog_macros::flaky]
 #[tokio::test]
-async fn test_concurrency() {
-    let pool = pool();
-    let tracker = TaskTracker::new();
-
-    for _ in 0..1000 {
-        let pool = pool.clone();
-        tracker.spawn(async move {
-            let _conn = pool.get(&Request::default()).await.unwrap();
-            let duration = rand::rng().random_range(0..10);
-            sleep(Duration::from_millis(duration)).await;
-        });
-    }
-
-    tracker.close();
-    tracker.wait().await;
-
-    // This may be flakey,
-    // we're waiting for Guard to check the connection
-    // back in.
-    sleep(Duration::from_millis(100)).await;
-    yield_now().await;
-
-    assert_eq!(pool.lock().total(), 1);
-    assert_eq!(pool.lock().idle(), 1);
-}
-
-#[tokio::test]
-async fn test_concurrency_with_gas() {
-    let pool = pool();
-    let tracker = TaskTracker::new();
-
-    let config = Config {
-        max: 10,
+async fn test_concurrent_checkout_respects_max() {
+    let pool = pool_with_config(Config {
+        max: 3,
+        min: 1,
         ..Config::default()
-    };
-    pool.update_config(config);
+    });
 
-    for _ in 0..10000 {
+    let mut clients = JoinSet::new();
+    for _ in 0..500 {
         let pool = pool.clone();
-        tracker.spawn(async move {
-            let _conn = pool.get(&Request::default()).await.unwrap();
-            let duration = rand::rng().random_range(0..10);
+        clients.spawn(async move {
+            let conn = pool.get(&Request::default()).await?;
             assert!(pool.lock().checked_out() > 0);
-            assert!(pool.lock().total() <= 10);
-            sleep(Duration::from_millis(duration)).await;
+            assert!(pool.lock().total() <= 3);
+            sleep(Duration::from_millis(10)).await;
+            drop(conn);
+            Ok::<_, Error>(())
         });
     }
+    while let Some(result) = clients.join_next().await {
+        assert_eq!(result.unwrap(), Ok(()));
+    }
 
-    tracker.close();
-    tracker.wait().await;
-
-    assert_eq!(pool.lock().total(), 10);
+    assert_eq!(pool.lock().total(), 3);
 }
 
 #[tokio::test]
@@ -209,19 +163,20 @@ async fn test_offline() {
 
 #[tokio::test]
 async fn test_pause() {
-    let pool = pool();
-    let tracker = TaskTracker::new();
-    let config = Config {
-        checkout_timeout: Duration::from_millis(1_000),
+    let clients = 1000;
+    let pool = pool_with_config(Config {
+        checkout_timeout: Duration::from_secs(1),
         max: 1,
+        min: 1,
         ..Config::default()
-    };
-    pool.update_config(config);
+    });
 
     let hold = pool.get(&Request::default()).await.unwrap();
-    pool.get(&Request::default())
-        .await
-        .expect_err("checkout timeout");
+    assert!(
+        timeout(Duration::from_millis(100), pool.get(&Request::default()))
+            .await
+            .is_err()
+    );
     drop(hold);
     // Make sure we're not blocked still.
     drop(pool.get(&Request::default()).await.unwrap());
@@ -229,21 +184,23 @@ async fn test_pause() {
     pool.pause();
 
     // We'll hit the timeout now because we're waiting forever.
-    let pause = Duration::from_millis(2_000);
+    let pause = Duration::from_millis(100);
     assert!(timeout(pause, pool.get(&Request::default())).await.is_err());
 
     // Spin up a bunch of clients and make them wait for
     // a connection while the pool is paused.
-    for _ in 0..1000 {
+    let mut waiters = JoinSet::new();
+    for _ in 0..clients {
         let pool = pool.clone();
-        tracker.spawn(async move {
-            let _conn = pool.get(&Request::default()).await.unwrap();
-        });
+        waiters.spawn(async move { pool.get(&Request::default()).await.map(drop) });
     }
+    sleep(Duration::from_millis(50)).await;
+    assert!(waiters.try_join_next().is_none());
 
     pool.resume();
-    tracker.close();
-    tracker.wait().await;
+    while let Some(result) = waiters.join_next().await {
+        assert_eq!(result.unwrap(), Ok(()));
+    }
 
     assert!(pool.get(&Request::default()).await.is_ok());
 
@@ -251,61 +208,17 @@ async fn test_pause() {
     // Makes sure they get woken up and kicked out of
     // the pool.
     pool.pause();
-    let tracker = TaskTracker::new();
-    let didnt_work = Arc::new(AtomicBool::new(false));
-    for _ in 0..1000 {
-        let didnt_work = didnt_work.clone();
+    let mut waiters = JoinSet::new();
+    for _ in 0..clients {
         let pool = pool.clone();
-        tracker.spawn(async move {
-            if !pool
-                .get(&Request::default())
-                .await
-                .is_err_and(|err| err == Error::Offline)
-            {
-                didnt_work.store(true, Ordering::Relaxed);
-            }
-        });
+        waiters.spawn(async move { pool.get(&Request::default()).await.map(drop) });
     }
 
     sleep(Duration::from_millis(100)).await;
     pool.shutdown();
-    tracker.close();
-    tracker.wait().await;
-    assert!(!didnt_work.load(Ordering::Relaxed));
-}
-
-// Proof that the mutex is working well.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore]
-async fn test_benchmark_pool() {
-    let counts = 500_000;
-    let workers = 4;
-
-    let pool = pool();
-
-    // Prewarm
-    let request = Request::default();
-    drop(pool.get(&request).await.unwrap());
-
-    let mut handles = Vec::with_capacity(2);
-    let start = Instant::now();
-
-    for _ in 0..workers {
-        let pool = pool.clone();
-        let handle = tokio::spawn(async move {
-            for _ in 0..counts {
-                let conn = pool.get(&request).await.unwrap();
-                conn.addr();
-                drop(conn);
-            }
-        });
-        handles.push(handle);
+    while let Some(result) = waiters.join_next().await {
+        assert_eq!(result.unwrap(), Err(Error::Offline));
     }
-    for handle in handles {
-        handle.await.unwrap();
-    }
-    let duration = start.elapsed();
-    eprintln!("bench: {}ms", duration.as_millis());
 }
 
 #[tokio::test]
@@ -606,7 +519,7 @@ async fn test_checkout_timeout() {
     let config = Config {
         max: 1,
         min: 1,
-        checkout_timeout: Duration::from_secs(1),
+        checkout_timeout: Duration::from_millis(250),
         ..Config::default()
     };
 

@@ -217,7 +217,8 @@ Two behaviours are specific to the resharding context:
 
 ### Cutover phases
 
-**Phase 1 — `CutoverPolicy::wait_for_stop_threshold()`**: polls lag every 1 second. It returns
+**Phase 1 — `CutoverPolicy::wait_for_stop_threshold()`**: polls lag every
+`[resharding] cutover_traffic_stop_check_interval` ms (default 1000). It returns
 when `lag ≤ cutover_traffic_stop_threshold`. `Migration::prepare_cutover` then:
 1. Calls `MaintenanceMode::stop_traffic()`, which calls `maintenance_mode::start(None)` — new
    queries queue behind a barrier.
