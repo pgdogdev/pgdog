@@ -57,6 +57,10 @@ fn is_integer_type(type_name: &str) -> bool {
     )
 }
 
+fn is_bigint_type(type_name: &str) -> bool {
+    matches!(type_name, "int8" | "bigint")
+}
+
 /// Determine if a column should be converted to bigint.
 ///
 /// A column should be converted if:
@@ -83,7 +87,7 @@ fn should_convert_to_bigint<'a>(
         return false;
     };
 
-    if parent_type != "int8" {
+    if !is_bigint_type(parent_type) {
         return false;
     }
 
@@ -414,7 +418,7 @@ impl PgDumpOutput {
                     };
                     if column_types
                         .get(&column)
-                        .is_some_and(|t| is_integer_type(t) || matches!(*t, "int8" | "bigint"))
+                        .is_some_and(|t| is_integer_type(t) || is_bigint_type(t))
                     {
                         result.insert(column);
                     }
@@ -598,7 +602,7 @@ impl PgDumpOutput {
                     // Store original type for non-converted columns
                     let type_str = match last_name.sval() {
                         Some("int4") => "int4",
-                        Some("int8") => "int8",
+                        Some(name) if is_bigint_type(name) => "int8",
                         _ => continue, // Only track integer types
                     };
                     result.insert((table, col_def.colname().unwrap_or_default()), type_str);
