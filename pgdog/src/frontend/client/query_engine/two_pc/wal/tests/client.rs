@@ -148,6 +148,15 @@ impl TwoPcTestClient {
         manager
     }
 
+    pub(super) async fn rotate_wal(&self) {
+        self.manager
+            .wal()
+            .expect("WAL is enabled")
+            .rotate()
+            .await
+            .expect("rotate WAL segment");
+    }
+
     pub(super) async fn shutdown(&self) {
         self.manager.shutdown().await;
     }

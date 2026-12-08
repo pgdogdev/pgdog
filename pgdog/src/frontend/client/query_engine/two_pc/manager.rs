@@ -108,6 +108,11 @@ impl Manager {
         self.inner.lock().transactions.get(transaction).cloned()
     }
 
+    #[cfg(test)]
+    pub(super) fn wal(&self) -> Option<Arc<WalWriter>> {
+        self.wal.load_full()
+    }
+
     /// Get all active two-phase transactions.
     pub(crate) fn transactions(&self) -> HashMap<TwoPcTransaction, TransactionInfo> {
         self.inner.lock().transactions.clone()

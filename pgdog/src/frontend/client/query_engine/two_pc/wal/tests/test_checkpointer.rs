@@ -43,6 +43,11 @@ async fn checkpointer_recycles_wal_segments(wal_segment_size: usize) {
     .await
     .expect("clients should generate multiple WAL segments");
 
+    // force the wal rotation and trigger cleanup for unused parts.
+    // without this, some data in current segment can refer the old
+    // segments and therefore blocking it from cleanup.
+    client.rotate_wal().await;
+
     timeout(Duration::from_secs(5), async {
         loop {
             if SegmentRegistry::get().len() == 1 {
