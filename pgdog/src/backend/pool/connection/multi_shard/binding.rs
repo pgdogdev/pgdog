@@ -1,6 +1,7 @@
 use std::slice::{Iter, IterMut};
+use std::time::Duration;
 
-use futures::future::{join_all, try_join_all};
+use futures::future::{join_all, select_all, try_join_all};
 
 use crate::backend::Error;
 use crate::frontend::client::query_engine::{
@@ -13,6 +14,7 @@ use crate::frontend::{
 use crate::net::{Bind, FrontendPid, Message, ProtocolMessage};
 
 use crate::parameters::ParameterStore;
+use crate::util::safe_sleep;
 
 use super::{
     super::{Guard, LinkedServer, buffer::having::HavingInputs},
@@ -180,12 +182,14 @@ impl MultiBinding {
 
     /// Read 1 message from one of the shards, in the right order.
     ///
-    /// This handles everything, incl. sorting, aggregation, etc.
-    pub(crate) async fn read(&mut self) -> Result<Option<Message>, Error> {
+    /// This handles everything, incl. sorting, aggregation, etc. When no server
+    /// owes a response, wait for a message any server sends without a request,
+    /// e.g., a FATAL error before Postgres closes the connection.
+    pub(crate) async fn read(&mut self) -> Result<Message, Error> {
         loop {
             // Return all sorted data rows if any.
             if let Some(message) = self.state.get_server_message() {
-                return Ok(Some(message));
+                return Ok(message);
             }
 
             let mut read = false;
@@ -202,7 +206,7 @@ impl MultiBinding {
                 match self.state.handle_server_message(message) {
                     Ok(message) => {
                         if let Some(message) = message {
-                            return Ok(Some(message));
+                            return Ok(message);
                         }
                     }
                     Err(err) => {
@@ -219,6 +223,7 @@ impl MultiBinding {
             // e.g., the aggregate the user requested is not supported,
             // we drain the servers, abort the request, and return the error.
             if let Some(err) = multi_shard_err.take() {
+                // WARN: this is not cancellation safe, and if cancelled some of the servers could be left undrained.
                 let futures = self.servers.iter_mut().map(|server| server.drain_pending());
                 try_join_all(futures).await?;
                 return Err(err.into());
@@ -229,7 +234,20 @@ impl MultiBinding {
             }
         }
 
-        Ok(None)
+        self.query_complete();
+
+        if self.servers.is_empty() {
+            loop {
+                safe_sleep(Duration::MAX).await;
+            }
+        }
+
+        let reads = self
+            .servers
+            .iter_mut()
+            .map(|server| Box::pin(server.read()));
+        let (message, _, _) = select_all(reads).await;
+        message
     }
 
     /// Send client request to the shard(s) it should go to.

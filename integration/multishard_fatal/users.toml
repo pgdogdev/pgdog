@@ -1,4 +1,0 @@
-[[users]]
-name = "pgdog"
-database = "multishard_fatal"
-password = "pgdog"
