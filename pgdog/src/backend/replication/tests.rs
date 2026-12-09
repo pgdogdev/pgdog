@@ -14,6 +14,7 @@ use super::logical::publisher::replication_progress::ReplicationProgress;
 use super::logical::resharding_state::ReshardingState;
 use super::logical::run::ReshardingCommand;
 use super::logical::run::copy::CopyMarkers;
+use super::logical::run::replication::prepare_replication;
 use crate::{
     api::{
         ReshardingError,
@@ -149,7 +150,7 @@ async fn copy_table(
     address: &Address,
 ) -> Result<Table, Box<dyn std::error::Error>> {
     let run = ReshardingId::generate();
-    CopyMarkers::connect(dest, run).await?;
+    CopyMarkers::new(dest, run).await?;
     let pool = Arc::new(WorkerPool::new(
         vec![address.clone()],
         NonZeroUsize::new(1).unwrap(),
@@ -285,12 +286,12 @@ async fn rollback_test_prepared_transactions(
     admin: &mut Server,
     database: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let gids: Vec<String> = admin
+    let names: Vec<String> = admin
         .fetch_all(format!(
             "SELECT gid FROM pg_prepared_xacts WHERE database = '{database}'"
         ))
         .await?;
-    if gids.is_empty() {
+    if names.is_empty() {
         return Ok(());
     }
     let mut server = Server::connect(
@@ -303,9 +304,9 @@ async fn rollback_test_prepared_transactions(
         Default::default(),
     )
     .await?;
-    for gid in gids {
+    for name in names {
         server
-            .execute_checked(format!("ROLLBACK PREPARED {}", quote_literal(&gid)))
+            .execute_checked(format!("ROLLBACK PREPARED {}", quote_literal(&name)))
             .await?;
     }
     Ok(())
@@ -396,8 +397,7 @@ async fn wait_for_replication_finishes_with_unrelated_writes()
             .maybe_replication_slot(Some(schema.into()))
             .build()?;
         state.create_slots(&CancellationToken::new()).await?;
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await?;
         let (task, stop) = start_replication(&state);
         let result = async {

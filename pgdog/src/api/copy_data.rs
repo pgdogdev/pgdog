@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,8 +12,8 @@ use crate::backend::replication::data_sync::{
 use crate::backend::replication::logical::Error;
 use crate::backend::replication::logical::resharding_state::ReshardingState;
 use crate::backend::replication::logical::run::Stage;
-use crate::backend::replication::logical::run::copy::CopyParts;
-use crate::backend::replication::publisher::{Table, resolve_resharding_replicas};
+use crate::backend::replication::logical::run::copy::{CopyMarkerKey, CopyMarkers, CopyState};
+use crate::backend::replication::publisher::{ShardTables, Table, resolve_resharding_replicas};
 use crate::tasks;
 use crate::util::safe_sleep;
 use crate::util::stats::average_rate;
@@ -71,11 +70,8 @@ impl Task for CopyDataTask {
 
         ctx.set_status(CopyDataStage::ValidatingTables.into());
         validate_replica_identity(&state.tables())?;
-        let CopyParts {
-            run,
-            done,
-            pending: mut tables,
-        } = state.prepare_copy().await?;
+        let mut copy = CopyState::load(state).await?;
+        let run = state.record()?.id;
 
         ctx.set_status(CopyDataStage::CreatingSlots.into());
         if !state.has_slots() {
@@ -89,7 +85,7 @@ impl Task for CopyDataTask {
                 source
                     .shards()
                     .iter()
-                    .map(|shard| tables.get(&shard.number()).map_or(0, |t| t.len() as u64))
+                    .map(|shard| copy.pending_count(shard.number()) as u64)
                     .collect(),
             ),
         });
@@ -97,8 +93,8 @@ impl Task for CopyDataTask {
         let handles = TableTaskHandles::new();
 
         for shard in source.shards().iter() {
-            let shard_tables = tables.remove(&shard.number()).unwrap_or_default();
-            let copied = done.get(&shard.number()).map_or(0, Vec::len);
+            let shard_tables = copy.take_pending(shard.number());
+            let copied = copy.done_count(shard.number());
 
             info!(
                 "table sync starting for {} tables, {copied} already copied, shard={}",
@@ -142,12 +138,8 @@ impl Task for CopyDataTask {
             }
         }
 
-        let mut result = Self::drain_handles(&ctx, handles).await?;
-        for (shard, tables) in done {
-            result.entry(shard).or_default().extend(tables);
-        }
-
-        state.set_tables(result);
+        let copied = Self::drain_handles(&ctx, handles).await?;
+        state.set_tables(copy.into_tables(copied));
 
         Ok(())
     }
@@ -157,9 +149,9 @@ impl CopyDataTask {
     async fn drain_handles(
         ctx: &TaskContext<CopyDataTask>,
         mut handles: TableTaskHandles,
-    ) -> Result<HashMap<usize, Vec<Table>>, Error> {
+    ) -> Result<ShardTables, Error> {
         let mut result = Ok(());
-        let mut result_map: HashMap<usize, Vec<Table>> = HashMap::new();
+        let mut result_map = ShardTables::new();
 
         while let Some(res) = handles.next().await {
             if let Ok(Ok((shard, table))) = res {
@@ -229,7 +221,7 @@ impl Task for TableDataSyncTask {
             ctx.set_status(status.clone());
 
             let committed = if attempt > 0 {
-                sync.committed(&self.table).await
+                self.committed_table().await
             } else {
                 Ok(None)
             };
@@ -276,6 +268,24 @@ impl Task for TableDataSyncTask {
 }
 
 impl TableDataSyncTask {
+    async fn committed_table(&self) -> Result<Option<Table>, Error> {
+        let key = CopyMarkerKey::new(&self.table, self.source_shard);
+        let lsn = CopyMarkers::new(&self.dest, self.run)
+            .await?
+            .committed_lsn(&key)
+            .await?;
+        Ok(lsn.map(|lsn| {
+            info!(
+                "data sync for \"{}\".\"{}\" was already committed at lsn {lsn}",
+                self.table.table.schema, self.table.table.name
+            );
+            Table {
+                lsn,
+                ..self.table.clone()
+            }
+        }))
+    }
+
     async fn copy_attempt(
         &self,
         ctx: &TaskContext<Self>,

@@ -1,73 +1,66 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::time::Duration;
 
 use derive_more::Display;
-use futures::future::join_all;
-use indexmap::IndexMap;
 use pgdog_postgres_types::Oid;
 use pgdog_stats::ReshardingId;
+use tokio::time::sleep;
 use tracing::info;
 
 use super::super::Error;
 use super::super::publisher::Table;
-use super::super::subscriber::connect_primary;
-use super::queries::{Query, columns};
 use crate::backend::replication::publisher::Lsn;
 use crate::backend::{Cluster, Error as BackendError, Server};
-use crate::net::messages::data_types::FromDataType;
-use crate::net::{DataRow, Format};
 use crate::util::sql::quote_literal;
 
-mod parts;
+mod markers;
 mod queries;
-#[cfg(test)]
-pub(crate) mod test;
+mod state;
 
-pub(crate) use parts::CopyParts;
+pub(crate) use markers::CopyMarkers;
+pub(crate) use state::CopyState;
 
-use queries::{
-    CREATE_COPY_TABLE, DeleteMarkers, InsertMarker, MaxPreparedTransactions, PreparedTransactions,
-    SelectMarkers, marker_columns,
-};
+use queries::InsertMarker;
 
-const GID_PREFIX: &str = "__pgdog_rsh_";
-const UNDEFINED_OBJECT: &str = "42704";
+const COPY_TRANSACTION_PREFIX: &str = "__pgdog_rsh_";
+const ERR_CODE_UNDEFINED_OBJECT: &str = "42704";
+const ERR_CODE_PREPARED_BUSY: &str = "55000";
+const PREPARED_BUSY_ATTEMPTS: usize = 600;
+const PREPARED_BUSY_DELAY: Duration = Duration::from_millis(100);
 
-static MARKER_COLUMNS: LazyLock<IndexMap<&'static str, usize>> =
-    LazyLock::new(|| marker_columns!(index_map));
-
+/// Identifier of the [`CopyMarker`] in the resharding table
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Display)]
-#[display("{source_shard}_{oid}")]
-pub(crate) struct PartId {
+#[display("{source_shard}_{source_table_oid}")]
+pub(crate) struct CopyMarkerId {
     pub(crate) source_shard: usize,
-    pub(crate) oid: Oid,
+    pub(crate) source_table_oid: Oid,
 }
 
-impl PartId {
-    fn gid(self, run: ReshardingId, shard: usize) -> String {
+impl CopyMarkerId {
+    fn prepared_name(self, run: ReshardingId, shard: usize) -> String {
         format!("{}{self}_{shard}", run_prefix(run))
     }
 }
 
-/// Key of the copy_marker - the source info about table and shard.
+/// Key of the [`CopyMarker`] - [`CopyMarkerId`] with description info
+/// useful for debugging
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Display)]
 #[display(
-    "\"{schema}\".\"{name}\" (oid {}) from source shard {}",
-    id.oid,
+    "\"{schema}\".\"{name}\" (source oid {}) from source shard {}",
+    id.source_table_oid,
     id.source_shard
 )]
-pub(crate) struct PartKey {
-    pub(crate) id: PartId,
+pub(crate) struct CopyMarkerKey {
+    pub(crate) id: CopyMarkerId,
     pub(crate) schema: String,
     pub(crate) name: String,
 }
 
-impl PartKey {
+impl CopyMarkerKey {
     pub(crate) fn new(table: &Table, source_shard: usize) -> Self {
         Self {
-            id: PartId {
+            id: CopyMarkerId {
                 source_shard,
-                oid: table.identity.oid,
+                source_table_oid: table.identity.oid,
             },
             schema: table.table.schema.clone(),
             name: table.table.name.clone(),
@@ -75,10 +68,12 @@ impl PartKey {
     }
 }
 
+/// Entry in the pgdog.resharding_copy table that identifies
+/// the single table copy and it's progress
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CopyMarker {
     pub(crate) run: ReshardingId,
-    pub(crate) part: PartKey,
+    pub(crate) key: CopyMarkerKey,
     pub(crate) lsn: Lsn,
 }
 
@@ -87,201 +82,30 @@ impl CopyMarker {
         InsertMarker::sql(self)
     }
 
-    pub(crate) fn gid(&self, shard: usize) -> String {
-        self.part.id.gid(self.run, shard)
+    pub(crate) fn prepared_name(&self, shard: usize) -> String {
+        self.key.id.prepared_name(self.run, shard)
     }
-}
-
-#[derive(Debug)]
-pub(crate) struct CopyMarkers {
-    run: ReshardingId,
-    shards: Vec<Server>,
-}
-
-impl CopyMarkers {
-    pub(crate) async fn connect(dest: &Cluster, run: ReshardingId) -> Result<Self, Error> {
-        let shards = join_all(dest.shards().iter().map(|shard| async move {
-            let mut server = connect_primary(shard).await?;
-            server.execute_checked(CREATE_COPY_TABLE).await?;
-            Ok::<_, Error>(server)
-        }))
-        .await
-        .into_iter()
-        .collect::<Result<_, _>>()?;
-        Ok(Self { run, shards })
-    }
-
-    pub(crate) async fn require_prepared_transactions(
-        &mut self,
-        required: usize,
-    ) -> Result<(), Error> {
-        let maxima = join_all(
-            self.shards
-                .iter_mut()
-                .map(|server| server.fetch_all::<i64>(MaxPreparedTransactions::request(()))),
-        )
-        .await;
-        for (shard, max) in maxima.into_iter().enumerate() {
-            let max = max?.first().copied().unwrap_or_default();
-            if usize::try_from(max).unwrap_or_default() < required {
-                return Err(Error::PreparedTransactionsTooFew {
-                    shard,
-                    max,
-                    required,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn resolve(&mut self, part: Option<PartId>) -> Result<(), Error> {
-        let mut committed = HashSet::new();
-        for markers in self.read().await? {
-            committed.extend(markers.into_keys().map(|key| key.id));
-        }
-        let prefix = run_prefix(self.run);
-
-        let results = join_all(
-            self.shards
-                .iter_mut()
-                .enumerate()
-                .map(|(shard, server)| resolve_shard(server, shard, &prefix, &committed, part)),
-        )
-        .await;
-        results.into_iter().collect()
-    }
-
-    pub(crate) async fn done(
-        &mut self,
-        part: Option<PartId>,
-    ) -> Result<HashMap<PartKey, Lsn>, Error> {
-        let shards = self.read().await?;
-
-        let mut parts = HashMap::new();
-        for markers in &shards {
-            for (key, lsn) in markers {
-                if part.is_none_or(|part| part == key.id) {
-                    parts.insert(key.clone(), *lsn);
-                }
-            }
-        }
-
-        for (key, lsn) in &parts {
-            let missing: Vec<usize> = (0..shards.len())
-                .filter(|&shard| shards[shard].get(key) != Some(lsn))
-                .collect();
-            if !missing.is_empty() {
-                return Err(Error::CopyPartLost {
-                    part: key.to_string(),
-                    shards: missing,
-                });
-            }
-        }
-
-        Ok(parts)
-    }
-
-    pub(crate) async fn release(&mut self) -> Result<(), Error> {
-        self.resolve(None).await?;
-        let run = self.run;
-        let results = join_all(
-            self.shards
-                .iter_mut()
-                .map(|server| server.execute_checked(DeleteMarkers::request(run))),
-        )
-        .await;
-        for result in results {
-            result?;
-        }
-        Ok(())
-    }
-
-    async fn read(&mut self) -> Result<Vec<HashMap<PartKey, Lsn>>, Error> {
-        let run = self.run;
-        let rows = join_all(
-            self.shards
-                .iter_mut()
-                .map(|server| server.fetch_all::<DataRow>(SelectMarkers::request(run))),
-        )
-        .await;
-
-        let mut shards = Vec::with_capacity(rows.len());
-        for rows in rows {
-            let mut markers = HashMap::new();
-            for row in rows? {
-                let (key, lsn) = parse_marker(&row)?;
-                markers.insert(key, lsn);
-            }
-            shards.push(markers);
-        }
-        Ok(shards)
-    }
-}
-
-async fn resolve_shard(
-    server: &mut Server,
-    shard: usize,
-    prefix: &str,
-    committed: &HashSet<PartId>,
-    part: Option<PartId>,
-) -> Result<(), Error> {
-    let gids = server
-        .fetch_all::<String>(PreparedTransactions::request(prefix))
-        .await?;
-    for gid in gids {
-        let Some(id) = parse_gid(&gid, prefix) else {
-            return Err(Error::UnexpectedPreparedTransaction { gid, shard });
-        };
-        if part.is_none_or(|part| part == id) {
-            finish_prepared(server, &gid, shard, committed.contains(&id)).await?;
-        }
-    }
-    Ok(())
 }
 
 fn run_prefix(run: ReshardingId) -> String {
-    format!("{GID_PREFIX}{run}_")
+    format!("{COPY_TRANSACTION_PREFIX}{run}_")
 }
 
-fn invalid(name: &str) -> Error {
-    Error::ReshardingFormat(format!("resharding_copy.{name}: missing or invalid"))
-}
-
-fn column<T: FromDataType>(row: &DataRow, name: &str) -> Result<T, Error> {
-    MARKER_COLUMNS
-        .get(name)
-        .and_then(|&index| row.get(index, Format::Text))
-        .ok_or_else(|| invalid(name))
-}
-
-fn parse_marker(row: &DataRow) -> Result<(PartKey, Lsn), Error> {
-    let source_shard: i64 = column(row, "source_shard")?;
-    let part = PartKey {
-        id: PartId {
-            source_shard: usize::try_from(source_shard).map_err(|_| invalid("source_shard"))?,
-            oid: column(row, "table_oid")?,
-        },
-        schema: column(row, "table_schema")?,
-        name: column(row, "table_name")?,
-    };
-    Ok((part, column(row, "copy_lsn")?))
-}
-
-fn parse_gid(gid: &str, prefix: &str) -> Option<PartId> {
-    let fields: Vec<&str> = gid.strip_prefix(prefix)?.split('_').collect();
-    let [source_shard, oid, shard] = fields.as_slice() else {
+fn parse_prepared_name(name: &str, prefix: &str) -> Option<CopyMarkerId> {
+    let fields: Vec<&str> = name.strip_prefix(prefix)?.split('_').collect();
+    let [source_shard, source_table_oid, shard] = fields.as_slice() else {
         return None;
     };
     shard.parse::<usize>().ok()?;
-    Some(PartId {
+    Some(CopyMarkerId {
         source_shard: source_shard.parse().ok()?,
-        oid: Oid(oid.parse().ok()?),
+        source_table_oid: Oid(source_table_oid.parse().ok()?),
     })
 }
 
 pub(crate) async fn finish_prepared(
     server: &mut Server,
-    gid: &str,
+    name: &str,
     shard: usize,
     commit: bool,
 ) -> Result<(), Error> {
@@ -290,15 +114,106 @@ pub(crate) async fn finish_prepared(
     } else {
         "ROLLBACK PREPARED"
     };
-    match server
-        .execute_checked(format!("{command} {}", quote_literal(gid)))
-        .await
-    {
-        Ok(_) => {
-            info!(r#"[resharding] {command} "{gid}" on destination shard {shard}"#);
-            Ok(())
+    let query = format!("{command} {}", quote_literal(name));
+    let mut attempt = 1;
+    loop {
+        match server.execute_checked(query.as_str()).await {
+            Ok(_) => {
+                info!(r#"[resharding] {command} "{name}" on destination shard {shard}"#);
+                return Ok(());
+            }
+            Err(BackendError::ExecutionError(err)) if err.code == ERR_CODE_UNDEFINED_OBJECT => {
+                return Ok(());
+            }
+            Err(BackendError::ExecutionError(err))
+                if err.code == ERR_CODE_PREPARED_BUSY && attempt < PREPARED_BUSY_ATTEMPTS =>
+            {
+                attempt += 1;
+                sleep(PREPARED_BUSY_DELAY).await;
+            }
+            Err(err) => return Err(err.into()),
         }
-        Err(BackendError::ExecutionError(err)) if err.code == UNDEFINED_OBJECT => Ok(()),
-        Err(err) => Err(err.into()),
+    }
+}
+
+pub(crate) async fn finish_prepared_transactions(
+    destination: &Cluster,
+    run: ReshardingId,
+) -> Result<(), Error> {
+    CopyMarkers::new(destination, run)
+        .await?
+        .finish_prepared_transactions(None)
+        .await
+}
+
+pub(crate) async fn clean_up(destination: &Cluster, run: ReshardingId) -> Result<(), Error> {
+    CopyMarkers::new(destination, run).await?.clean_up().await
+}
+
+#[cfg(test)]
+pub(crate) mod test {
+    use super::super::super::subscriber::connect_primary;
+    use super::super::queries::Query;
+    use super::queries::PreparedTransactions;
+    use super::*;
+    use crate::backend::Cluster;
+    use crate::backend::databases::databases;
+    use crate::config::load_test_sharded;
+
+    pub(super) fn cluster() -> Cluster {
+        load_test_sharded();
+        databases()
+            .cluster(("pgdog", Some("pgdog")))
+            .expect("sharded test database is configured")
+    }
+
+    pub(super) fn marker(run: ReshardingId, oid: u32, name: &str) -> CopyMarker {
+        CopyMarker {
+            run,
+            key: CopyMarkerKey {
+                id: CopyMarkerId {
+                    source_shard: 0,
+                    source_table_oid: Oid(oid),
+                },
+                schema: "public".into(),
+                name: name.into(),
+            },
+            lsn: Lsn::from_u64(0x1_0000_0028),
+        }
+    }
+
+    pub(crate) async fn rollback_copy_transactions(dest: &Cluster) {
+        for (number, shard) in dest.shards().iter().enumerate() {
+            let mut server = connect_primary(shard).await.unwrap();
+            let names = server
+                .fetch_all::<String>(PreparedTransactions::request(COPY_TRANSACTION_PREFIX))
+                .await
+                .unwrap();
+            for name in names {
+                finish_prepared(&mut server, &name, number, false)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_name_parses_back() {
+        let marker = marker(ReshardingId::generate(), 16384, "users");
+        let prefix = run_prefix(marker.run);
+        let name = marker.prepared_name(12);
+
+        assert_eq!(name, format!("{prefix}0_16384_12"));
+        assert_eq!(parse_prepared_name(&name, &prefix), Some(marker.key.id));
+        assert_eq!(
+            parse_prepared_name(&format!("{prefix}not_ours"), &prefix),
+            None
+        );
+        assert_eq!(parse_prepared_name(&format!("{name}x"), &prefix), None);
+        assert_eq!(parse_prepared_name(&format!("{name}_1"), &prefix), None);
+        assert_eq!(
+            parse_prepared_name(&name, &run_prefix(ReshardingId::generate())),
+            None
+        );
     }
 }

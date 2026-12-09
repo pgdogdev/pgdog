@@ -304,33 +304,34 @@ pub(crate) enum Error {
     #[error(
         "destination shard {shard} has max_prepared_transactions = {max}; the table copy needs at least {required}"
     )]
-    PreparedTransactionsTooFew {
+    TooFewPreparedTransactions {
         shard: usize,
         max: i64,
         required: usize,
     },
 
     #[error(
-        "copy of {part} is lost on destination shards {shards:?}; abort the resharding with WITH (abort) and start again"
+        "copied table {table} is lost on destination shards {shards:?}; abort the resharding with WITH (abort) and start again"
     )]
-    CopyPartLost { part: String, shards: Vec<usize> },
+    CopiedTableLost { table: String, shards: Vec<usize> },
 
     #[error(
-        "prepared transaction \"{gid}\" on destination shard {shard} has the resharding prefix, but pgdog did not create it"
+        "copied tables were renamed on the source: {}; rename them back to resume",
+        tables.join(", ")
     )]
-    UnexpectedPreparedTransaction { gid: String, shard: usize },
+    CopiedTablesRenamed { tables: Vec<String> },
 
     #[error(
-        "resharding {key}: the publication changed after the copy: {}; abort the resharding with WITH (abort) and start again",
-        parts.join("; ")
+        "replication cannot start: tables joined the publication after the copy started and have no copy: {}; resume to copy them",
+        tables.join(", ")
     )]
-    ReshardingPublicationChanged { key: String, parts: Vec<String> },
+    ReplicationWithoutCopy { tables: Vec<String> },
 
     #[error(
-        "destination tables have rows that this resharding did not copy, and pgdog does not truncate them: {}",
-        tables.join("; ")
+        "destination tables have rows that this resharding did not copy: {}; truncate them on the destination, then resume or restart the resharding",
+        tables.join(", ")
     )]
-    DestinationNotEmpty { tables: Vec<String> },
+    DestinationTablesNotEmpty { tables: Vec<String> },
 
     #[error(transparent)]
     RecordMismatch(#[from] RecordMismatch),

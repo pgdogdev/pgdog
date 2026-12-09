@@ -6,8 +6,8 @@ use derive_more::{Display, FromStr, FromStrError};
 use pgdog_stats::{CommandKind, Databases, InstanceId, ReshardingId, RunId, TaskId, run_id};
 use serde::{Deserialize, Serialize};
 
-use super::Error;
 use super::publisher::{Permanent, ReplicationSlot};
+use super::{Error, RecordMismatch};
 use crate::backend::{
     Cluster,
     pool::{Address, LbRequest},
@@ -15,6 +15,7 @@ use crate::backend::{
 
 pub(crate) mod copy;
 mod queries;
+pub(crate) mod replication;
 pub(crate) mod scan;
 pub(crate) mod snapshot;
 mod store;
@@ -110,6 +111,16 @@ impl ReshardingCommand {
             Self::Replicate { .. } => CommandKind::Replicate,
         }
     }
+
+    pub(crate) fn copies_data(&self) -> bool {
+        matches!(
+            self,
+            Self::Reshard {
+                replicate_only: false,
+                ..
+            }
+        )
+    }
 }
 
 /// The last known stage of the resharding run.
@@ -158,6 +169,65 @@ pub(crate) struct ReshardingRecord {
     pub(crate) format_version: i32,
     pub(crate) started_at: SystemTime,
     pub(crate) resumed_at: Option<SystemTime>,
+}
+
+impl ReshardingRecord {
+    pub(crate) fn matches(
+        &self,
+        command: CommandKind,
+        slot: Option<&str>,
+    ) -> Result<(), RecordMismatch> {
+        if self.command.kind() != command {
+            return Err(RecordMismatch::Command {
+                stored: self.command.to_string(),
+                given: command.to_string(),
+            });
+        }
+        match slot {
+            Some(slot) if slot != self.slot_name => Err(RecordMismatch::Slot {
+                stored: self.slot_name.clone(),
+                given: slot.to_owned(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn check_resumed(
+        &self,
+        command: ReshardingCommand,
+        slot_name: &str,
+        config: &ConfigSnapshot,
+    ) -> Result<(), RecordMismatch> {
+        if self.command != command {
+            return Err(RecordMismatch::Command {
+                stored: command_text(&self.command),
+                given: command_text(&command),
+            });
+        }
+        if self.slot_name != slot_name {
+            return Err(RecordMismatch::Slot {
+                stored: self.slot_name.clone(),
+                given: slot_name.to_owned(),
+            });
+        }
+        self.config
+            .validate_equal(config)
+            .map_err(RecordMismatch::Config)
+    }
+
+    pub(crate) fn resumable(&self) -> Result<(), Error> {
+        if self.stage == Stage::Initializing {
+            return Err(Error::ReshardingNotResumable {
+                key: self.key.to_string(),
+                stage: self.stage.to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn command_text(command: &ReshardingCommand) -> String {
+    serde_json::to_string(command).expect("command is valid JSON")
 }
 
 pub(crate) async fn existing_slots(

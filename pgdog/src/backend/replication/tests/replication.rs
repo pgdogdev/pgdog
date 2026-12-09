@@ -1,5 +1,6 @@
 use super::*;
 use crate::api::replication::{CutoverMode, ReplicationTask};
+use crate::backend::replication::logical::run::Stage;
 use pgdog_stats::{ReshardingDirection, SyncState};
 
 #[tokio::test]
@@ -66,6 +67,62 @@ async fn stopped_replication_reports_every_stream_as_cancelled()
             "every stopped {name} task must report as cancelled: {states:?}"
         );
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn replication_refuses_a_table_without_copy() -> Result<(), Box<dyn std::error::Error>> {
+    let schema = "replication_uncopied";
+    let destination = "replication_uncopied_dest";
+    let original_config = config();
+    let mut admin = test_server().await;
+    let result = async {
+        setup_replication_test(&mut admin, schema, destination).await?;
+        let (mut server, _dest_server) = create_tables(schema, destination, 10).await?;
+        let state = ReshardingState::builder()
+            .source(schema)
+            .destination(destination)
+            .publication(schema)
+            .maybe_replication_slot(Some(schema.into()))
+            .build()?;
+        open_copy_run(&state).await?;
+        run_task(
+            CopyDataTask::builder()
+                .state(state.clone())
+                .format(config().config.general.resharding_copy_format)
+                .build(),
+        )
+        .await?;
+
+        server
+            .execute_checked(format!(
+                "CREATE TABLE {schema}.late (id BIGINT PRIMARY KEY); \
+                 INSERT INTO {schema}.late VALUES (1); \
+                 ALTER PUBLICATION {schema} ADD TABLE {schema}.late"
+            ))
+            .await?;
+
+        let prepared = prepare_replication(&state, &CancellationToken::new()).await;
+        let stage = state.record()?.stage;
+        state.complete_run().await?;
+
+        Ok::<_, Box<dyn std::error::Error>>((prepared, stage))
+    }
+    .await;
+
+    cleanup_replication_test(&mut admin, &original_config, [schema, destination]).await?;
+
+    let (prepared, stage) = result?;
+    assert!(
+        matches!(&prepared, Err(Error::ReplicationWithoutCopy { tables }) if tables.len() == 1),
+        "{prepared:?}"
+    );
+    assert_ne!(
+        stage,
+        Stage::Replication,
+        "the run stays in the copy, so a resume copies the table"
+    );
 
     Ok(())
 }

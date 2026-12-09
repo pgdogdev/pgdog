@@ -7,10 +7,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::publisher::{
-    Permanent, ReplicationSlot, Table, permanent_slot_name, resolve_resharding_replicas,
-};
-use super::run::copy::{CopyMarkers, CopyParts};
+use super::publisher::{Permanent, ReplicationSlot, ShardTables, Table, permanent_slot_name};
+use super::run::copy;
 use super::run::{
     ConfigSnapshot, FORMAT_VERSION, ReshardingCommand, ReshardingKey, ReshardingRecord,
     ReshardingStore, RunMode, Stage, TaskOwner, existing_slots,
@@ -45,21 +43,20 @@ pub(crate) struct ReshardingState {
 #[derive(Debug, Default)]
 struct ReshardingStateInner {
     /// Shard -> Tables mapping.
-    tables: HashMap<usize, Vec<Table>>,
+    tables: ShardTables,
     /// Shard -> Replication slot mapping.
     slots: HashMap<usize, ReplicationSlot<Permanent>>,
     origins: Origins,
     direction: ReshardingDirection,
-    run: Option<RecordedRun>,
+    run: Option<ActiveRun>,
 }
 
 #[derive(Debug)]
-struct RecordedRun {
+struct ActiveRun {
     store: Arc<ReshardingStore>,
-    id: ReshardingId,
-    stage: Stage,
-    keep_on_stop: bool,
     destination: Cluster,
+    keep_on_stop: bool,
+    record: ReshardingRecord,
 }
 
 type Slots = HashMap<usize, ReplicationSlot<Permanent>>;
@@ -87,7 +84,7 @@ impl ReshardingStateInner {
     fn keeps_slots(&self) -> bool {
         self.run
             .as_ref()
-            .is_some_and(|run| run.stage > Stage::Initializing && run.keep_on_stop)
+            .is_some_and(|run| run.record.stage > Stage::Initializing && run.keep_on_stop)
     }
 }
 
@@ -165,7 +162,7 @@ impl ReshardingState {
         };
     }
 
-    pub(crate) fn tables(&self) -> HashMap<usize, Vec<Table>> {
+    pub(crate) fn tables(&self) -> ShardTables {
         self.inner.lock().tables.clone()
     }
 
@@ -177,7 +174,7 @@ impl ReshardingState {
             .ok_or_else(|| Error::NoReplicationTables(shard))
     }
 
-    pub(crate) fn set_tables(&self, tables: HashMap<usize, Vec<Table>>) {
+    pub(crate) fn set_tables(&self, tables: ShardTables) {
         self.inner.lock().tables = tables;
     }
     /// Synchronize tables for all shards from the source publication,
@@ -294,7 +291,7 @@ impl ReshardingState {
         .collect()
     }
 
-    async fn create_origins(&self) -> Result<(), Error> {
+    pub(crate) async fn create_origins(&self) -> Result<(), Error> {
         let slots: Vec<(usize, String)> = self
             .inner
             .lock()
@@ -336,29 +333,12 @@ impl ReshardingState {
             .collect())
     }
 
-    pub(crate) async fn prepare_replication(
-        &self,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        self.sync_tables().await?;
-
-        if !self.has_slots() {
-            self.create_slots(cancel).await?;
-        }
-
-        let has_origins = {
-            let inner = self.inner.lock();
-            inner
-                .slots
-                .keys()
-                .all(|number| inner.origins.contains_key(number))
-        };
-
-        if !has_origins {
-            self.create_origins().await?;
-        }
-
-        self.set_stage(Stage::Replication).await
+    pub(crate) fn has_origins(&self) -> bool {
+        let inner = self.inner.lock();
+        inner
+            .slots
+            .keys()
+            .all(|number| inner.origins.contains_key(number))
     }
 
     /// Remove every slot this state holds, and its origins.
@@ -446,12 +426,12 @@ impl ReshardingState {
         task_id: TaskId,
     ) -> Result<ReshardingRecord, Error> {
         let key = store.key();
-        let record = store
+        let mut record = store
             .load()
             .await?
             .ok_or_else(|| Error::NoResharding(key.to_string()))?;
-        self.check_resumed(&record, command, &self.config_snapshot()?)?;
-        Self::resumable(&record)?;
+        record.check_resumed(command, &self.slot_name, &self.config_snapshot()?)?;
+        record.resumable()?;
         let origins = async {
             if record.stage == Stage::Replication {
                 self.load_origins(&record.slot_name).await
@@ -461,17 +441,12 @@ impl ReshardingState {
         };
         let (slots, origins) = futures::try_join!(self.load_slots(&record.slot_name), origins)?;
         // make sure we finish all the prepared transactions from previous runs
-        CopyMarkers::connect(&self.destination, record.id)
-            .await?
-            .resolve(None)
-            .await?;
-        store
-            .resume(
-                record.id,
-                &TaskOwner::current(task_id),
-                std::time::SystemTime::now(),
-            )
-            .await?;
+        copy::finish_prepared_transactions(&self.destination, record.id).await?;
+        let owner = TaskOwner::current(task_id);
+        let resumed_at = std::time::SystemTime::now();
+        store.resume(record.id, &owner, resumed_at).await?;
+        record.owner = owner;
+        record.resumed_at = Some(resumed_at);
         let mut inner = self.inner.lock();
         inner.slots = slots;
         inner.origins = origins;
@@ -516,16 +491,6 @@ impl ReshardingState {
         Ok(origins)
     }
 
-    fn resumable(record: &ReshardingRecord) -> Result<(), Error> {
-        if record.stage == Stage::Initializing {
-            return Err(Error::ReshardingNotResumable {
-                key: record.key.to_string(),
-                stage: record.stage.to_string(),
-            });
-        }
-        Ok(())
-    }
-
     async fn accept_run(
         &self,
         store: ReshardingStore,
@@ -534,7 +499,7 @@ impl ReshardingState {
         resumed: bool,
     ) -> Result<(), Error> {
         let key = store.key();
-        let ReshardingRecord { id, stage, .. } = match row {
+        let record = match row {
             Ok(record) => record,
             Err(err) => {
                 warn!("resharding {key}: refused to start: {err}");
@@ -543,49 +508,25 @@ impl ReshardingState {
             }
         };
         info!(
-            "resharding {key}: {} (stage {stage})",
+            "resharding {key}: {} (stage {})",
             if resumed { "resumed" } else { "started" },
+            record.stage,
         );
         run::scan::check_other_runs(store.address(), key).await;
 
         let store = Arc::new(store);
         store.start_heartbeat(task_id);
-        self.inner.lock().run = Some(RecordedRun {
+        self.inner.lock().run = Some(ActiveRun {
             store,
-            id,
-            stage,
-            keep_on_stop: !self.mode.cleanup_on_cancel(),
             destination: self.destination.clone(),
+            keep_on_stop: !self.mode.cleanup_on_cancel(),
+            record,
         });
         Ok(())
     }
 
     fn config_snapshot(&self) -> Result<ConfigSnapshot, Error> {
         ConfigSnapshot::capture(&self.source, &self.destination, &config().config)
-    }
-
-    fn check_resumed(
-        &self,
-        record: &ReshardingRecord,
-        command: ReshardingCommand,
-        config: &ConfigSnapshot,
-    ) -> Result<(), RecordMismatch> {
-        if record.command != command {
-            return Err(RecordMismatch::Command {
-                stored: command_text(&record.command),
-                given: command_text(&command),
-            });
-        }
-        if record.slot_name != self.slot_name {
-            return Err(RecordMismatch::Slot {
-                stored: record.slot_name.clone(),
-                given: self.slot_name.clone(),
-            });
-        }
-        record
-            .config
-            .validate_equal(config)
-            .map_err(RecordMismatch::Config)
     }
 
     pub(crate) fn has_run(&self) -> bool {
@@ -596,50 +537,21 @@ impl ReshardingState {
         !self.inner.lock().slots.is_empty()
     }
 
-    pub(crate) async fn prepare_copy(&self) -> Result<CopyParts, Error> {
-        let (run, finished) = self.run_and_stage()?;
-        let mut markers = CopyMarkers::connect(&self.destination, run).await?;
-        markers
-            .require_prepared_transactions(self.parallel_copies())
-            .await?;
-        markers.resolve(None).await?;
-        let copied = markers.done(None).await?;
-
-        CopyParts::new(
-            run,
-            self.tables(),
-            &copied,
-            finished,
-            &self.run_key(),
-            &self.destination,
-        )
-        .await
-    }
-
-    fn run_and_stage(&self) -> Result<(ReshardingId, bool), Error> {
+    pub(crate) fn record(&self) -> Result<ReshardingRecord, Error> {
         match &self.inner.lock().run {
-            Some(run) => Ok((run.id, run.stage >= Stage::Replication)),
+            Some(run) => Ok(run.record.clone()),
             None => Err(Error::NoResharding(self.run_key().to_string())),
         }
     }
 
-    fn parallel_copies(&self) -> usize {
-        let per_replica = self.destination.resharding_parallel_copies().max(1);
-        self.source
-            .shards()
-            .iter()
-            .map(|shard| resolve_resharding_replicas(shard).len() * per_replica)
-            .sum()
-    }
-
     pub(crate) async fn set_stage(&self, stage: Stage) -> Result<(), Error> {
         let (store, id) = match &self.inner.lock().run {
-            Some(run) if stage > run.stage => (run.store.clone(), run.id),
+            Some(run) if stage > run.record.stage => (run.store.clone(), run.record.id),
             _ => return Ok(()),
         };
         store.set_stage(id, stage).await?;
         if let Some(run) = self.inner.lock().run.as_mut() {
-            run.stage = stage;
+            run.record.stage = stage;
         }
         Ok(())
     }
@@ -656,7 +568,7 @@ impl ReshardingState {
             (keep, slots, inner.take_origins(), inner.run.take())
         };
         if keep {
-            if let Some(RecordedRun { store, .. }) = run {
+            if let Some(ActiveRun { store, .. }) = run {
                 unlock(&store).await;
                 info!(
                     "resharding {} paused, replication slots and origins kept",
@@ -682,14 +594,14 @@ impl ReshardingState {
             .lock()
             .run
             .as_ref()
-            .map(|run| (run.store.clone(), run.id, run.destination.clone()));
+            .map(|run| (run.store.clone(), run.record.id, run.destination.clone()));
         let Some((store, id, destination)) = run else {
             return Ok(());
         };
         store.delete(id).await?;
-        if let Err(err) = release_copy(&destination, id).await {
+        if let Err(err) = copy::clean_up(&destination, id).await {
             warn!(
-                "resharding {}: failed to release the table copy: {err}",
+                "resharding {}: failed to clean up the table copy: {err}",
                 store.key()
             );
         }
@@ -716,7 +628,7 @@ impl ReshardingState {
         let record = ReshardingStore::read(&mut server, &key)
             .await?
             .ok_or_else(|| Error::NoResharding(key.to_string()))?;
-        record_matches(&record, command, slot)?;
+        record.matches(command, slot)?;
         if let Some(owner) = ReshardingStore::lock_owner(&mut server, &key).await? {
             return Err(Error::ReshardingLocked {
                 key: key.to_string(),
@@ -735,7 +647,7 @@ impl ReshardingState {
             return Ok(None);
         }
         let record = self.check_record(command, slot).await?;
-        Self::resumable(&record)?;
+        record.resumable()?;
         self.slot_name = record.slot_name;
         Ok(Some(record.id))
     }
@@ -752,8 +664,8 @@ impl ReshardingState {
                 .load()
                 .await?
                 .ok_or_else(|| Error::NoResharding(key.to_string()))?;
-            record_matches(&record, command, slot)?;
-            release_copy(&self.destination, record.id).await?;
+            record.matches(command, slot)?;
+            copy::clean_up(&self.destination, record.id).await?;
             let slots = existing_slots(&self.source, &self.publication, &record.slot_name).await?;
             let names = (0..self.source.shards().len())
                 .map(|number| (number, permanent_slot_name(&record.slot_name, number)))
@@ -766,30 +678,6 @@ impl ReshardingState {
         .await;
         unlock(&store).await;
         result
-    }
-}
-
-fn command_text(command: &ReshardingCommand) -> String {
-    serde_json::to_string(command).expect("command is valid JSON")
-}
-
-fn record_matches(
-    record: &ReshardingRecord,
-    command: CommandKind,
-    slot: Option<&str>,
-) -> Result<(), RecordMismatch> {
-    if record.command.kind() != command {
-        return Err(RecordMismatch::Command {
-            stored: record.command.to_string(),
-            given: command.to_string(),
-        });
-    }
-    match slot {
-        Some(slot) if slot != record.slot_name => Err(RecordMismatch::Slot {
-            stored: record.slot_name.clone(),
-            given: slot.to_owned(),
-        }),
-        _ => Ok(()),
     }
 }
 
@@ -808,23 +696,19 @@ async fn remove_objects(slots: Slots, origins: Origins) -> Result<(), Error> {
     slots.await?.and(origins.await?)
 }
 
-async fn release_copy(destination: &Cluster, run: ReshardingId) -> Result<(), Error> {
-    CopyMarkers::connect(destination, run)
-        .await?
-        .release()
-        .await
-}
-
-/// Release the table copy, drop the slots and origins, then the run's row, and release its lock.
-async fn close(run: Option<RecordedRun>, slots: Slots, origins: Origins) -> Result<(), Error> {
+/// Clean up the table copy, drop the slots and origins, then the run's row, and release its lock.
+async fn close(run: Option<ActiveRun>, slots: Slots, origins: Origins) -> Result<(), Error> {
     let result = async {
-        // A run at initializing has no copy to release.
-        if let Some(run) = run.as_ref().filter(|run| run.stage > Stage::Initializing) {
-            release_copy(&run.destination, run.id).await?;
+        // A run at initializing has no copy to clean up.
+        if let Some(run) = run
+            .as_ref()
+            .filter(|run| run.record.stage > Stage::Initializing)
+        {
+            copy::clean_up(&run.destination, run.record.id).await?;
         }
         remove_objects(slots, origins).await?;
         if let Some(run) = &run {
-            run.store.delete(run.id).await?;
+            run.store.delete(run.record.id).await?;
         }
         Ok(())
     }
@@ -892,6 +776,7 @@ impl Display for ReshardingState {
 #[cfg(test)]
 mod test {
     use super::super::publisher::test::{setup_publication, setup_publication_tables};
+    use super::super::run::replication::prepare_replication;
     use super::*;
     use crate::backend::Server;
     use crate::config::config;
@@ -996,8 +881,7 @@ mod test {
         source.launch();
 
         let state = state_for(&source, name);
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
 
@@ -1033,8 +917,7 @@ mod test {
         state.create_slots(&CancellationToken::new()).await.unwrap();
         assert_eq!(origin_count(&mut publication.server, name).await, 0);
 
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
 
@@ -1061,8 +944,7 @@ mod test {
         source.launch();
 
         let state = state_for(&source, name);
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
         assert!(origin_count(&mut publication.server, name).await > 0);
@@ -1208,8 +1090,7 @@ mod test {
             Stage::Initializing.to_string()
         );
 
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
         assert!(state.keeps_slots());
@@ -1322,8 +1203,7 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         start(&state, 1).await.unwrap();
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(resharding_rows(&mut publication.server, name).await, 1);
@@ -1355,8 +1235,7 @@ mod test {
 
         let state = keyed_state(&source, name, true);
         start(&state, 1).await.unwrap();
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
         publication
@@ -1417,8 +1296,7 @@ mod test {
 
     async fn pause_after_replication(state: &ReshardingState) {
         start(state, 1).await.unwrap();
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(state, &CancellationToken::new())
             .await
             .unwrap();
         state.cancel_run().await.unwrap();
@@ -1444,8 +1322,7 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         start(&state, 1).await.unwrap();
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
         for locked in [
@@ -1551,8 +1428,7 @@ mod test {
 
         let state = keyed_state(&source, name, true);
         start(&state, 1).await.unwrap();
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
         assert!(slot_count(&mut publication.server, name).await > 0);
@@ -1664,8 +1540,7 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         start(&state, 1).await.unwrap();
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
         state.cancel_run().await.unwrap();
@@ -1726,7 +1601,7 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         start(&state, 1).await.unwrap();
-        state.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&state, &cancel).await.unwrap();
         state.cancel_run().await.unwrap();
 
         let mut wrong_slot = keyed_state(&source, name, false);
@@ -1774,7 +1649,7 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         start(&state, 1).await.unwrap();
-        state.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&state, &cancel).await.unwrap();
         state.cancel_run().await.unwrap();
 
         let resumed = keyed_state(&source, name, false);
@@ -1786,7 +1661,7 @@ mod test {
                 source.shards().len()
             );
         }
-        resumed.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&resumed, &cancel).await.unwrap();
         assert_eq!(slot_count(&mut publication.server, name).await, shards);
         resumed.cancel_run().await.unwrap();
         assert_eq!(slot_count(&mut publication.server, name).await, shards);
@@ -1832,7 +1707,7 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         start(&state, 1).await.unwrap();
-        state.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&state, &cancel).await.unwrap();
         state.cancel_run().await.unwrap();
         publication
             .server
@@ -1920,8 +1795,7 @@ mod test {
 
         let state = keyed_state(&source, name, true);
         start(&state, 1).await.unwrap();
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
         terminate_state_backend(&mut publication.server, &state.run_key()).await;
@@ -1953,8 +1827,7 @@ mod test {
         let state = keyed_state(&source, name, true);
         let key = state.run_key();
         start(&state, 1).await.unwrap();
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
         terminate_state_backend(&mut publication.server, &key).await;
@@ -1987,8 +1860,7 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         start(&state, 1).await.unwrap();
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
 
@@ -2025,7 +1897,7 @@ mod test {
 
         let fresh = keyed_state(&source, name, true);
         start(&fresh, 1).await.unwrap();
-        fresh.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&fresh, &cancel).await.unwrap();
         assert!(fresh.inner.lock().take_owned_slots().is_empty());
         fresh.cancel_run().await.unwrap();
         assert_eq!(slot_count(&mut publication.server, name).await, shards);
@@ -2034,12 +1906,12 @@ mod test {
 
         let paused = keyed_state(&source, name, false);
         start(&paused, 2).await.unwrap();
-        paused.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&paused, &cancel).await.unwrap();
         paused.cancel_run().await.unwrap();
 
         let resumed = keyed_state(&source, name, true);
         resume(&resumed, REPLICATE, 3).await.unwrap();
-        resumed.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&resumed, &cancel).await.unwrap();
         resumed.cancel_run().await.unwrap();
         assert_eq!(slot_count(&mut publication.server, name).await, shards);
         assert_eq!(resharding_rows(&mut publication.server, name).await, 1);
@@ -2093,7 +1965,7 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         start(&state, 1).await.unwrap();
-        state.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&state, &cancel).await.unwrap();
         drop(state);
 
         let resumed = keyed_state(&source, name, false);
@@ -2112,7 +1984,7 @@ mod test {
         );
         assert_eq!(resharding_rows(&mut publication.server, name).await, 1);
 
-        resumed.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&resumed, &cancel).await.unwrap();
         resumed.cancel_run().await.unwrap();
         assert_eq!(slot_count(&mut publication.server, name).await, shards);
 
@@ -2132,18 +2004,14 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         start(&state, 1).await.unwrap();
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await
             .unwrap();
         state.cancel_run().await.unwrap();
 
         let resumed = keyed_state(&source, name, false);
         resume(&resumed, REPLICATE, 2).await.unwrap();
-        assert_eq!(
-            resumed.inner.lock().run.as_ref().map(|run| run.stage),
-            Some(Stage::Replication)
-        );
+        assert_eq!(resumed.record().unwrap().stage, Stage::Replication);
         resumed.finish_run().await.unwrap();
 
         remove_resumable(&mut publication.server, name).await;
@@ -2247,11 +2115,11 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         start(&state, 1).await.unwrap();
-        state.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&state, &cancel).await.unwrap();
         assert_eq!(resharding_rows(&mut publication.server, name).await, 1);
 
         state.prepare_reverse_replication(&cancel).await.unwrap();
-        state.prepare_replication(&cancel).await.unwrap();
+        prepare_replication(&state, &cancel).await.unwrap();
         assert_eq!(resharding_rows(&mut publication.server, name).await, 0);
         assert_eq!(slot_count(&mut publication.server, name).await, shards);
         assert_eq!(

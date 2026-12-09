@@ -44,7 +44,7 @@ cleanup() {
     [ -n "${SYNC_PID}" ] && kill "${SYNC_PID}" 2>/dev/null || true
     killall toxiproxy-server 2>/dev/null || true
     psql_db pgdog -tAc "SELECT database, gid FROM pg_prepared_xacts WHERE database LIKE 'shard_%'" 2>/dev/null |
-        while IFS='|' read -r db gid; do psql_db "${db}" -c "ROLLBACK PREPARED '${gid}'" >/dev/null 2>&1 || true; done
+        while IFS='|' read -r db name; do psql_db "${db}" -c "ROLLBACK PREPARED '${name}'" >/dev/null 2>&1 || true; done
     drop_slots
     for db in pgdog shard_0 shard_1 shard_2; do
         psql_db "${db}" -f "${SCRIPT_DIR}/cleanup.sql" >/dev/null 2>&1 || true
@@ -83,19 +83,20 @@ OID=$(psql_db pgdog -tAc "SELECT 'commit_sync.items'::regclass::oid")
 #   24 + rows * 547 + 7  binary COPY data: header, rows (512-byte payload), trailer
 #   5                    CopyDone
 #   6 + marker           INSERT INTO pgdog.resharding_copy ...
-#   28 + gid             PREPARE TRANSACTION '<gid>'
-#   24 + gid             COMMIT PREPARED '<gid>'
+#   28 + name            PREPARE TRANSACTION '<name>'
+#   24 + name            COMMIT PREPARED '<name>'
 #
-# <gid> is __pgdog_rsh_<run uuid>_0_<oid>_2. The marker insert has the run uuid, the
-# table and the copy LSN. The LSN has at most 17 characters; a shorter LSN moves the
-# later messages a few bytes earlier, but never past the next message boundary.
-GID=$(( 12 + 36 + 1 + 2 + ${#OID} + 2 ))
-MARKER_SQL="INSERT INTO pgdog.resharding_copy (resharding_id, source_shard, table_oid, table_schema, table_name, copy_lsn ) VALUES ('', 0, ${OID}, 'commit_sync', 'items', '')"
+# <name> is the prepared transaction name __pgdog_rsh_<run uuid>_0_<source table oid>_2. The marker
+# insert has the run uuid, the table and the copy LSN. The LSN has at most 17 characters;
+# a shorter LSN moves the later messages a few bytes earlier, but never past the next
+# message boundary.
+PREPARED_NAME=$(( 12 + 36 + 1 + 2 + ${#OID} + 2 ))
+MARKER_SQL="INSERT INTO pgdog.resharding_copy (resharding_id, source_shard, source_table_oid, table_schema, table_name, copy_lsn ) VALUES ('', 0, ${OID}, 'commit_sync', 'items', '')"
 MARKER_MAX=$(( 6 + ${#MARKER_SQL} + 36 + 17 ))
 DATA_END=$(( 463 + 24 + ROWS * 547 + 7 ))
 CUT_A=${DATA_END}
 CUT_B=$(( DATA_END + 5 + MARKER_MAX + 1 ))
-CUT_C=$(( DATA_END + 5 + MARKER_MAX + 28 + GID + 1 ))
+CUT_C=$(( DATA_END + 5 + MARKER_MAX + 28 + PREPARED_NAME + 1 ))
 
 # Usage: scenario NAME LIMIT EXPECTED_LOG
 # Run data-sync with the toxic on shard 2. Remove the toxic after WAIT_BEFORE_HEAL

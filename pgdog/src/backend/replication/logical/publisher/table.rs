@@ -1,5 +1,7 @@
 //! Table.
 
+use std::collections::HashMap;
+
 use crate::backend::replication::publisher::Lsn;
 use crate::backend::{Server, ShardedTables};
 use crate::frontend::router::parser::Column;
@@ -8,6 +10,8 @@ use crate::util::escape_identifier;
 use super::super::{Error, TableValidationError, TableValidationErrorKind};
 use super::non_identity_columns_presence::NonIdentityColumnsPresence;
 use super::{PublicationTable, PublicationTableColumn, ReplicaIdentity};
+
+pub(crate) type ShardTables = HashMap<usize, Vec<Table>>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Table {
@@ -140,11 +144,6 @@ impl Table {
         }
 
         Ok(results)
-    }
-
-    /// Key used for duplicate check.
-    pub(crate) fn key(&self) -> (String, String) {
-        (self.table.schema.clone(), self.table.name.clone())
     }
 
     pub(crate) fn key_ref(&self) -> (&String, &String) {

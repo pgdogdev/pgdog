@@ -9,7 +9,7 @@ macro_rules! marker_columns {
     ($mode:ident) => {
         columns!($mode {
             source_shard,
-            table_oid,
+            source_table_oid,
             table_schema,
             table_name,
             copy_lsn,
@@ -44,10 +44,10 @@ impl InsertMarker {
                 ") VALUES ({}, {}, {}, {}, {}, {})"
             ),
             quote_literal(&marker.run.to_string()),
-            marker.part.id.source_shard,
-            marker.part.id.oid,
-            quote_literal(&marker.part.schema),
-            quote_literal(&marker.part.name),
+            marker.key.id.source_shard,
+            marker.key.id.source_table_oid,
+            quote_literal(&marker.key.schema),
+            quote_literal(&marker.key.name),
             quote_literal(&marker.lsn.to_string()),
         )
     }
