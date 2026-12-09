@@ -193,6 +193,71 @@ SELECT * FROM subusers WHERE id = $1 AND status IN (
 ) ORDER BY id;
 
 -- case
+-- what: subquery present in **third** condition of the WHERE clause
+-- route select: 0,1
+-- sql: SELECT id FROM subusers WHERE status = 'VIP'
+-- route select: 0,1
+-- sql: SELECT * FROM suborders WHERE id > 0 AND state IS NOT NULL AND id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) ORDER BY id
+SELECT * FROM suborders WHERE id > 0 AND state IS NOT NULL AND id IN (
+    SELECT id FROM subusers WHERE status = 'VIP'
+) ORDER BY id;
+
+-- case
+-- what: subquery inside NOT (..) as 2nd condition in AND operator
+-- route select: 0,1
+-- sql: SELECT id FROM subusers WHERE status = 'VIP'
+-- route select: 0,1
+-- sql: SELECT * FROM suborders WHERE id > 0 AND NOT id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) ORDER BY id
+SELECT * FROM suborders WHERE id > 0 AND NOT (id IN (
+    SELECT id FROM subusers WHERE status = 'VIP'
+)) ORDER BY id;
+
+-- case
+-- what: There's two subqueries in WHERE
+--       The subquery to the right of AND operator has the 'form' of (.. OR ..)
+-- route select: 0,1
+-- sql: SELECT id FROM subusers WHERE status = 'VIP'
+-- route select: 0,1
+-- sql: SELECT * FROM suborders WHERE id > 0 AND (state = 'NC' OR id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1))) ORDER BY id
+SELECT * FROM suborders WHERE id > 0 AND (state = 'NC' OR id IN (
+    SELECT id FROM subusers WHERE status = 'VIP'
+)) ORDER BY id;
+
+-- case
+-- what: There's two subqueries in WHERE
+--       IN, NOT IN operators are used within an AND operator in WHERE 
+-- route select: 0,1
+-- sql: SELECT id FROM subusers WHERE status = 'VIP'
+-- route select: 0,1
+-- sql: SELECT id FROM subusers WHERE username = 'test3'
+-- route select: 0,1
+-- sql: SELECT * FROM suborders WHERE id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) AND NOT id IN (SELECT u.c1 FROM unnest($2::pg_catalog._int8) u(c1)) ORDER BY id
+SELECT * FROM suborders WHERE id IN (
+    SELECT id FROM subusers WHERE status = 'VIP'
+) AND id NOT IN (
+    SELECT id FROM subusers WHERE username = 'test3'
+) ORDER BY id;
+
+-- case
+-- what: CTE inside a subquery within a WHERE clause
+-- route select: 0,1
+-- sql: SELECT id FROM subusers WHERE status = 'VIP'
+-- route select: 0,1
+-- sql: SELECT * FROM suborders WHERE id > 0 AND state IS NOT NULL AND id IN (WITH c(id) AS (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) SELECT id FROM c) ORDER BY id
+SELECT * FROM suborders WHERE id > 0 AND state IS NOT NULL AND id IN (
+    WITH c AS (SELECT id FROM subusers WHERE status = 'VIP') SELECT id FROM c
+) ORDER BY id;
+
+-- case
+-- what: subquery that refers to suborders table however has no FROM clause
+--       We can't execute the inner query as a cross-shard subquery because subquery refers to top-level query
+-- route select: 0,1
+-- sql: SELECT * FROM suborders WHERE id > 0 AND state IS NOT NULL AND EXISTS ( SELECT 1 FROM subusers WHERE subusers.id = suborders.user_id ) ORDER BY id
+SELECT * FROM suborders WHERE id > 0 AND state IS NOT NULL AND EXISTS (
+    SELECT 1 FROM subusers WHERE subusers.id = suborders.user_id
+) ORDER BY id;
+
+-- case
 -- what: SELECT <agg>(..) FROM (<sq>) s, <sq> is cross-shard
 -- route select: 0,1
 -- sql: SELECT id FROM subusers WHERE status = 'VIP'

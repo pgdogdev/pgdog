@@ -170,6 +170,16 @@ fn columns_needed_from_table(stmt: Node<'_>, join: &JoinExpr, name: &str) -> Opt
     Some(columns)
 }
 
+/// Returns the alias of `table`, e.g., 'o' for orders o
+/// If the table does not have an alias, we return the table's name, e.g.,
+/// if we consider the prior example (without an alias), we would return 'orders'
+pub(super) fn name_of(table: &RangeVar) -> Option<&str> {
+    match table.alias() {
+        Some(alias) => alias.aliasname(),
+        None => table.relname(),
+    }
+}
+
 /// Returns the table that starts at `location` in the SQL of `stmt`, e.g., orders y for the location 27 in SELECT * FROM users x JOIN orders y ON ..
 pub(crate) fn table_at_location(stmt: Node<'_>, location: i32) -> Option<&RangeVar> {
     walk::walk_manual(stmt, |node| match node {
