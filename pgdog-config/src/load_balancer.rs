@@ -29,6 +29,33 @@ pub enum LsnFallback {
     Error,
 }
 
+/// What to do with a read when no replica has the label from its `pgdog_label` comment.
+#[derive(
+    Serialize,
+    Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    JsonSchema,
+    Display,
+)]
+#[serde(rename_all = "snake_case")]
+#[display(rename_all = "snake_case")]
+pub enum LabelFallback {
+    /// Fail the read (default).
+    #[default]
+    Error,
+    /// Ignore the label and route the read like a read without a label.
+    Any,
+    /// Send the read to the primary, ignoring `read_write_split` setting.
+    Primary,
+}
+
 /// Hold reads in the load balancer until a replica reaches the LSN from their `pgdog_lsn` comment.
 #[derive(
     Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, JsonSchema,
@@ -87,6 +114,11 @@ pub struct LoadBalancer {
     /// _Default:_ `primary`
     pub lsn_fallback: Option<LsnFallback>,
 
+    /// What to do with a read when no replica has the label from its `pgdog_label` comment.
+    ///
+    /// _Default:_ `error`
+    pub label_fallback: Option<LabelFallback>,
+
     /// Hold reads until a replica reaches the LSN from their `pgdog_lsn` comment.
     #[serde(default)]
     pub lsn_wait: LsnWait,
@@ -97,12 +129,17 @@ impl LoadBalancer {
     pub fn or(&self, fallback: &Self) -> Self {
         Self {
             lsn_fallback: self.lsn_fallback.or(fallback.lsn_fallback),
+            label_fallback: self.label_fallback.or(fallback.label_fallback),
             lsn_wait: self.lsn_wait.or(&fallback.lsn_wait),
         }
     }
 
     pub fn lsn_fallback(&self) -> LsnFallback {
         self.lsn_fallback.unwrap_or_default()
+    }
+
+    pub fn label_fallback(&self) -> LabelFallback {
+        self.label_fallback.unwrap_or_default()
     }
 }
 

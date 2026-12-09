@@ -19,7 +19,9 @@ use tracing::warn;
 
 use crate::{config::config, net::messages::FrontendPid};
 use crate::{
-    config::{LoadBalancerConfig, LoadBalancingStrategy, LsnFallback, ReadWriteSplit, Role},
+    config::{
+        LabelFallback, LoadBalancerConfig, LoadBalancingStrategy, LsnFallback, ReadWriteSplit, Role,
+    },
     net::Parameters,
 };
 
@@ -57,8 +59,8 @@ fn has_unbanned_replica(candidates: &[&Target]) -> bool {
 
 /// Decide if the primary stays in `candidates` for a read.
 ///
-/// `candidates` must already exclude resharding-only targets, targets without
-/// the requested label, and replicas behind the requested LSN.
+/// `candidates` must already exclude resharding-only targets, targets removed
+/// by the label filter and `label_fallback`, and replicas behind the requested LSN.
 ///
 #[doc = include_str!("primary_reads.md")]
 fn primary_reads(
@@ -66,8 +68,13 @@ fn primary_reads(
     read_only: bool,
     candidates: &[&Target],
     strict_lsn: bool,
+    label_primary: bool,
 ) -> bool {
     use ReadWriteSplit::*;
+
+    if label_primary {
+        return true;
+    }
 
     // No replica reached the LSN and the fallback is disabled:
     // only a primary that takes normal reads may serve.
@@ -147,6 +154,14 @@ impl Target {
             });
         }
         stats.lsn.lsn >= lsn
+    }
+
+    fn has_label(&self, label: &str) -> bool {
+        self.pool
+            .addr()
+            .labels
+            .iter()
+            .any(|candidate| candidate == label)
     }
 
     /// Get role.
@@ -469,17 +484,30 @@ impl LoadBalancer {
             .filter(|target| !target.pool.config().resharding_only) // Don't let reads on resharding-only replicas.
             .collect();
 
-        if let Some(label) = request.label {
-            candidates.retain(|target| {
-                target
-                    .pool
-                    .addr()
-                    .labels
+        let label_fallback = self.config.label_fallback();
+        let mut label_missing = false;
+
+        match request.label {
+            Some(label)
+                if candidates
                     .iter()
-                    .any(|candidate| candidate == label)
-            });
-        } else {
-            candidates.retain(|target| !target.pool.addr().label_required);
+                    .any(|target| target.role() == Role::Replica && target.has_label(label)) =>
+            {
+                candidates.retain(|target| target.has_label(label))
+            }
+            Some(label) => {
+                label_missing = true;
+                match label_fallback {
+                    LabelFallback::Error => candidates.retain(|target| target.has_label(label)),
+                    LabelFallback::Primary => {
+                        candidates.retain(|target| target.role() == Role::Primary)
+                    }
+                    LabelFallback::Any => {
+                        candidates.retain(|target| !target.pool.addr().label_required)
+                    }
+                }
+            }
+            None => candidates.retain(|target| !target.pool.addr().label_required),
         }
 
         // Remove any replicas that are behind the requested LSN.
@@ -500,8 +528,14 @@ impl LoadBalancer {
         }
 
         let strict_lsn = behind_lsn && self.config.lsn_fallback() == LsnFallback::Error;
-        let primary_reads =
-            primary_reads(self.rw_split, request.read_only, &candidates, strict_lsn);
+        let label_primary = label_missing && label_fallback == LabelFallback::Primary;
+        let primary_reads = primary_reads(
+            self.rw_split,
+            request.read_only,
+            &candidates,
+            strict_lsn,
+            label_primary,
+        );
 
         if !primary_reads {
             candidates.retain(|target| target.role() == Role::Replica);
@@ -510,7 +544,7 @@ impl LoadBalancer {
         if candidates.is_empty() {
             return Err(if behind_lsn {
                 Error::NoReplicaAtLsn
-            } else if request.label.is_some() {
+            } else if label_missing && label_fallback != LabelFallback::Any {
                 Error::NoReplicaWithLabel
             } else {
                 Error::AllReplicasDown
