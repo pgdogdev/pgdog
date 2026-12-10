@@ -9,7 +9,7 @@
 #   commit_sync/run.sh — 2PC commit of a table copy: a shard cut before 2PC or in Phase 1
 #                        must roll back and retry, and a cut in Phase 2 must commit
 #                        without a re-copy (uses local postgres + toxiproxy)
-#   resume/run.sh      — stop and resume of the copy and the table sync
+#   resume/run.sh      — stop (SIGKILL and SIGTERM) and resume of the copy
 #                        (uses the docker databases of integration/resharding)
 set -e
 

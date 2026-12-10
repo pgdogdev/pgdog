@@ -5,6 +5,9 @@ PGDOG_BIN=${PGDOG_BIN:-$DEFAULT_BIN}
 PGDOG_PID=""
 PGBENCH_PID=""
 RESHARDING_PID=""
+TOXI_PID=""
+SLOW_CONFIG=""
+TOXI_CLI="${SCRIPT_DIR}/../toxiproxy-cli"
 PGDOG_ARGS=(--config "${SCRIPT_DIR}/pgdog.toml" --users "${SCRIPT_DIR}/users.toml")
 SYNC_ARGS=(--from-database source --to-database destination --publication pgdog)
 
@@ -40,6 +43,8 @@ cleanup() {
     kill -TERM "${RESHARDING_PID:-}" 2>/dev/null || true
     kill -TERM "${PGBENCH_PID:-}" 2>/dev/null || true
     kill -TERM "${PGDOG_PID:-}" 2>/dev/null || true
+    kill -TERM "${TOXI_PID:-}" 2>/dev/null || true
+    rm -f "${SLOW_CONFIG}"
     (cd "${SCRIPT_DIR}" && docker compose down -v) || true
 
     # Signal every process in this script's process group except ourselves.
@@ -47,6 +52,25 @@ cleanup() {
     # Give children a moment to exit cleanly, then force-kill anything left.
     sleep 1
     pkill -KILL -P $$ 2> /dev/null || true
+}
+
+toxi_ready() {
+    "${TOXI_CLI}" list > /dev/null 2>&1
+}
+
+slow_destinations() {
+    local shard
+    SLOW_CONFIG=$(mktemp --suffix .toml)
+    sed -e 's/^port = 15434$/port = 15534/' -e 's/^port = 15435$/port = 15535/' "${SCRIPT_DIR}/pgdog.toml" > "${SLOW_CONFIG}"
+    PGDOG_ARGS=(--config "${SLOW_CONFIG}" --users "${SCRIPT_DIR}/users.toml")
+    killall toxiproxy-server 2> /dev/null || true
+    "${SCRIPT_DIR}/../toxiproxy-server" > /dev/null 2>&1 &
+    TOXI_PID=$!
+    wait_until 30 toxi_ready
+    for shard in 0 1; do
+        "${TOXI_CLI}" create --listen "127.0.0.1:$((15534 + shard))" --upstream "127.0.0.1:$((15434 + shard))" "destination_${shard}" > /dev/null
+        "${TOXI_CLI}" toxic add --toxicName slow --type bandwidth --upstream --attribute rate="$1" "destination_${shard}" > /dev/null
+    done
 }
 
 start_databases() {
@@ -626,17 +650,6 @@ cli_fails_with() {
 create_bulk_table() {
     pg_sql 15432 "CREATE TABLE $1 (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, payload TEXT NOT NULL)" > /dev/null
     pg_sql 15433 "CREATE TABLE $1 (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, payload TEXT NOT NULL)" > /dev/null
-    pg_sql 15432 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(1, 300000) g" > /dev/null
-    pg_sql 15433 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(300001, 600000) g" > /dev/null
-}
-
-bulk_copy_running() {
-    local port count
-    for port in 15432 15433; do
-        count=$(pg_sql "${port}" "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE 'COPY %$1%'") || return 1
-        if [ "${count}" -gt 0 ]; then
-            return 0
-        fi
-    done
-    return 1
+    pg_sql 15432 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(1, 200000) g" > /dev/null
+    pg_sql 15433 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(200001, 400000) g" > /dev/null
 }

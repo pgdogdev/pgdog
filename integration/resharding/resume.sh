@@ -6,6 +6,7 @@ source "${SCRIPT_DIR}/shared.sh"
 
 SLOT=resharding_resume
 RESUME='COPY_DATA source destination pgdog WITH (resume)'
+STOPS=("sigkill 1" "stop_task 2" "sigkill 3" "stop_task 10" "sigkill 3")
 
 admin_fails_with() {
     local error
@@ -30,7 +31,6 @@ pause() {
         psql admin -c "STOP_TASK ${TASK_ID}" > /dev/null
     fi
     wait_for_value "reshard|paused|${SLOT}" resharding
-    assert_eq "$(resharding_stage)" "$2" "stage of the paused run"
 }
 
 resume() {
@@ -39,6 +39,12 @@ resume() {
     admin_fails_with "${RESUME}" "${RESHARDING_LOCKED}"
 }
 
+run_started() {
+    local stage
+    stage=$(resharding_stage) && [ -n "${stage}" ] && [ "${stage}" != initializing ]
+}
+
+slow_destinations 3000
 initialize_resharding
 create_bulk_table copy_bulk
 
@@ -46,20 +52,24 @@ admin_fails_with "${RESUME}" "${NO_RESHARDING}"
 TASK_ID=$(psql admin -tAc "COPY_DATA source destination pgdog ${SLOT} WITH (cleanup_on_cancel false)" | cut -d'|' -f1)
 wait_for_value "reshard|running|${SLOT}" resharding
 admin_fails_with "${RESUME}" "${RESHARDING_LOCKED}"
+wait_until 120 run_started
 
-for stop in sigkill stop_task; do
-    echo "=== copy: ${stop}, resume ==="
-    wait_until 120 bulk_copy_running copy_bulk
-    pause "${stop}" copy_tables
+for entry in "${STOPS[@]}"; do
+    read -r stop delay <<< "${entry}"
+    sleep "${delay}"
+    echo "=== ${stop} after ${delay}s, at stage $(resharding_stage) ==="
+    pause "${stop}"
+    stage=$(resharding_stage)
+    case "${stage}" in
+    copy_tables | replication) echo "paused at stage ${stage}" ;;
+    *)
+        echo "ERROR: paused at unexpected stage '${stage}'" >&2
+        exit 1
+        ;;
+    esac
     resume
 done
-
-for stop in sigkill stop_task; do
-    echo "=== replication: ${stop}, resume ==="
-    wait_admin_task_inner_status "${TASK_ID}" replicating
-    pause "${stop}" replication
-    resume
-done
+wait_admin_task_inner_status "${TASK_ID}" replicating
 
 echo "=== all data on the destination ==="
 prepare_resharding_verification

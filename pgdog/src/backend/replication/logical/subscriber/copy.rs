@@ -418,7 +418,7 @@ mod test {
             .expect("sharded test database is configured")
     }
 
-    fn marker(run: ReshardingId, oid: u32, name: &str) -> CopyMarker {
+    fn marker(run: ReshardingId, oid: u32, schema: &str, name: &str) -> CopyMarker {
         CopyMarker {
             run,
             key: CopyMarkerKey {
@@ -426,11 +426,32 @@ mod test {
                     source_shard: 0,
                     source_table_oid: Oid(oid),
                 },
-                schema: "pgdog".into(),
+                schema: schema.into(),
                 name: name.into(),
             },
             lsn: Lsn::from_u64(0x1_0000_0028),
         }
+    }
+
+    async fn create_table(cluster: &Cluster, marker: &CopyMarker) {
+        let CopyMarkerKey { schema, name, .. } = &marker.key;
+        execute(
+            cluster,
+            Query::new(format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE; \
+                 CREATE SCHEMA {schema}; \
+                 CREATE TABLE {schema}.{name} (id BIGINT, value TEXT)"
+            )),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn drop_schema(cluster: &Cluster, marker: &CopyMarker) {
+        let schema = &marker.key.schema;
+        execute(cluster, Query::new(format!("DROP SCHEMA {schema} CASCADE")))
+            .await
+            .unwrap();
     }
 
     /// Execute a query on every primary in the cluster.
@@ -447,12 +468,13 @@ mod test {
         Ok(())
     }
 
-    async fn count(cluster: &Cluster, table: &str) -> i64 {
+    async fn count(cluster: &Cluster, marker: &CopyMarker) -> i64 {
+        let CopyMarkerKey { schema, name, .. } = &marker.key;
         let mut rows = 0;
         for shard in 0..cluster.shards().len() {
             let mut server = cluster.primary(shard, &LbRequest::default()).await.unwrap();
             rows += server
-                .fetch_all::<i64>(format!("SELECT COUNT(*)::BIGINT FROM pgdog.{table}").as_str())
+                .fetch_all::<i64>(format!("SELECT COUNT(*)::BIGINT FROM {schema}.{name}").as_str())
                 .await
                 .unwrap()[0];
         }
@@ -497,30 +519,19 @@ mod test {
         rollback_copy_transactions(&cluster).await;
         let run = ReshardingId::generate();
         let mut markers = CopyMarkers::new(&cluster, run).await.unwrap();
-        let marker = marker(run, 2001, "sharded");
-
-        execute(
-            &cluster,
-            "CREATE TABLE IF NOT EXISTS pgdog.sharded (id BIGINT, value TEXT)",
-        )
-        .await
-        .unwrap();
-        execute(&cluster, "TRUNCATE TABLE pgdog.sharded")
-            .await
-            .unwrap();
+        let marker = marker(run, 2001, "copy_subscriber", "sharded");
+        create_table(&cluster, &marker).await;
 
         copy_rows(&cluster, &marker).await.unwrap();
 
-        assert_eq!(count(&cluster, "sharded").await, 25);
+        assert_eq!(count(&cluster, &marker).await, 25);
         assert_eq!(
             markers.complete_markers(None).await.unwrap(),
             HashMap::from([(marker.key.clone(), marker.lsn)])
         );
 
         markers.clean_up().await.unwrap();
-        execute(&cluster, "TRUNCATE TABLE pgdog.sharded")
-            .await
-            .unwrap();
+        drop_schema(&cluster, &marker).await;
     }
 
     #[tokio::test]
@@ -530,14 +541,8 @@ mod test {
         rollback_copy_transactions(&cluster).await;
         let run = ReshardingId::generate();
         let mut markers = CopyMarkers::new(&cluster, run).await.unwrap();
-        let marker = marker(run, 2002, "copy_prepare_failure");
-
-        execute(
-            &cluster,
-            "CREATE TABLE IF NOT EXISTS pgdog.copy_prepare_failure (id BIGINT, value TEXT)",
-        )
-        .await
-        .unwrap();
+        let marker = marker(run, 2002, "copy_prepare_failure", "sharded");
+        create_table(&cluster, &marker).await;
 
         let mut blocker = cluster.primary(1, &LbRequest::default()).await.unwrap();
         let name = quote_literal(&marker.prepared_name(1));
@@ -550,7 +555,7 @@ mod test {
         let result = copy_rows(&cluster, &marker).await;
 
         assert!(result.is_err());
-        assert_eq!(count(&cluster, "copy_prepare_failure").await, 0);
+        assert_eq!(count(&cluster, &marker).await, 0);
         assert!(markers.complete_markers(None).await.unwrap().is_empty());
         for shard in 0..cluster.shards().len() {
             let prepared = cluster
@@ -572,6 +577,7 @@ mod test {
                 "no prepared transaction left on shard {shard}"
             );
         }
+        drop_schema(&cluster, &marker).await;
     }
 
     #[tokio::test]
