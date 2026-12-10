@@ -4,6 +4,30 @@ PgDog is released weekly, on Thursdays. Each release includes tagged Docker imag
 
 For the [Enterprise edition](https://docs.pgdog.dev/enterprise_edition/), see [CHANGELOG-ENTERPRISE.md](CHANGELOG-ENTERPRISE.md).
 
+### v0.1.68
+
+| Application | Docker image                     |
+| ----------- | -------------------------------- |
+| PgDog       | `ghcr.io/pgdogdev/pgdog:v0.1.68` |
+
+#### Bug fixes
+
+- Allow non-ASCII characters in user, database and session parameters @mdacach
+- Draining pools during shutdown should close connections immediately after check-in @levkk
+- Schema sync would incorrectly add our internal sharded sequence to sharding keys that are part of a compound primary key @levkk
+- Passthrough auth will now use standalone connection for checking password, not wait for a connection pool checkout timeout to expire @amcfague
+- Sharding tables configuration specifying `schema` would not be correctly picked up @levkk
+- Schema sync would skip foreign key integer to bigint conversion if the parent key was bigint @levkk
+- Cross-shard connections wouldn't catch `FATAL` errors sent by Postgres when the connection is being terminated by an admin command @meskill
+
+#### Features
+
+- Add `SHOW CONNECTED_CLIENTS` admin command to show how many clients are connected without counting potentially thousands of entries in `SHOW CLIENTS` @levkk
+
+#### Code quality
+
+- Run unit tests faster @meskill
+
 ### v0.1.67
 
 | Application | Docker image                     |

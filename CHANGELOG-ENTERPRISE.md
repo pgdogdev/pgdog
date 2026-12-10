@@ -3,6 +3,24 @@
 This file contains the list of changes made to the Enterprise edition of PgDog. Since it's being developed in a private repository, this seemed like
 the most optimal way to share those changes.
 
+### v2026-12-10
+
+**OS version**: [v0.1.68](CHANGELOG.md#v0168)
+
+| Application   | Docker image                                            |
+| ------------- | ------------------------------------------------------- |
+| PgDog         | `ghcr.io/pgdogdev/pgdog-enterprise:v2026-12-10`         |
+| Control plane | `ghcr.io/pgdogdev/pgdog-enterprise/control:v2026-12-10` |
+
+#### Features
+
+- Autodiscovery can now configure database-specific settings (e.g., pool size, load balancing weight, etc.), using glob pattern matching on the database name in RDS
+- PgDog will automatically reload TLS certificates if they change on disk, e.g., updated by a Kube operator
+
+#### Bug fixes
+
+- Control plane will stop polling RDS API if it receives a permission denied error. This removes noise from the error log.
+
 ### v2026-12-03
 
 **OS version**: [v0.1.67](CHANGELOG.md#v0167)
