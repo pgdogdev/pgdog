@@ -3,14 +3,14 @@
 This file contains the list of changes made to the Enterprise edition of PgDog. Since it's being developed in a private repository, this seemed like
 the most optimal way to share those changes.
 
-### v2026-12-03
+### v2026-12-10
 
 **OS version**: [v0.1.68](CHANGELOG.md#v0168)
 
 | Application   | Docker image                                            |
 | ------------- | ------------------------------------------------------- |
-| PgDog         | `ghcr.io/pgdogdev/pgdog-enterprise:v2026-12-03`         |
-| Control plane | `ghcr.io/pgdogdev/pgdog-enterprise/control:v2026-12-03` |
+| PgDog         | `ghcr.io/pgdogdev/pgdog-enterprise:v2026-12-10`         |
+| Control plane | `ghcr.io/pgdogdev/pgdog-enterprise/control:v2026-12-10` |
 
 #### Features
 
