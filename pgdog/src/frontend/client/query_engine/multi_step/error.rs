@@ -38,6 +38,9 @@ pub(crate) enum Error {
 
     #[error("sql parser: {0}")]
     SqlParser(#[from] pg_raw_parse::error::Error),
+
+    #[error("unique id: {0}")]
+    UniqueId(#[from] crate::unique_id::Error),
 }
 
 #[derive(Debug, Error)]
