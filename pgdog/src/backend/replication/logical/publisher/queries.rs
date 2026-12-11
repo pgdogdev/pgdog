@@ -40,7 +40,7 @@ JOIN (
 LEFT JOIN pg_inherits i     ON i.inhrelid = c.oid           -- only present if c is a child partition
 LEFT JOIN pg_class    p     ON p.oid = i.inhparent          -- immediate parent partitioned table
 LEFT JOIN pg_namespace pn   ON pn.oid = p.relnamespace
-WHERE NOT (n.nspname = 'pgdog' AND c.relname = 'resharding')
+WHERE NOT (n.nspname = 'pgdog' AND c.relname IN ('resharding', 'resharding_copy'))
 ORDER BY n.nspname, c.relname;";
 
 /// Table included in a publication.
@@ -411,7 +411,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_publication_tables_exclude_resharding_state_table() {
+    async fn test_publication_tables_exclude_resharding_state_tables() {
         let mut server = test_server().await;
 
         server.execute("BEGIN").await.unwrap();
@@ -419,10 +419,11 @@ mod test {
             "SELECT pg_advisory_xact_lock(hashtext('pgdog.resharding'))",
             "CREATE SCHEMA IF NOT EXISTS pgdog",
             "CREATE TABLE IF NOT EXISTS pgdog.resharding (id UUID PRIMARY KEY)",
+            "CREATE TABLE IF NOT EXISTS pgdog.resharding_copy (resharding_id UUID PRIMARY KEY)",
             "CREATE TABLE pgdog.pub_state_user (id BIGINT PRIMARY KEY)",
             "CREATE TABLE public.users_logical_pub_state (id BIGINT PRIMARY KEY)",
             "CREATE PUBLICATION users_logical_pub_state
-            FOR TABLE public.users_logical_pub_state, pgdog.pub_state_user, pgdog.resharding",
+            FOR TABLE public.users_logical_pub_state, pgdog.pub_state_user, pgdog.resharding, pgdog.resharding_copy",
         ] {
             server.execute(query).await.unwrap();
         }

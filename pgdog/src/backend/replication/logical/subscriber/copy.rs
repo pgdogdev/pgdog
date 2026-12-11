@@ -1,25 +1,16 @@
 //! Shard COPY stream from one source
 //! between N shards.
 
-use std::time::Duration;
-
 use futures::future::join_all;
 use pg_raw_parse::Node;
 use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error};
 
 use crate::backend::replication::data_sync::CopyProgress;
-use crate::config::config;
-use crate::frontend::client::query_engine::TwoPcPhase;
-use crate::frontend::client::query_engine::two_pc::{
-    Manager, TwoPcTransaction, statement::phase_control,
-};
-
 use crate::frontend::router::parser::Error as ParseError;
+use crate::util::sql::quote_literal;
 use crate::{
     backend::{Cluster, replication::subscriber::ParallelConnection},
     frontend::router::parser::{CopyParser, Shard},
@@ -29,6 +20,7 @@ use crate::{
     },
 };
 
+use super::super::run::copy::{CopyMarker, CopyMarkers};
 use super::super::{CopyStatement, Error};
 use super::connect_primary;
 
@@ -271,157 +263,101 @@ impl CopySubscriber {
         Ok(())
     }
 
-    /// Finish COPY on all shards. `cancel` stops the wait for the 2PC manager.
-    pub(crate) async fn copy_done(&mut self, cancel: &CancellationToken) -> Result<(), Error> {
+    /// Finish COPY on all shards, write the part marker on every shard, and commit.
+    pub(crate) async fn copy_done(&mut self, marker: &CopyMarker) -> Result<(), Error> {
         // Stage pass: send CopyDone to every shard and read CommandComplete + ReadyForQuery.
         // Because each shard is inside an explicit transaction, CopyDone only finalises the
         // COPY (writes pages, builds indexes, checks constraints) — it does NOT commit.
         // The ReadyForQuery status byte is 'T' (in-transaction).
         // A failure here leaves every shard in an open transaction that rolls back when its
         // connection closes → no partial commit.
-        for (shard, server) in self.connections.iter_mut().enumerate() {
-            // A binary COPY width mismatch (e.g. an int column copied into a bigint) surfaces as
-            // protocol_violation "insufficient data left in message"; reclassify it so the
-            // operator gets actionable guidance instead of a generic protocol error.
-            Self::send_and_confirm(server, CopyDone.into())
-                .await
-                .map_err(|error| match error {
-                    Error::PgError(pg)
-                        if pg.code == "08P01"
-                            && pg.message == "insufficient data left in message" =>
-                    {
-                        Error::BinaryFormatMismatch(pg)
-                    }
-                    other => other,
-                })
-                .inspect_err(|error| {
-                    error!(
-                        "CopyDone failed on destination shard {shard}: {error}; \
-                         no shard is committed, all roll back on connection close"
-                    )
-                })?;
+        self.on_shards("CopyDone", |_| CopyDone.into())
+            .await
+            .map_err(|error| match error {
+                // A binary COPY width mismatch (e.g. an int column copied into a bigint) surfaces as
+                // protocol_violation "insufficient data left in message"; reclassify it so the
+                // operator gets actionable guidance instead of a generic protocol error.
+                Error::PgError(pg)
+                    if pg.code == "08P01" && pg.message == "insufficient data left in message" =>
+                {
+                    Error::BinaryFormatMismatch(pg)
+                }
+                other => other,
+            })?;
+
+        let insert = Query::new(marker.insert());
+        self.on_shards("copy marker insert", |_| insert.clone().into())
+            .await?;
+
+        // Commit pass: every shard holds its rows and the marker in an open transaction.
+        // All shards commit together: see commit_two_pc().
+        self.commit_two_pc(marker).await
+    }
+
+    async fn commit_two_pc(&mut self, marker: &CopyMarker) -> Result<(), Error> {
+        if let Err(error) = self.two_pc_on_shards("PREPARE TRANSACTION", marker).await {
+            self.commit_or_roll_back(marker).await?;
+            return Err(error);
         }
 
-        // Commit pass: every shard has staged its rows and is sitting in an open transaction.
-        // With 2PC, the commit is atomic across shards: see commit_two_pc().
-        // Without 2PC, the shards commit one after another. If a COMMIT fails, the shards
-        // committed before it stay committed and the rest roll back on connection close.
-        // The validate_destination_has_rows() guard in the table copy retry loop then
-        // stops the retry.
-        if self.cluster.two_pc_enabled() {
-            self.commit_two_pc(cancel).await?;
-        } else {
-            for (shard, server) in self.connections.iter_mut().enumerate() {
-                if let Err(error) =
-                    Self::send_and_confirm(server, Query::new("COMMIT").into()).await
-                {
-                    error!(
-                        "COMMIT failed on destination shard {shard} during copy_done: {error}; \
-                         shards committed before it stay committed, the rest roll back on \
-                         connection close"
-                    );
-                    return Err(error);
-                }
+        if let Err(error) = self.two_pc_on_shards("COMMIT PREPARED", marker).await {
+            self.connections.clear();
+            let committed = CopyMarkers::new(&self.cluster, marker.run)
+                .await?
+                .commit_prepared(marker)
+                .await?;
+            if !committed {
+                return Err(error);
             }
         }
 
         Ok(())
     }
 
-    async fn commit_two_pc(&mut self, cancel: &CancellationToken) -> Result<(), Error> {
-        let manager = Manager::get();
-        let txn = TwoPcTransaction::new();
-        let identifier = self.cluster.identifier();
-        let mut phase = TwoPcPhase::Phase1;
+    async fn commit_or_roll_back(&mut self, marker: &CopyMarker) -> Result<bool, Error> {
+        self.connections.clear();
+        let committed = CopyMarkers::new(&self.cluster, marker.run)
+            .await?
+            .committed_lsn(&marker.key)
+            .await?;
+        Ok(committed.is_some())
+    }
 
-        let result = async {
-            let _guard_phase_1 = manager
-                .transaction_state(txn, &identifier, TwoPcPhase::Phase1)
-                .await?;
-            self.two_pc_on_shards(txn, TwoPcPhase::Phase1).await?;
+    async fn two_pc_on_shards(&mut self, command: &str, marker: &CopyMarker) -> Result<(), Error> {
+        self.on_shards(command, |shard| {
+            Query::new(format!(
+                "{command} {}",
+                quote_literal(&marker.prepared_name(shard))
+            ))
+            .into()
+        })
+        .await
+    }
 
-            phase = TwoPcPhase::Phase2;
-            let _guard_phase_2 = manager
-                .transaction_state(txn, &identifier, TwoPcPhase::Phase2)
-                .await?;
-            self.two_pc_on_shards(txn, TwoPcPhase::Phase2).await?;
-
-            manager.done(txn).await?;
-            Ok::<(), Error>(())
-        }
+    async fn on_shards(
+        &mut self,
+        what: &str,
+        message: impl Fn(usize) -> ProtocolMessage,
+    ) -> Result<(), Error> {
+        let results = join_all(
+            self.connections
+                .iter_mut()
+                .enumerate()
+                .map(|(shard, server)| {
+                    let message = message(shard);
+                    async move { (shard, Self::send_and_confirm(server, message).await) }
+                }),
+        )
         .await;
 
-        let Err(source) = result else {
-            return Ok(());
-        };
-
-        let wait = Duration::from_millis(config().config.resharding.two_pc_cleanup_timeout);
-        match cancel
-            .run_until_cancelled(timeout(wait, manager.wait_until_cleaned_up(txn)))
-            .await
-        {
-            None => {
-                warn!(
-                    "[2pc] copy aborted while the 2pc manager finishes transaction {txn} after {phase} failure: {source}"
-                );
-                return Err(Error::DataSyncAborted);
-            }
-            Some(Err(_)) => {
-                return Err(Error::TwoPcCleanupPending {
-                    transaction: txn,
-                    phase,
-                    source: Box::new(source),
-                });
-            }
-            Some(Ok(())) => {}
-        }
-
-        if phase == TwoPcPhase::Phase1 {
-            info!("[2pc] transaction {txn} rolled back after {phase} failure: {source}");
-            return Err(source);
-        }
-
-        warn!(
-            "[2pc] transaction {txn} committed by the 2pc manager after {phase} failure: {source}"
-        );
-        // The connections that failed are broken and cannot be reattached.
-        self.connections.clear();
-        Ok(())
-    }
-
-    async fn two_pc_on_shards(
-        &mut self,
-        txn: TwoPcTransaction,
-        phase: TwoPcPhase,
-    ) -> Result<(), Error> {
-        let mut futures = Vec::new();
-
-        for (shard, server) in self.connections.iter_mut().enumerate() {
-            // Rollback is not issued here. If this path fails, the TwoPcGuards in
-            // commit_two_pc() are dropped without manager.done(), and the 2PC Manager
-            // cleanup task issues ROLLBACK PREPARED (Phase1) or COMMIT PREPARED (Phase2)
-            // via binding.rs using the same phase_control() helper.
-            let query = match phase {
-                TwoPcPhase::Rollback => unreachable!(),
-                phase => phase_control(txn, shard, phase),
-            };
-            futures.push(Self::send_and_confirm(server, Query::new(query).into()));
-        }
-
         let mut first_error = None;
-        for (shard, result) in join_all(futures).await.into_iter().enumerate() {
+        for (shard, result) in results {
             if let Err(error) = result {
-                error!(
-                    "[2pc] {phase} failed on destination shard {shard} for transaction {txn}: {error}"
-                );
+                error!("{what} failed on destination shard {shard}: {error}");
                 first_error.get_or_insert(error);
             }
         }
-
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        first_error.map_or(Ok(()), Err)
     }
 
     pub(crate) async fn flush(&mut self, buffer: Vec<CopyData>) -> Result<(usize, usize), Error> {
@@ -454,17 +390,69 @@ impl CopySubscriber {
 
 #[cfg(test)]
 mod test {
+    use std::collections::HashMap;
+
     use bytes::Bytes;
+    use pgdog_postgres_types::Oid;
+    use pgdog_stats::ReshardingId;
 
     use crate::{
         backend::{
-            pool::LbRequest, replication::publisher::PublicationTable, server::test::test_server,
+            databases::databases,
+            pool::LbRequest,
+            replication::logical::run::copy::test::rollback_copy_transactions,
+            replication::logical::run::copy::{CopyMarkerId, CopyMarkerKey, CopyMarkers},
+            replication::publisher::{Lsn, PublicationTable},
+            server::test::test_server,
         },
-        config::config,
+        config::load_test_sharded,
         frontend::router::parser::binary::{Data, header::Header, tuple::Tuple},
     };
 
     use super::*;
+
+    fn cluster() -> Cluster {
+        load_test_sharded();
+        databases()
+            .cluster(("pgdog", Some("pgdog")))
+            .expect("sharded test database is configured")
+    }
+
+    fn marker(run: ReshardingId, oid: u32, schema: &str, name: &str) -> CopyMarker {
+        CopyMarker {
+            run,
+            key: CopyMarkerKey {
+                id: CopyMarkerId {
+                    source_shard: 0,
+                    source_table_oid: Oid(oid),
+                },
+                schema: schema.into(),
+                name: name.into(),
+            },
+            lsn: Lsn::from_u64(0x1_0000_0028),
+        }
+    }
+
+    async fn create_table(cluster: &Cluster, marker: &CopyMarker) {
+        let CopyMarkerKey { schema, name, .. } = &marker.key;
+        execute(
+            cluster,
+            Query::new(format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE; \
+                 CREATE SCHEMA {schema}; \
+                 CREATE TABLE {schema}.{name} (id BIGINT, value TEXT)"
+            )),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn drop_schema(cluster: &Cluster, marker: &CopyMarker) {
+        let schema = &marker.key.schema;
+        execute(cluster, Query::new(format!("DROP SCHEMA {schema} CASCADE")))
+            .await
+            .unwrap();
+    }
 
     /// Execute a query on every primary in the cluster.
     async fn execute(
@@ -474,81 +462,122 @@ mod test {
         let query: Query = query.into();
         for shard in 0..cluster.shards().len() {
             let mut server = cluster.primary(shard, &LbRequest::default()).await?;
-            server.execute(query.clone()).await?;
+            server.execute_checked(query.clone()).await?;
         }
 
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_subscriber() {
-        crate::logger();
+    async fn count(cluster: &Cluster, marker: &CopyMarker) -> i64 {
+        let CopyMarkerKey { schema, name, .. } = &marker.key;
+        let mut rows = 0;
+        for shard in 0..cluster.shards().len() {
+            let mut server = cluster.primary(shard, &LbRequest::default()).await.unwrap();
+            rows += server
+                .fetch_all::<i64>(format!("SELECT COUNT(*)::BIGINT FROM {schema}.{name}").as_str())
+                .await
+                .unwrap()[0];
+        }
+        rows
+    }
 
+    async fn copy_rows(cluster: &Cluster, marker: &CopyMarker) -> Result<(), Error> {
         let table = PublicationTable {
-            schema: "pgdog".into(),
-            name: "sharded".into(),
+            schema: marker.key.schema.clone(),
+            name: marker.key.name.clone(),
             ..Default::default()
         };
-
         let copy = CopyStatement::new(
             &table,
             &["id".into(), "value".into()],
             pgdog_config::CopyFormat::Binary,
             Default::default(),
         );
-        let cluster = Cluster::new_test(&config());
-        cluster.launch();
 
-        execute(
-            &cluster,
-            "CREATE TABLE IF NOT EXISTS pgdog.sharded (id BIGINT, value TEXT)",
-        )
-        .await
-        .unwrap();
-
-        execute(&cluster, "TRUNCATE TABLE pgdog.sharded")
-            .await
-            .unwrap();
-
-        let mut subscriber = CopySubscriber::new(&copy, &cluster, &cluster).unwrap();
-        subscriber.start_copy().await.unwrap();
-
-        let header = CopyData::new(&Header::default().to_bytes());
-        subscriber.flush(vec![header]).await.unwrap();
-
+        let mut subscriber = CopySubscriber::new(&copy, cluster, cluster)?;
+        subscriber.start_copy().await?;
+        subscriber
+            .flush(vec![CopyData::new(&Header::default().to_bytes())])
+            .await?;
         for i in 0..25_i64 {
             let id = Data::Column(Bytes::copy_from_slice(&i.to_be_bytes()));
             let email = Data::Column(Bytes::copy_from_slice("test@test.com".as_bytes()));
-            let tuple = Tuple::new(&[id, email]);
             subscriber
-                .flush(vec![CopyData::new(&tuple.to_bytes())])
-                .await
-                .unwrap();
+                .flush(vec![CopyData::new(&Tuple::new(&[id, email]).to_bytes())])
+                .await?;
         }
-
         subscriber
             .flush(vec![CopyData::new(&Tuple::new_end().to_bytes())])
+            .await?;
+        subscriber.copy_done(marker).await
+    }
+
+    #[tokio::test]
+    async fn test_subscriber() {
+        crate::logger();
+        let cluster = cluster();
+        rollback_copy_transactions(&cluster).await;
+        let run = ReshardingId::generate();
+        let mut markers = CopyMarkers::new(&cluster, run).await.unwrap();
+        let marker = marker(run, 2001, "copy_subscriber", "sharded");
+        create_table(&cluster, &marker).await;
+
+        copy_rows(&cluster, &marker).await.unwrap();
+
+        assert_eq!(count(&cluster, &marker).await, 25);
+        assert_eq!(
+            markers.complete_markers(None).await.unwrap(),
+            HashMap::from([(marker.key.clone(), marker.lsn)])
+        );
+
+        markers.clean_up().await.unwrap();
+        drop_schema(&cluster, &marker).await;
+    }
+
+    #[tokio::test]
+    async fn prepare_failure_rolls_back_prepared_shards() {
+        crate::logger();
+        let cluster = cluster();
+        rollback_copy_transactions(&cluster).await;
+        let run = ReshardingId::generate();
+        let mut markers = CopyMarkers::new(&cluster, run).await.unwrap();
+        let marker = marker(run, 2002, "copy_prepare_failure", "sharded");
+        create_table(&cluster, &marker).await;
+
+        let mut blocker = cluster.primary(1, &LbRequest::default()).await.unwrap();
+        let name = quote_literal(&marker.prepared_name(1));
+        blocker.execute_checked("BEGIN").await.unwrap();
+        blocker
+            .execute_checked(format!("PREPARE TRANSACTION {name}").as_str())
             .await
             .unwrap();
 
-        subscriber
-            .copy_done(&CancellationToken::new())
-            .await
-            .unwrap();
-        let mut server = cluster.primary(0, &LbRequest::default()).await.unwrap();
-        let count = server
-            .fetch_all::<i64>("SELECT COUNT(*)::BIGINT FROM pgdog.sharded")
-            .await
-            .unwrap();
-        // Test shards point to the same database.
-        // Otherwise, it would of been 50 if this didn't work (all shard).
-        assert_eq!(count.first().unwrap().clone(), 25);
+        let result = copy_rows(&cluster, &marker).await;
 
-        execute(&cluster, "TRUNCATE TABLE pgdog.sharded")
-            .await
-            .unwrap();
-
-        cluster.shutdown();
+        assert!(result.is_err());
+        assert_eq!(count(&cluster, &marker).await, 0);
+        assert!(markers.complete_markers(None).await.unwrap().is_empty());
+        for shard in 0..cluster.shards().len() {
+            let prepared = cluster
+                .primary(shard, &LbRequest::default())
+                .await
+                .unwrap()
+                .fetch_all::<i64>(
+                    format!(
+                        "SELECT COUNT(*)::BIGINT FROM pg_prepared_xacts WHERE gid = {}",
+                        quote_literal(&marker.prepared_name(shard))
+                    )
+                    .as_str(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                prepared,
+                [0],
+                "no prepared transaction left on shard {shard}"
+            );
+        }
+        drop_schema(&cluster, &marker).await;
     }
 
     #[tokio::test]

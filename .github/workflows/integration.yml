@@ -131,8 +131,13 @@ jobs:
               needs_docker: true,
             }
           - {
-              name: resharding-resumable,
-              script: integration/resharding/resumable.sh,
+              name: resharding-resume,
+              script: integration/resharding/resume.sh,
+              needs_docker: true,
+            }
+          - {
+              name: replication,
+              script: integration/replication/run.sh,
               needs_docker: true,
             }
           - {

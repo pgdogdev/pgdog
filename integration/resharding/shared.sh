@@ -4,7 +4,10 @@ DEFAULT_BIN="${SCRIPT_DIR}/../../target/debug/pgdog"
 PGDOG_BIN=${PGDOG_BIN:-$DEFAULT_BIN}
 PGDOG_PID=""
 PGBENCH_PID=""
-MIGRATION_PID=""
+RESHARDING_PID=""
+TOXI_PID=""
+SLOW_CONFIG=""
+TOXI_CLI="${SCRIPT_DIR}/../toxiproxy-cli"
 PGDOG_ARGS=(--config "${SCRIPT_DIR}/pgdog.toml" --users "${SCRIPT_DIR}/users.toml")
 SYNC_ARGS=(--from-database source --to-database destination --publication pgdog)
 
@@ -37,9 +40,11 @@ cleanup() {
         echo ""
     fi
 
-    kill -TERM "${MIGRATION_PID:-}" 2>/dev/null || true
+    kill -TERM "${RESHARDING_PID:-}" 2>/dev/null || true
     kill -TERM "${PGBENCH_PID:-}" 2>/dev/null || true
     kill -TERM "${PGDOG_PID:-}" 2>/dev/null || true
+    kill -TERM "${TOXI_PID:-}" 2>/dev/null || true
+    rm -f "${SLOW_CONFIG}"
     (cd "${SCRIPT_DIR}" && docker compose down -v) || true
 
     # Signal every process in this script's process group except ourselves.
@@ -47,6 +52,25 @@ cleanup() {
     # Give children a moment to exit cleanly, then force-kill anything left.
     sleep 1
     pkill -KILL -P $$ 2> /dev/null || true
+}
+
+toxi_ready() {
+    "${TOXI_CLI}" list > /dev/null 2>&1
+}
+
+slow_destinations() {
+    local shard
+    SLOW_CONFIG=$(mktemp --suffix .toml)
+    sed -e 's/^port = 15434$/port = 15534/' -e 's/^port = 15435$/port = 15535/' "${SCRIPT_DIR}/pgdog.toml" > "${SLOW_CONFIG}"
+    PGDOG_ARGS=(--config "${SLOW_CONFIG}" --users "${SCRIPT_DIR}/users.toml")
+    killall toxiproxy-server 2> /dev/null || true
+    "${SCRIPT_DIR}/../toxiproxy-server" > /dev/null 2>&1 &
+    TOXI_PID=$!
+    wait_until 30 toxi_ready
+    for shard in 0 1; do
+        "${TOXI_CLI}" create --listen "127.0.0.1:$((15534 + shard))" --upstream "127.0.0.1:$((15434 + shard))" "destination_${shard}" > /dev/null
+        "${TOXI_CLI}" toxic add --toxicName slow --type bandwidth --upstream --attribute rate="$1" "destination_${shard}" > /dev/null
+    done
 }
 
 start_databases() {
@@ -113,13 +137,13 @@ start_pgbench() {
 
 start_data_sync() {
     run_logged "${DATA_SYNC_LOG:-}" "${PGDOG_BIN}" "${PGDOG_ARGS[@]}" data-sync "${SYNC_ARGS[@]}" "$@"
-    MIGRATION_PID="$!"
+    RESHARDING_PID="$!"
 }
 
 stop_data_sync() {
-    kill "-${1:-TERM}" "${MIGRATION_PID}" 2>/dev/null || true
-    wait "${MIGRATION_PID}" 2>/dev/null || true
-    MIGRATION_PID=""
+    kill "-${1:-TERM}" "${RESHARDING_PID}" 2>/dev/null || true
+    wait "${RESHARDING_PID}" 2>/dev/null || true
+    RESHARDING_PID=""
 }
 
 stop_pgbench() {
@@ -315,8 +339,13 @@ replace_copy_with_replicate() {
     local column="$2"
 
     # Capture `UPDATE N` from psql so we can log how many -copy rows were cleaned up.
+    # The lock waits for INSERTs that pgbench sent before it stopped.
     local tag
-    tag=$(psql source -c "UPDATE ${table} SET ${column} = regexp_replace(${column}, '-copy\$', '-replicate') WHERE ${column} LIKE '%-copy';" | grep -E '^UPDATE')
+    tag=$(psql source -v ON_ERROR_STOP=1 \
+        -c 'BEGIN' \
+        -c "LOCK TABLE ${table} IN SHARE ROW EXCLUSIVE MODE" \
+        -c "UPDATE ${table} SET ${column} = regexp_replace(${column}, '-copy\$', '-replicate') WHERE ${column} LIKE '%-copy'" \
+        -c 'COMMIT' | grep -E '^UPDATE')
     local updated="${tag#UPDATE }"
     echo "${table}.${column}: replace_copy updated ${updated} rows on source"
 }
@@ -368,8 +397,8 @@ wait_for_replication_catchup() {
         if [ "${#missing[@]}" -eq 0 ]; then
             break
         fi
-        if [ -n "${MIGRATION_PID}" ] && ! kill -0 "${MIGRATION_PID}" 2>/dev/null; then
-            echo "ERROR: migration process exited before replication caught up"
+        if [ -n "${RESHARDING_PID}" ] && ! kill -0 "${RESHARDING_PID}" 2>/dev/null; then
+            echo "ERROR: resharding process exited before replication caught up"
             return 1
         fi
         if ! kill -0 "${PGDOG_PID}" 2>/dev/null; then
@@ -569,4 +598,58 @@ verify() {
         wait_for_replication_catchup &&
         pgdog_cli schema-sync --validation &&
         verify_resharding_data
+}
+
+NO_RESHARDING='no unfinished resharding source -> destination (pgdog)'
+RESHARDING_LOCKED='is owned by another session'
+
+assert_eq() {
+    if [ "$1" != "$2" ]; then
+        echo "$3: got '$1', expected '$2'" >&2
+        return 1
+    fi
+}
+
+wait_until() {
+    local seconds="$1"
+    shift
+    local deadline=$((SECONDS + seconds))
+    until "$@"; do
+        if [ "${SECONDS}" -ge "${deadline}" ]; then
+            echo "$* is not true within ${seconds}s"
+            psql admin -c 'SHOW TASKS'
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
+resharding_stage() {
+    local rows
+    rows=$(psql admin -tAc 'SHOW RESHARDING') || return 1
+    grep '^source|destination|' <<< "${rows}" | cut -d'|' -f5 || true
+}
+
+cli_fails_with() {
+    local expected="$1"
+    local command="$2"
+    local output
+    shift 2
+    if output=$(timeout 120 "${PGDOG_BIN}" "${PGDOG_ARGS[@]}" "${command}" "${SYNC_ARGS[@]}" "$@" 2>&1); then
+        echo "pgdog ${command} $* must fail, returned:" >&2
+        tail -n 20 <<< "${output}" >&2
+        return 1
+    fi
+    if [[ "${output}" != *"${expected}"* ]]; then
+        echo "pgdog ${command} $* failed without '${expected}':" >&2
+        tail -n 20 <<< "${output}" >&2
+        return 1
+    fi
+}
+
+create_bulk_table() {
+    pg_sql 15432 "CREATE TABLE $1 (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, payload TEXT NOT NULL)" > /dev/null
+    pg_sql 15433 "CREATE TABLE $1 (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, payload TEXT NOT NULL)" > /dev/null
+    pg_sql 15432 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(1, 200000) g" > /dev/null
+    pg_sql 15433 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(200001, 400000) g" > /dev/null
 }

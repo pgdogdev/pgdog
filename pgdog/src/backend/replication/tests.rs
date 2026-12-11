@@ -12,6 +12,9 @@ use super::logical::Error;
 use super::logical::publisher::Table;
 use super::logical::publisher::replication_progress::ReplicationProgress;
 use super::logical::resharding_state::ReshardingState;
+use super::logical::run::ReshardingCommand;
+use super::logical::run::copy::CopyMarkers;
+use super::logical::run::replication::prepare_replication;
 use crate::{
     api::{
         ReshardingError,
@@ -30,9 +33,11 @@ use crate::{
         server::test::test_server,
     },
     config::{config, set},
-    util::sync::WorkerPool,
+    util::{sql::quote_literal, sync::WorkerPool},
 };
-use pgdog_stats::{ReplicationStatus, ReshardStatus, TaskDefinitionKind, TaskProgress, TaskStatus};
+use pgdog_stats::{
+    ReplicationStatus, ReshardStatus, ReshardingId, TaskDefinitionKind, TaskProgress, TaskStatus,
+};
 
 mod copy_data;
 mod replication;
@@ -127,12 +132,25 @@ async fn replicate_until_caught_up(
     Ok(())
 }
 
+async fn open_copy_run(state: &ReshardingState) -> Result<(), Error> {
+    let command = ReshardingCommand::Reshard {
+        skip_schema_sync: true,
+        replicate_only: false,
+        sync_only: false,
+        auto_cutover: false,
+        tables_only: false,
+    };
+    Box::pin(state.open_run(command, pgdog_stats::TaskId::new(1))).await
+}
+
 async fn copy_table(
     source: &Cluster,
     dest: &Cluster,
     table: &Table,
     address: &Address,
 ) -> Result<Table, Box<dyn std::error::Error>> {
+    let run = ReshardingId::generate();
+    CopyMarkers::new(dest, run).await?;
     let pool = Arc::new(WorkerPool::new(
         vec![address.clone()],
         NonZeroUsize::new(1).unwrap(),
@@ -145,6 +163,7 @@ async fn copy_table(
             .dest(dest.clone())
             .format(config().config.general.resharding_copy_format)
             .source_shard(0)
+            .run(run)
             .build(),
     )
     .await?;
@@ -235,6 +254,7 @@ async fn reset_test_database(
              WHERE datname = '{database}' AND pid <> pg_backend_pid()"
         ))
         .await?;
+    rollback_test_prepared_transactions(admin, database).await?;
     drop_test_slots(admin, database).await?;
 
     let mut server = Server::connect(
@@ -259,6 +279,36 @@ async fn reset_test_database(
              CREATE SCHEMA public",
         )
         .await?;
+    Ok(())
+}
+
+async fn rollback_test_prepared_transactions(
+    admin: &mut Server,
+    database: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let names: Vec<String> = admin
+        .fetch_all(format!(
+            "SELECT gid FROM pg_prepared_xacts WHERE database = '{database}'"
+        ))
+        .await?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut server = Server::connect(
+        &Address {
+            database_name: database.into(),
+            ..Address::new_test()
+        },
+        ServerOptions::default(),
+        ConnectReason::Resharding,
+        Default::default(),
+    )
+    .await?;
+    for name in names {
+        server
+            .execute_checked(format!("ROLLBACK PREPARED {}", quote_literal(&name)))
+            .await?;
+    }
     Ok(())
 }
 
@@ -347,8 +397,7 @@ async fn wait_for_replication_finishes_with_unrelated_writes()
             .maybe_replication_slot(Some(schema.into()))
             .build()?;
         state.create_slots(&CancellationToken::new()).await?;
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await?;
         let (task, stop) = start_replication(&state);
         let result = async {
@@ -1019,6 +1068,7 @@ async fn post_data_fails_when_index_rejects_copied_rows() -> Result<(), Box<dyn 
 
         let mut state = state;
         state.reload()?;
+        open_copy_run(&state).await?;
         run_task(
             CopyDataTask::builder()
                 .state(state.clone())
@@ -1027,7 +1077,7 @@ async fn post_data_fails_when_index_rejects_copied_rows() -> Result<(), Box<dyn 
         )
         .await?;
         let post_data = run_task(schema_sync.phase(SchemaSyncPhase::Post).build()).await;
-        state.drop_slots().await?;
+        state.complete_run().await?;
 
         let mut server = state.destination.primary(0, &LbRequest::default()).await?;
         let rows: Vec<i64> = server
