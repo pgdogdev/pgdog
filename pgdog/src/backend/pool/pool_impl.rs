@@ -127,7 +127,17 @@ impl Pool {
     }
 
     pub(crate) async fn get(&self, request: &Request) -> Result<Guard, Error> {
-        match safe_timeout(self.config().checkout_timeout, self.get_internal(request)).await {
+        self.get_with_timeout(request, self.config().checkout_timeout)
+            .await
+    }
+
+    /// Get a connection from the pool, waiting at most `timeout`.
+    pub(crate) async fn get_with_timeout(
+        &self,
+        request: &Request,
+        timeout: Duration,
+    ) -> Result<Guard, Error> {
+        match safe_timeout(timeout, self.get_internal(request)).await {
             Ok(Ok(conn)) => Ok(conn),
             Err(_) => {
                 self.inner.health.toggle(false);
@@ -556,14 +566,51 @@ impl Pool {
     }
 
     /// Put new LSN stats to watcher and return the previous ones.
+    ///
+    /// Notifies role change listeners if the stats validity or role changed.
     pub(crate) fn set_lsn_stats(&self, stats: LsnStats) -> LsnStats {
-        let previous = std::mem::replace(&mut *self.inner().lsn_stats.write(), stats);
+        let mut guard = self.inner().lsn_stats.write();
+        let previous = std::mem::replace(&mut *guard, stats);
+        // Publish the LSN under the stats lock, so concurrent writers
+        // can't leave the stats and the watched LSN out of order.
         self.inner().lsn.send_if_modified(|lsn| {
             let changed = *lsn != stats.lsn.lsn;
             *lsn = stats.lsn.lsn;
             changed
         });
+        drop(guard);
+
+        if stats.valid() != previous.valid() || stats.replica != previous.replica {
+            self.inner().lsn_role_change.notify_one();
+        }
+
         previous
+    }
+
+    /// Forget the last known LSN stats, e.g., because the server can't be reached.
+    #[cfg(test)]
+    pub(crate) fn invalidate_lsn_stats(&self) -> LsnStats {
+        self.set_lsn_stats(LsnStats::default())
+    }
+
+    /// Clear stats claiming this server is a primary. Stats already reporting
+    /// a replica are kept. Returns true if the stats were cleared.
+    pub(crate) fn revoke_writer_evidence(&self) -> bool {
+        let mut guard = self.inner().lsn_stats.write();
+        if !guard.valid() || guard.replica {
+            return false;
+        }
+
+        *guard = LsnStats::default();
+        self.inner().lsn.send_if_modified(|lsn| {
+            let changed = *lsn != 0;
+            *lsn = 0;
+            changed
+        });
+        drop(guard);
+
+        self.inner().lsn_role_change.notify_one();
+        true
     }
 
     /// Receive LSN changes and make the LSN monitor check the LSN in fast pace.

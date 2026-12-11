@@ -100,6 +100,23 @@ fn test_replica_only_transactions_after_role_detection() {
         shard.redetect_roles();
         assert!(cluster.read_only());
         assert_transaction_route(&cluster, true);
+
+        pools[0].invalidate_lsn_stats();
+        shard.redetect_roles();
+        assert!(!cluster.read_only(), "unknown role is not a replica report");
+        assert_transaction_route(&cluster, false);
+
+        set_replica(&pools[0], false);
+        shard.redetect_roles();
+        pools[0].invalidate_lsn_stats();
+        shard.redetect_roles();
+        assert!(!cluster.read_only(), "invalidated primary may still be one");
+        assert_transaction_route(&cluster, false);
+
+        set_replica(&pools[0], true);
+        shard.redetect_roles();
+        assert!(cluster.read_only());
+        assert_transaction_route(&cluster, true);
     }
 }
 

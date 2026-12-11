@@ -1036,6 +1036,24 @@ impl Server {
             .collect::<Result<Vec<T>, _>>()?)
     }
 
+    /// Check if the server is a replica.
+    #[allow(clippy::unnecessary_lazy_evaluations)]
+    pub(crate) async fn pg_is_in_recovery(&mut self) -> Result<bool, Error> {
+        use pgdog_postgres_types::Error as TypeError;
+
+        let rows = self
+            .fetch_all::<DataRow>("SELECT pg_catalog.pg_is_in_recovery()")
+            .await?;
+        if rows.len() != 1 {
+            return Err(Error::Type(TypeError::UnexpectedPayload));
+        }
+
+        rows.into_iter()
+            .next()
+            .and_then(|row| row.get::<bool>(0, Format::Text))
+            .ok_or_else(|| Error::Type(TypeError::NotBoolean))
+    }
+
     /// Perform a healthcheck on this connection using the provided query.
     pub(crate) async fn healthcheck(&mut self, query: &str) -> Result<(), Error> {
         debug!("running healthcheck \"{}\" [{}]", query, self.addr);

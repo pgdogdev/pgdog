@@ -14,6 +14,7 @@ use pgdog_config::MAX_DURATION;
 use rand::seq::SliceRandom;
 use smallvec::SmallVec;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -24,7 +25,7 @@ use crate::{
 };
 
 use super::{Error, Guard, Oids, Pool, PoolConfig, PoolRole};
-use crate::util::safe_timeout;
+use crate::util::{safe_sleep, safe_timeout};
 
 pub(crate) mod ban;
 pub(crate) mod monitor;
@@ -99,6 +100,20 @@ fn primary_reads(
         // it's because of pgdog.role=replica.
         PreferPrimary => !has_unbanned_replica(),
     }
+}
+
+/// The latest LSN check confirmed the pool is out of recovery.
+fn confirmed_writer(pool: &Pool) -> bool {
+    let stats = pool.lsn_stats();
+    stats.valid() && !stats.replica
+}
+
+/// How the `pg_is_in_recovery()` probe of an automatic primary checkout ended.
+enum PrimaryProbe {
+    Done(Result<bool, crate::backend::Error>),
+    TimedOut,
+    Shutdown,
+    Superseded(Result<(), Error>),
 }
 
 /// Read query load balancer target.
@@ -287,8 +302,6 @@ impl LoadBalancer {
             .iter()
             .position(|target| !target.0.replica && target.0.valid());
 
-        self.elected_primary.send_replace(None);
-
         if let Some(primary) = primary {
             promoted = targets[primary].1.set_role(Role::Primary);
 
@@ -304,14 +317,23 @@ impl LoadBalancer {
                 .for_each(|(_, target)| {
                     target.1.set_role(Role::Replica);
                 });
-        } else if targets.iter().all(|target| target.0.valid()) {
-            // All targets are replicas until we get a primary.
-            targets.iter().for_each(|target| {
-                target.1.set_role(Role::Replica);
-            });
-        }
 
-        self.elected_primary.send_replace(self.primary().cloned());
+            self.elected_primary
+                .send_replace(Some(targets[primary].1.pool.clone()));
+        } else {
+            // No target is a confirmed writer, so a primary is stale. Once all
+            // targets report, they are replicas until we get a primary; until
+            // then, targets without valid stats stay undetected.
+            let all_valid = targets.iter().all(|target| target.0.valid());
+            targets
+                .iter()
+                .filter(|target| all_valid || target.1.role() == Role::Primary)
+                .for_each(|target| {
+                    target.1.set_role(Role::Replica);
+                });
+
+            self.elected_primary.send_replace(None);
+        }
 
         promoted
     }
@@ -384,6 +406,14 @@ impl LoadBalancer {
         }
         destination.require_healthcheck_for_new_targets(&self.targets);
 
+        let elected = destination
+            .targets
+            .iter()
+            .rev()
+            .find(|target| target.role() == Role::Primary && confirmed_writer(&target.pool))
+            .map(|target| target.pool.clone());
+        destination.elected_primary.send_replace(elected);
+
         Ok(moved)
     }
 
@@ -410,6 +440,17 @@ impl LoadBalancer {
             .all(|target| target.role_detected.load(Ordering::Acquire))
     }
 
+    /// True if automatic detection hasn't confirmed every target is a replica,
+    /// so one of them may still be a primary.
+    pub(crate) fn has_unresolved_automatic_role(&self) -> bool {
+        self.role_detection_enabled()
+            && (!self.roles_detected()
+                || self.targets.iter().any(|target| {
+                    let stats = target.pool.lsn_stats();
+                    !stats.valid() || !stats.replica
+                }))
+    }
+
     /// Cancel a query if one is running.
     pub(crate) async fn cancel(&self, id: FrontendPid) -> Result<(), super::super::Error> {
         for target in &self.targets {
@@ -430,35 +471,213 @@ impl LoadBalancer {
         result
     }
 
+    /// True if `pool` is the elected primary and its latest LSN check still
+    /// confirms it's out of recovery.
+    fn is_current_automatic_primary(&self, pool: &Pool) -> bool {
+        let elected = self
+            .elected_primary
+            .borrow()
+            .as_ref()
+            .is_some_and(|elected| elected.id() == pool.id());
+
+        elected && confirmed_writer(pool)
+    }
+
+    /// Checkout time left since `start`, or `None` once it ran out.
+    fn remaining_timeout(&self, start: Instant) -> Option<Duration> {
+        if self.checkout_timeout >= MAX_DURATION {
+            return Some(MAX_DURATION);
+        }
+
+        self.checkout_timeout.checked_sub(start.elapsed())
+    }
+
+    /// Wait for the next election within the checkout time left since `start`.
+    ///
+    /// Fails with [`Error::Offline`] if the load balancer shuts down.
+    #[allow(clippy::unnecessary_lazy_evaluations)]
+    async fn wait_election_change(
+        &self,
+        elected_rx: &mut watch::Receiver<Option<Pool>>,
+        start: Instant,
+    ) -> Result<(), Error> {
+        let remaining = self
+            .remaining_timeout(start)
+            .ok_or_else(|| Error::CheckoutTimeout)?;
+
+        tokio::select! {
+            changed = safe_timeout(remaining, elected_rx.changed()) => match changed {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err(Error::Offline),
+                Err(_) => Err(Error::CheckoutTimeout),
+            },
+            _ = self.maintenance.cancelled() => Err(Error::Offline),
+        }
+    }
+
+    /// Wait until automatic role detection elects a primary that the
+    /// latest LSN check still confirms is out of recovery.
+    async fn wait_elected(
+        &self,
+        elected_rx: &mut watch::Receiver<Option<Pool>>,
+        start: Instant,
+    ) -> Result<Pool, Error> {
+        loop {
+            let elected = elected_rx.borrow_and_update().clone();
+            if let Some(pool) = elected.filter(|pool| self.is_current_automatic_primary(pool)) {
+                return Ok(pool);
+            }
+
+            self.wait_election_change(elected_rx, start).await?;
+        }
+    }
+
+    /// Wait until `pool` stops being the confirmed automatic primary.
+    ///
+    /// Fails with [`Error::Offline`] if the election channel closes.
+    async fn wait_superseded(
+        &self,
+        elected_rx: &mut watch::Receiver<Option<Pool>>,
+        pool: &Pool,
+    ) -> Result<(), Error> {
+        loop {
+            if elected_rx.changed().await.is_err() {
+                return Err(Error::Offline);
+            }
+            if !self.is_current_automatic_primary(pool) {
+                return Ok(());
+            }
+        }
+    }
+
     /// Wait until automatic role detection elects a primary.
     ///
     /// Fails with [`Error::CheckoutTimeout`] if no election happens in time.
-    #[allow(clippy::unnecessary_lazy_evaluations)]
+    #[cfg(test)]
     async fn wait_primary(&self) -> Result<Pool, Error> {
-        let mut receiver = self.elected_primary.subscribe();
-
-        safe_timeout(self.checkout_timeout, receiver.wait_for(|p| p.is_some()))
+        self.wait_elected(&mut self.elected_primary.subscribe(), Instant::now())
             .await
-            .map_err(|_| Error::CheckoutTimeout)?
-            .ok()
-            .and_then(|elected| elected.as_ref().cloned())
-            .ok_or_else(|| Error::NoPrimary)
     }
 
     /// Check out a connection from the primary.
     ///
     /// In automatic mode, the caller waits for an election. Static
     /// replica-only configurations fail immediately with [`Error::NoPrimary`].
+    #[allow(clippy::unnecessary_lazy_evaluations)]
     pub(super) async fn get_primary(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
-        if let Some(pool) = self.primary() {
-            return pool.get(request).await;
-        }
-
         if !self.role_detection_enabled() {
-            return Err(Error::NoPrimary);
+            return self
+                .primary()
+                .ok_or_else(|| Error::NoPrimary)?
+                .get(request)
+                .await;
         }
 
-        self.wait_primary().await?.get(request).await
+        self.get_automatic_primary(request).await
+    }
+
+    /// Check out a connection from the elected primary, confirming that the
+    /// server behind it is out of recovery.
+    ///
+    /// Role detection can lag a failover, and DNS can send new connections to
+    /// a demoted host. A server found in recovery is closed and its pool loses
+    /// its writer evidence until the LSN monitor confirms it again.
+    ///
+    /// The probe is abandoned, and its connection closed, when the pool or load
+    /// balancer shuts down or a new election supersedes the pool. Running out of
+    /// the caller's checkout time is not evidence against the server, so only an
+    /// expired `lsn_check_timeout` revokes its writer evidence.
+    #[allow(clippy::unnecessary_lazy_evaluations)]
+    async fn get_automatic_primary(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
+        let start = Instant::now();
+        let mut elected_rx = self.elected_primary.subscribe();
+
+        loop {
+            let pool = self.wait_elected(&mut elected_rx, start).await?;
+
+            let remaining = self
+                .remaining_timeout(start)
+                .ok_or_else(|| Error::CheckoutTimeout)?;
+            let mut guard = pool.get_with_timeout(request, remaining).await?;
+
+            if pool.comms().shutdown.is_cancelled() || self.maintenance.is_cancelled() {
+                return Err(Error::Offline);
+            }
+            if !self.is_current_automatic_primary(&pool) {
+                continue;
+            }
+
+            let remaining = self
+                .remaining_timeout(start)
+                .ok_or_else(|| Error::CheckoutTimeout)?;
+            let probe_limit = pool.config().lsn_check_timeout;
+            let budget_limited = remaining < probe_limit;
+            let probe_timeout = if budget_limited {
+                remaining
+            } else {
+                probe_limit
+            };
+
+            let probe = tokio::select! {
+                result = guard.pg_is_in_recovery() => PrimaryProbe::Done(result),
+                _ = safe_sleep(probe_timeout) => PrimaryProbe::TimedOut,
+                _ = pool.comms().shutdown.cancelled() => PrimaryProbe::Shutdown,
+                _ = self.maintenance.cancelled() => PrimaryProbe::Shutdown,
+                superseded = self.wait_superseded(&mut elected_rx, &pool) => {
+                    PrimaryProbe::Superseded(superseded)
+                }
+            };
+
+            match probe {
+                PrimaryProbe::Done(Ok(false)) => {
+                    if pool.comms().shutdown.is_cancelled() || self.maintenance.is_cancelled() {
+                        return Err(Error::Offline);
+                    }
+                    if self.is_current_automatic_primary(&pool) {
+                        return Ok(guard);
+                    }
+                    continue;
+                }
+                PrimaryProbe::Done(Ok(true)) => warn!(
+                    "automatic primary checkout returned server in recovery [{}]",
+                    pool.addr()
+                ),
+                PrimaryProbe::Done(Err(crate::backend::Error::ExecutionError(err)))
+                    if err.code == "57014" =>
+                {
+                    guard.force_close();
+                    return Err(Error::ServerError);
+                }
+                PrimaryProbe::Done(Err(err)) => warn!(
+                    "automatic primary verification failed [{}]: {}",
+                    pool.addr(),
+                    err
+                ),
+                PrimaryProbe::TimedOut if budget_limited => {
+                    guard.force_close();
+                    return Err(Error::CheckoutTimeout);
+                }
+                PrimaryProbe::TimedOut => {
+                    warn!("automatic primary verification timed out [{}]", pool.addr())
+                }
+                PrimaryProbe::Shutdown => {
+                    guard.force_close();
+                    return Err(Error::Offline);
+                }
+                PrimaryProbe::Superseded(superseded) => {
+                    guard.force_close();
+                    drop(guard);
+                    superseded?;
+                    continue;
+                }
+            }
+
+            guard.force_close();
+            drop(guard);
+            pool.revoke_writer_evidence();
+            // Don't probe again until role detection publishes a new election.
+            self.wait_election_change(&mut elected_rx, start).await?;
+        }
     }
 
     /// Choose the read candidates for a request, before ban checks and strategy ordering.

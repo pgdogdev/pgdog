@@ -193,9 +193,8 @@ impl Shard {
 
     /// Returns true if the shard has a primary database.
     pub(crate) fn has_primary(&self) -> bool {
-        // Until detection completes, a configured auto target may be a primary.
-        let pending = self.lb.role_detection_enabled() && !self.lb.roles_detected();
-        pending || self.lb.primary().is_some()
+        // Until every auto target reports as a replica, one may be a primary.
+        self.lb.has_unresolved_automatic_role() || self.lb.primary().is_some()
     }
 
     /// Returns true if the shard has any replica databases.
