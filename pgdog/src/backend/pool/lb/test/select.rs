@@ -550,31 +550,6 @@ const CASES: &[Case] = &[
         targets: &[R1, R2],
         expected: BySplit::all(candidates(&["r1", "r2"])),
     },
-    // label_fallback = "primary".
-    Case {
-        name: "no target labeled, fallback primary",
-        request: WITH_LABEL.with_config(LABEL_FALLBACK_PRIMARY),
-        targets: &[R1, R2, P],
-        expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
-        name: "no target labeled, fallback primary",
-        request: READ_ONLY_WITH_LABEL.with_config(LABEL_FALLBACK_PRIMARY),
-        targets: &[R1, R2, P],
-        expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
-        name: "one replica labeled, fallback primary",
-        request: READ_ONLY_WITH_LABEL.with_config(LABEL_FALLBACK_PRIMARY),
-        targets: &[R1.labeled(), R2, P],
-        expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
-        name: "no target labeled, no primary, fallback primary",
-        request: WITH_LABEL.with_config(LABEL_FALLBACK_PRIMARY),
-        targets: &[R1, R2],
-        expected: BySplit::all(error(Error::NoReplicaWithLabel)),
-    },
     Case {
         name: "one replica labeled",
         request: WITH_LABEL,
@@ -1279,11 +1254,6 @@ const LSN_FALLBACK_ERROR: LoadBalancerConfig = LoadBalancerConfig {
 
 const LABEL_FALLBACK_ANY: LoadBalancerConfig = LoadBalancerConfig {
     label_fallback: Some(LabelFallback::Any),
-    ..READ.config
-};
-
-const LABEL_FALLBACK_PRIMARY: LoadBalancerConfig = LoadBalancerConfig {
-    label_fallback: Some(LabelFallback::Primary),
     ..READ.config
 };
 

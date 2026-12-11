@@ -52,8 +52,6 @@ pub enum LabelFallback {
     Error,
     /// Ignore the label and route the read like a read without a label.
     Any,
-    /// Send the read to the primary, ignoring `read_write_split` setting.
-    Primary,
 }
 
 /// Hold reads in the load balancer until a replica reaches the LSN from their `pgdog_lsn` comment.

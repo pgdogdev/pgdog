@@ -68,10 +68,6 @@ fn primary_reads(rw_split: ReadWriteSplit, read_only: bool, state: &LbState<'_>)
 
     let candidates = &state.candidates;
 
-    if state.force_primary {
-        return true;
-    }
-
     // No replica reached the LSN and the fallback is disabled:
     // only a primary that takes normal reads may serve.
     if state.strict_lsn {
@@ -188,7 +184,6 @@ impl Target {
 #[derive(Default)]
 struct LbState<'a> {
     candidates: Targets<'a>,
-    force_primary: bool,
     strict_lsn: bool,
 }
 
@@ -500,24 +495,8 @@ impl LoadBalancer {
 
         if !with_labels.is_empty() {
             *candidates = with_labels;
-            return Ok(());
-        }
-
-        match self.config.label_fallback() {
-            LabelFallback::Error => return Err(Error::NoReplicaWithLabel),
-            LabelFallback::Any => {
-                // leave the same candidates list
-            }
-            LabelFallback::Primary => {
-                // leave only the primary in list
-                candidates.retain(|c| c.role() == Role::Primary);
-
-                if candidates.is_empty() {
-                    return Err(Error::NoReplicaWithLabel);
-                }
-
-                state.force_primary = true;
-            }
+        } else if self.config.label_fallback() == LabelFallback::Error {
+            return Err(Error::NoReplicaWithLabel);
         }
 
         Ok(())
