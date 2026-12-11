@@ -56,12 +56,13 @@ impl GlobalCache {
     /// Record a Parse message with the global cache and return a globally unique
     /// name PgDog is using for that statement.
     ///
-    /// If the statement exists, no entry is created
+    /// If the statement exists for this `scope`, no entry is created
     /// and the global name is returned instead.
-    pub(crate) fn insert(&mut self, parse: &Parse) -> (bool, String) {
+    pub(crate) fn insert(&mut self, parse: &Parse, scope: Scope) -> (bool, String) {
         let cache_key = CacheKey::Extended {
             query: parse.query_ref(),
             data_types: parse.data_types_ref(),
+            scope,
         };
 
         if let Some(name) = self.reuse(&cache_key) {
@@ -73,6 +74,7 @@ impl GlobalCache {
         let cache_key = CacheKey::Extended {
             query: parse.query_ref(),
             data_types: parse.data_types_ref(),
+            scope,
         };
         let statement = Statement {
             stmt: StatementType::Parse {
@@ -89,7 +91,7 @@ impl GlobalCache {
     }
 
     /// Insert a statement prepared using the simple protocol into the global cache.
-    /// `original_query` is used as the `CacheKey`
+    /// `original_query` and `scope` are used as the `CacheKey`
     /// If `rewritten_query` is...
     ///     - Some(..): `rewritten_query` is sent to Postgres as the PREPARE inner-query.
     ///     - None: `original_query` is sent to Postgres as the PREPARE inner-query.
@@ -99,9 +101,11 @@ impl GlobalCache {
         rewritten_query: Option<Bytes>,
         offset_plan: Option<OffsetPlan>,
         bind_params: BindParams,
+        scope: Scope,
     ) -> (bool, Prepare) {
         let cache_key = CacheKey::Simple {
             query: original_query.clone(),
+            scope,
         };
 
         if let Some(name) = self.reuse(&cache_key) {
@@ -150,6 +154,7 @@ impl GlobalCache {
         }
         let client_params = self.client_params(name);
         let variant_name = cross_shard_variant_name(name);
+        let scope = self.names.get(name)?.cache_key().scope();
 
         let mut parse = self.rewritten_parse(name)?;
         parse.rename(&variant_name);
@@ -157,6 +162,7 @@ impl GlobalCache {
         let cache_key = CacheKey::Extended {
             query: parse.query_ref(),
             data_types: parse.data_types_ref(),
+            scope,
         };
         self.cross_shard_variants.insert(
             variant_name.clone(),
@@ -210,6 +216,19 @@ impl GlobalCache {
             .get(name)
             .or_else(|| self.names.get(name))
             .and_then(|p| p.rewritten_parse().clone().or(p.parse()))
+    }
+
+    /// Original Parse of an extended protocol statement named for another
+    /// cluster than `scope`, so it can be named for `scope` instead.
+    pub(crate) fn parse_from_other_cluster(&self, name: &str, scope: Scope) -> Option<Parse> {
+        let stmt = self.names.get(name)?;
+        let named_for = stmt.cache_key().scope();
+
+        if named_for == scope || named_for == Scope::Parsed {
+            return None;
+        }
+
+        stmt.parse()
     }
 
     /// Returns true if this prepared statement has been
@@ -340,6 +359,7 @@ impl GlobalCache {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::backend::Generation;
 
     impl GlobalCache {
         /// Get the query string stored in the global cache
@@ -353,8 +373,8 @@ mod test {
     fn test_close_unused_zero_keeps_in_use_and_counter() {
         let mut cache = GlobalCache::default();
 
-        let (_, held) = cache.insert(&Parse::named("s", "SELECT 'held'"));
-        let (_, released) = cache.insert(&Parse::named("s", "SELECT 'released'"));
+        let (_, held) = cache.insert(&Parse::named("s", "SELECT 'held'"), Scope::Parsed);
+        let (_, released) = cache.insert(&Parse::named("s", "SELECT 'released'"), Scope::Parsed);
         cache.close(&released);
 
         assert_eq!(cache.close_unused(0), 1, "only the released statement goes");
@@ -362,7 +382,7 @@ mod test {
         assert!(cache.parse(&released).is_none());
 
         // A reused name could hand a server connection a different query.
-        let (_, next) = cache.insert(&Parse::named("s", "SELECT 'next'"));
+        let (_, next) = cache.insert(&Parse::named("s", "SELECT 'next'"), Scope::Parsed);
         assert_eq!(next, "__pgdog_3", "global names are never reused");
     }
 
@@ -370,7 +390,7 @@ mod test {
     fn test_cache_key_aliases_the_stored_parse() {
         let mut cache = GlobalCache::default();
         let source = Parse::named("client_name", "SELECT $1");
-        let (_, name) = cache.insert(&source);
+        let (_, name) = cache.insert(&source, Scope::Parsed);
 
         let stored = cache.names.get(&name).unwrap();
         let map_key = cache.statements.keys().next().unwrap();
@@ -384,10 +404,10 @@ mod test {
     #[test]
     fn cross_shard_variant_is_owned_by_base_statement() {
         let mut cache = GlobalCache::default();
-        let (_, base) = cache.insert(&Parse::named(
-            "client",
-            "SELECT AVG(value) FROM measurements",
-        ));
+        let (_, base) = cache.insert(
+            &Parse::named("client", "SELECT AVG(value) FROM measurements"),
+            Scope::Parsed,
+        );
 
         let variant = cache
             .cross_shard_variant(
@@ -421,7 +441,7 @@ mod test {
     #[test]
     fn cross_shard_variant_preserves_client_parameter_count() {
         let mut cache = GlobalCache::default();
-        let (_, base) = cache.insert(&Parse::named("client", "SELECT $1"));
+        let (_, base) = cache.insert(&Parse::named("client", "SELECT $1"), Scope::Parsed);
         cache.rewrite(&Parse::named(&base, "SELECT $1, $2::bigint"), 1);
 
         let variant = cache
@@ -436,12 +456,12 @@ mod test {
     fn test_prep_stmt_cache_close() {
         let mut cache = GlobalCache::default();
         let parse = Parse::named("test", "SELECT $1");
-        let (new, name) = cache.insert(&parse);
+        let (new, name) = cache.insert(&parse, Scope::Parsed);
         assert!(new);
         assert_eq!(name, "__pgdog_1");
 
         for _ in 0..25 {
-            let (new, name) = cache.insert(&parse);
+            let (new, name) = cache.insert(&parse, Scope::Parsed);
             assert!(!new);
             assert_eq!(name, "__pgdog_1");
         }
@@ -480,8 +500,9 @@ mod test {
         let query = Bytes::from("PREPARE __pgdog_template_name AS SELECT $1");
         let parse = Parse::named("client_stmt", "SELECT $1");
 
-        let (_, first) = cache.insert_prepare(query.clone(), None, None, vec![].into());
-        let (_, second) = cache.insert_prepare(query, None, None, vec![].into());
+        let (_, first) =
+            cache.insert_prepare(query.clone(), None, None, vec![].into(), Scope::Parsed);
+        let (_, second) = cache.insert_prepare(query, None, None, vec![].into(), Scope::Parsed);
 
         assert_eq!(first, second);
         assert_eq!(cache.len(), 1);
@@ -489,14 +510,14 @@ mod test {
         assert_eq!(used(&cache, second.name()), 2);
 
         // A Parse never re-uses a SQL PREPARE statement.
-        let (new, extended) = cache.insert(&parse);
+        let (new, extended) = cache.insert(&parse, Scope::Parsed);
         assert!(new);
         assert_ne!(extended, first.name());
         assert_ne!(extended, second.name());
         assert_eq!(cache.len(), 2);
 
         // A Parse re-uses another Parse.
-        let (new_again, shared) = cache.insert(&parse);
+        let (new_again, shared) = cache.insert(&parse, Scope::Parsed);
         assert!(!new_again);
         assert_eq!(shared, extended);
         assert_eq!(cache.len(), 2);
@@ -510,7 +531,7 @@ mod test {
 
         for stmt in 0..25 {
             let parse = Parse::named("__sqlx_1", format!("SELECT {}", stmt));
-            let (new, name) = cache.insert(&parse);
+            let (new, name) = cache.insert(&parse, Scope::Parsed);
             assert!(new);
             names.push(name);
         }
@@ -531,7 +552,7 @@ mod test {
         let mut cache = GlobalCache::default();
         let parse = Parse::named("test", "SELECT $1");
 
-        let (new, name) = cache.insert(&parse);
+        let (new, name) = cache.insert(&parse, Scope::Parsed);
         assert!(new);
         assert_eq!(cache.len(), 1);
 
@@ -541,7 +562,7 @@ mod test {
         assert_eq!(entry.used, 0);
         assert!(cache.unused.contains(&1));
 
-        let (new_again, name_again) = cache.insert(&parse);
+        let (new_again, name_again) = cache.insert(&parse, Scope::Parsed);
         assert!(!new_again);
         assert_eq!(name, name_again);
         assert!(!cache.unused.contains(&1));
@@ -554,7 +575,7 @@ mod test {
     fn test_close_nonexistent_statement() {
         let mut cache = GlobalCache::default();
         let parse = Parse::named("test", "SELECT 1");
-        cache.insert(&parse);
+        cache.insert(&parse, Scope::Parsed);
 
         cache.close("__pgdog_999");
         assert_eq!(cache.len(), 1);
@@ -567,7 +588,7 @@ mod test {
 
         for i in 0..10 {
             let parse = Parse::named("test", format!("SELECT {}", i));
-            let (_, name) = cache.insert(&parse);
+            let (_, name) = cache.insert(&parse, Scope::Parsed);
             cache.close(&name);
         }
 
@@ -588,7 +609,7 @@ mod test {
 
         for i in 0..10 {
             let parse = Parse::named("test", format!("SELECT {}", i));
-            cache.insert(&parse);
+            cache.insert(&parse, Scope::Parsed);
         }
 
         assert_eq!(cache.len(), 10);
@@ -604,9 +625,9 @@ mod test {
         let mut cache = GlobalCache::default();
         let parse = Parse::named("test", "SELECT 1");
 
-        let (_, name) = cache.insert(&parse);
-        cache.insert(&parse);
-        cache.insert(&parse);
+        let (_, name) = cache.insert(&parse, Scope::Parsed);
+        cache.insert(&parse, Scope::Parsed);
+        cache.insert(&parse, Scope::Parsed);
 
         let stmt = cache.names.get(&name).unwrap().clone();
         let entry = cache.statements.get(stmt.cache_key()).unwrap();
@@ -635,7 +656,7 @@ mod test {
 
         for i in 0..5 {
             let parse = Parse::named("test", format!("SELECT {}", i));
-            let (_, name) = cache.insert(&parse);
+            let (_, name) = cache.insert(&parse, Scope::Parsed);
             names.push(name);
         }
 
@@ -670,12 +691,12 @@ mod test {
         let parse2 = Parse::named("test", "SELECT 2");
         let parse3 = Parse::named("test", "SELECT 3");
 
-        let (_, name1) = cache.insert(&parse1);
-        let (_, name2) = cache.insert(&parse2);
-        let (_, name3) = cache.insert(&parse3);
+        let (_, name1) = cache.insert(&parse1, Scope::Parsed);
+        let (_, name2) = cache.insert(&parse2, Scope::Parsed);
+        let (_, name3) = cache.insert(&parse3, Scope::Parsed);
 
-        cache.insert(&parse1);
-        cache.insert(&parse1);
+        cache.insert(&parse1, Scope::Parsed);
+        cache.insert(&parse1, Scope::Parsed);
 
         assert_eq!(cache.len(), 3);
 
@@ -698,7 +719,7 @@ mod test {
 
         let parse_exists = cache.parse(&name1).is_some();
         let parse_new = Parse::named("test", "SELECT 99");
-        let (is_new, new_name) = cache.insert(&parse_new);
+        let (is_new, new_name) = cache.insert(&parse_new, Scope::Parsed);
         assert!(is_new);
 
         cache.close(&new_name);
@@ -716,5 +737,74 @@ mod test {
         assert!(cache.statements.is_empty());
         assert!(cache.names.is_empty());
         assert!(cache.unused.is_empty());
+    }
+
+    /// A statement rewritten for one cluster.
+    fn cluster_scope() -> Scope {
+        Scope::Rewritten {
+            sharding: Generation::next(),
+            schema: Generation::next(),
+        }
+    }
+
+    #[test]
+    fn test_statement_not_shared_between_scopes() {
+        let mut cache = GlobalCache::default();
+        let parse = Parse::named("s", "INSERT INTO users (name) VALUES ($1)");
+        let (unsharded, sharded) = (cluster_scope(), cluster_scope());
+
+        let (_, unsharded_name) = cache.insert(&parse, unsharded);
+        let (new, sharded_name) = cache.insert(&parse, sharded);
+        assert!(new, "another cluster gets its own statement");
+        assert_ne!(unsharded_name, sharded_name);
+
+        // Same cluster reuses its statement.
+        let (new, name) = cache.insert(&parse, sharded);
+        assert!(!new);
+        assert_eq!(name, sharded_name);
+
+        // Rewriting for one cluster leaves the other untouched.
+        cache.rewrite(
+            &Parse::named(
+                &sharded_name,
+                "INSERT INTO users (name, id) VALUES ($1, $2)",
+            ),
+            1,
+        );
+        assert_eq!(
+            cache.rewritten_parse(&unsharded_name).unwrap().query(),
+            "INSERT INTO users (name) VALUES ($1)"
+        );
+        assert_eq!(
+            cache.rewritten_parse(&sharded_name).unwrap().query(),
+            "INSERT INTO users (name, id) VALUES ($1, $2)"
+        );
+    }
+
+    #[test]
+    fn test_prepare_not_shared_between_scopes() {
+        let mut cache = GlobalCache::default();
+        let query = Bytes::from("PREPARE __pgdog_prepare AS SELECT 1");
+        let (unsharded, sharded) = (cluster_scope(), cluster_scope());
+
+        let (_, first) = cache.insert_prepare(query.clone(), None, None, vec![].into(), unsharded);
+        let (new, second) = cache.insert_prepare(query, None, None, vec![].into(), sharded);
+
+        assert!(new);
+        assert_ne!(first.name, second.name);
+    }
+
+    #[test]
+    fn test_cross_shard_variant_keeps_scope() {
+        let mut cache = GlobalCache::default();
+        let scope = cluster_scope();
+        let (_, base) = cache.insert(&Parse::named("s", "SELECT $1"), scope);
+
+        let variant = cache.cross_shard_variant(&base, "SELECT $1, 1").unwrap();
+
+        assert_eq!(
+            cache.cross_shard_variants[&variant].cache_key().scope(),
+            scope
+        );
     }
 }

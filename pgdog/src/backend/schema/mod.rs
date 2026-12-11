@@ -8,14 +8,13 @@ pub(crate) use pgdog_stats::{
     Relation as StatsRelation, Relations as StatsRelations, Schema as StatsSchema, SchemaInner,
 };
 use serde::{Deserialize, Serialize};
-use std::ops::DerefMut;
 use std::{collections::HashMap, ops::Deref};
 use tracing::info;
 
 pub(crate) use cache::SchemaCache;
 pub(crate) use relation::Relation;
 
-use super::{Cluster, Error, Server, ShardedTables, pool::LbRequest};
+use super::{Cluster, Error, Generation, Server, ShardedTables, pool::LbRequest};
 use crate::frontend::router::parser::{Column, Table};
 use crate::net::parameter::ParameterValue;
 use sync::ShardConfig;
@@ -23,9 +22,13 @@ use sync::ShardConfig;
 static SETUP: &str = include_str!("setup.sql");
 
 /// Load schema from database.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Hash)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Schema {
     inner: StatsSchema,
+    /// Identifies this load, so cached query plans built with it are only
+    /// reused with it. Default (0) for a schema that wasn't loaded.
+    #[serde(skip)]
+    generation: Generation,
 }
 
 impl Deref for Schema {
@@ -33,12 +36,6 @@ impl Deref for Schema {
 
     fn deref(&self) -> &Self::Target {
         &self.inner
-    }
-}
-
-impl DerefMut for Schema {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
     }
 }
 
@@ -78,7 +75,13 @@ impl Schema {
 
         Ok(Self {
             inner: StatsSchema::new(inner),
+            generation: Generation::next(),
         })
+    }
+
+    /// Generation of this schema.
+    pub(crate) fn generation(&self) -> Generation {
+        self.generation
     }
 
     /// The schema has been loaded from the database.
@@ -113,6 +116,7 @@ impl Schema {
                 relations: nested,
                 aggregate_functions: aggregate_functions.into_iter().collect(),
             }),
+            generation: Generation::next(),
         }
     }
 

@@ -223,7 +223,7 @@ fn eligible_pk_type(data_type: &str, omni_global: bool) -> bool {
 mod split_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::{RewritePlan, nextval::SequenceCall};
     use crate::frontend::client::QueryTimestamps;
     use crate::frontend::router::parser::rewrite::statement::plan::BindParam;
@@ -242,7 +242,7 @@ mod tests {
     use crate::net::parameter::ParameterValue;
     use crate::test_utils::set_env_var;
 
-    pub(super) fn make_schema_with_bigint_pk() -> Schema {
+    pub(crate) fn make_schema_with_bigint_pk() -> Schema {
         make_schema_with_bigint_pk_in("public")
     }
 

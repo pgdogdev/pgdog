@@ -26,6 +26,7 @@ impl Command for ResetPrepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frontend::router::parser::Scope;
     use crate::net::messages::Parse;
 
     #[tokio::test]
@@ -35,8 +36,12 @@ mod tests {
         {
             let global = PreparedStatements::global();
             let mut cache = global.write();
-            held = cache.insert(&Parse::named("s", "SELECT 'rp_held'")).1;
-            released = cache.insert(&Parse::named("s", "SELECT 'rp_released'")).1;
+            held = cache
+                .insert(&Parse::named("s", "SELECT 'rp_held'"), Scope::Parsed)
+                .1;
+            released = cache
+                .insert(&Parse::named("s", "SELECT 'rp_released'"), Scope::Parsed)
+                .1;
             cache.close(&released);
         }
 

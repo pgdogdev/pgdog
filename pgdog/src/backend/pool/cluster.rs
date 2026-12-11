@@ -11,6 +11,7 @@ use pgdog_config::{
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+use crate::backend::Generation;
 use crate::backend::schema::SchemaCache;
 use crate::backend::server::ServerRequest;
 use crate::{
@@ -146,6 +147,9 @@ impl Default for Cluster {
 /// Sharding configuration from the cluster.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ShardingSchema {
+    /// Identifies this config, so cached query plans built for it
+    /// are only reused with it. New for every cluster.
+    pub(crate) generation: Generation,
     /// Number of shards.
     pub(crate) shards: usize,
     /// Sharded tables.
@@ -390,6 +394,7 @@ impl Cluster {
             passwords,
             pooler_mode,
             sharding_schema: ShardingSchema {
+                generation: Generation::next(),
                 shards: shards.len(),
                 tables: sharded_tables,
                 schemas: sharded_schemas,
@@ -814,6 +819,7 @@ mod test {
     use std::{sync::Arc, time::Duration};
 
     use super::{ClusterMetrics, ShardingSchema};
+    use crate::backend::Generation;
     use pgdog_config::{
         ConfigAndUsers, OmnishardedTable, PoolerMode, QueryParserLevel, ShardedSchema,
     };
@@ -922,6 +928,7 @@ mod test {
 
             Cluster {
                 sharding_schema: ShardingSchema {
+                    generation: Generation::next(),
                     shards: shards.len(),
                     tables: sharded_tables,
                     schemas: ShardedSchemas::new(vec![
@@ -1004,6 +1011,7 @@ mod test {
                     config.config.general.query_parser,
                 ),
                 sharding_schema: ShardingSchema {
+                    generation: Generation::next(),
                     shards: 1,
                     rewrite: config.config.rewrite.clone(),
                     ..Default::default()

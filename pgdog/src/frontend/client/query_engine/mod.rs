@@ -161,7 +161,13 @@ impl QueryEngine {
 
         log_query_stdout(context, client_request);
 
-        // Rewrite prepared statements.
+        if let ClusterCheck::Offline = self.cluster_check(context, client_request).await? {
+            return Ok(QueryEngineResult::Done(context.transaction()));
+        }
+
+        // Rewrite prepared statements. Statements are named for the cluster
+        // and its schema, so this runs after the cluster check, which can
+        // reload the cluster and waits for its schema to load.
         if let Err(error) = self.rewrite_extended(context, &mut client_request.messages) {
             if let PreparedStatementError::MissingStatement(name) = &error {
                 self.send_error_response(context, ErrorResponse::missing_prepared_statement(name))
@@ -169,10 +175,6 @@ impl QueryEngine {
                 return Ok(QueryEngineResult::Done(context.transaction()));
             }
             return Err(error.into());
-        }
-
-        if let ClusterCheck::Offline = self.cluster_check(context, client_request).await? {
-            return Ok(QueryEngineResult::Done(context.transaction()));
         }
 
         if let Err(e) = self.parse_request(context, client_request) {

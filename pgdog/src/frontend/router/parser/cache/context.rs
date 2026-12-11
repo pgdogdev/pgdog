@@ -1,5 +1,6 @@
 //! AST parsing context.
 
+use super::Scope;
 use crate::backend::ShardingSchema;
 use crate::backend::pool::Cluster;
 use crate::backend::schema::Schema;
@@ -41,6 +42,15 @@ impl<'a> AstContext<'a> {
                 .or_else(|| cluster.default_timezone()),
             query_timestamps,
         }
+    }
+
+    /// Cache scope for statements rewritten with this context.
+    ///
+    /// Rewrites only depend on the sharding config and table schema, which
+    /// is what the scope identifies, and `search_path`, which it doesn't.
+    /// A new field here that affects rewrites must be covered by the scope.
+    pub(crate) fn scope(&self) -> Scope {
+        Scope::rewritten(self.sharding_schema, self.db_schema)
     }
 }
 

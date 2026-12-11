@@ -11,7 +11,10 @@ use crate::{
 };
 
 use super::*;
+use crate::backend::{Generation, Schema, ShardingSchema};
+use crate::frontend::router::parser::rewrite::statement::auto_id::tests::make_schema_with_bigint_pk;
 use crate::frontend::router::sharding::ShardOrLookup;
+use pgdog_config::{Rewrite, RewriteMode};
 use std::time::{Duration, Instant};
 
 fn test_context() -> AstContext<'static> {
@@ -285,7 +288,9 @@ fn test_cache_key_strips_leading_comment() {
     // The LRU map key must also be the stripped query.
     let queries = Cache::queries();
     assert!(
-        queries.contains_key("SELECT 1 FROM cache_key_leading"),
+        queries
+            .iter()
+            .any(|(query, _)| &**query == "SELECT 1 FROM cache_key_leading"),
         "cache map key must be the comment-stripped query"
     );
 }
@@ -326,15 +331,15 @@ fn test_cache_key_shared_across_different_comments() {
 
     let queries = Cache::queries();
     let matching: Vec<_> = queries
-        .keys()
-        .filter(|k| k.contains("cache_key_shared"))
+        .iter()
+        .filter(|(query, _)| query.contains("cache_key_shared"))
         .collect();
     assert_eq!(
         matching.len(),
         1,
         "all three queries must share a single cache entry"
     );
-    assert_eq!(&**matching[0], "SELECT 1 FROM cache_key_shared");
+    assert_eq!(&*matching[0].0, "SELECT 1 FROM cache_key_shared");
 }
 
 #[test]
@@ -365,4 +370,90 @@ fn test_truncated_query_non_ascii_char_boundary() {
     let buffered = BufferedQuery::Query(Query::new("SELECT '€'"));
     let ast_query = ast_query(&buffered);
     assert_eq!(ast_query.truncated_query(9), "SELECT '€");
+}
+
+/// Sharding config with primary key rewrites on, as its own cluster.
+fn sharding_schema(shards: usize) -> ShardingSchema {
+    ShardingSchema {
+        generation: Generation::next(),
+        shards,
+        rewrite: Rewrite {
+            primary_key: RewriteMode::Rewrite,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Parse and rewrite an extended protocol query with the given context.
+fn run_prepared_with(
+    query: &str,
+    sharding_schema: &ShardingSchema,
+    db_schema: &Schema,
+) -> ClientQuery {
+    let ctx = AstContext {
+        sharding_schema,
+        db_schema,
+        ..Default::default()
+    };
+    Cache::get()
+        .query(
+            &BufferedQuery::Prepared(Parse::new_anonymous(query)),
+            &ctx,
+            &mut PreparedStatements::default(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn test_cache_not_shared_between_clusters() {
+    let query = "INSERT INTO users (name) VALUES ($1)";
+    let db_schema = make_schema_with_bigint_pk();
+    let unsharded = sharding_schema(1);
+    let sharded = sharding_schema(2);
+
+    // Unsharded first: nothing to rewrite.
+    let ast = run_prepared_with(query, &unsharded, &db_schema).ast;
+    assert!(ast.rewrite_plan.stmt.is_none());
+
+    // Sharded must not reuse the unsharded entry: it needs the primary key.
+    let ast = run_prepared_with(query, &sharded, &db_schema).ast;
+    let stmt = ast
+        .rewrite_plan
+        .stmt
+        .as_deref()
+        .expect("sharded query is rewritten");
+    assert!(stmt.contains("id"), "{stmt}");
+
+    // And the unsharded cluster still gets its own entry back.
+    let ast = run_prepared_with(query, &unsharded, &db_schema).ast;
+    assert!(ast.rewrite_plan.stmt.is_none());
+}
+
+#[test]
+fn test_cache_not_shared_before_schema_load() {
+    let query = "INSERT INTO users (name) VALUES ($1)";
+    let sharded = sharding_schema(2);
+
+    // Schema not loaded yet: the table is unknown, nothing to rewrite.
+    let ast = run_prepared_with(query, &sharded, &Schema::default()).ast;
+    assert!(ast.rewrite_plan.stmt.is_none());
+
+    // Schema loaded: the same cluster now rewrites the query.
+    let ast = run_prepared_with(query, &sharded, &make_schema_with_bigint_pk()).ast;
+    assert!(ast.rewrite_plan.stmt.is_some());
+}
+
+#[test]
+fn test_record_does_not_return_rewritten_entry() {
+    let query = "INSERT INTO users (name) VALUES ($1) RETURNING name";
+    let db_schema = make_schema_with_bigint_pk();
+    let sharded = sharding_schema(2);
+
+    let ast = run_prepared_with(query, &sharded, &db_schema).ast;
+    assert!(ast.rewrite_plan.stmt.is_some());
+
+    // `record` only parses, so it must not get the rewritten entry.
+    let ast = Cache::get().record(query).unwrap().ast;
+    assert!(ast.rewrite_plan.stmt.is_none());
 }

@@ -98,9 +98,25 @@ async fn test_non_all_discard_keeps_prepared_statement_cache() {
         expect_message!(client.read().await, ParseComplete);
         expect_message!(client.read().await, ReadyForQuery);
 
+        // Each client is on a new cluster, which has its own statement.
         let global = client.client().prepared_statements.global.clone();
+        let name = client
+            .client()
+            .prepared_statements
+            .name("test_stmt")
+            .unwrap()
+            .clone();
+        let used = || {
+            global
+                .read()
+                .statements()
+                .values()
+                .find(|stmt| stmt.name() == name)
+                .unwrap()
+                .used
+        };
         assert_eq!(client.client().prepared_statements.num_statements(), 1);
-        assert_eq!(global.read().statements().iter().next().unwrap().1.used, 1);
+        assert_eq!(used(), 1);
 
         client.send_simple(Query::new(query)).await;
 
@@ -115,7 +131,7 @@ async fn test_non_all_discard_keeps_prepared_statement_cache() {
             1,
             "{query} should not clear prepared statements",
         );
-        assert_eq!(global.read().statements().iter().next().unwrap().1.used, 1);
+        assert_eq!(used(), 1);
     }
 }
 

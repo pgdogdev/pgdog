@@ -5,7 +5,7 @@ use pgdog_config::RewriteMode;
 use pgdog_postgres_types::{Array, DataType, Datum};
 use smallvec::SmallVec;
 
-use crate::frontend::router::parser::{Cache, Shard, Table};
+use crate::frontend::router::parser::{Cache, Scope, Shard, Table};
 use crate::frontend::router::sharding::Tables;
 use crate::frontend::{ClientRequest, PreparedStatements};
 use crate::net::{
@@ -324,7 +324,9 @@ pub(crate) fn group_split_requests_by_shard(
     for ((params, stmt), tuples) in statements.into_iter().zip(&tuple_groups) {
         let statement_name = if query.prepared() {
             let mut parse = Parse::named("", &stmt);
-            prepared_statements.insert(&mut parse);
+            // The split is final SQL, nothing rewrites it further,
+            // so it's the same statement on every cluster.
+            prepared_statements.insert(&mut parse, Scope::Parsed);
             Some(parse.name().to_owned())
         } else {
             None
@@ -846,7 +848,9 @@ impl StatementRewrite<'_> {
             let statement_name = if self.prepared {
                 // Name will be assigned by `insert`.
                 let mut parse = Parse::named("", &stmt);
-                self.prepared_statements.insert(&mut parse);
+                // The split is final SQL, nothing rewrites it further,
+                // so it's the same statement on every cluster.
+                self.prepared_statements.insert(&mut parse, Scope::Parsed);
                 Some(parse.name().to_owned())
             } else {
                 None

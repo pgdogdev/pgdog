@@ -1430,6 +1430,7 @@ impl Drop for Server {
 // Used for testing.
 #[cfg(test)]
 pub(crate) mod test {
+    use crate::frontend::router::parser::Scope;
     use std::time::{Duration, SystemTime};
 
     use bytes::{BufMut, Bytes, BytesMut};
@@ -1846,7 +1847,9 @@ pub(crate) mod test {
         for i in 0..25 {
             let name = format!("test_prepared_{}", i);
             let parse = Parse::named(&name, format!("SELECT $1, 'test_{}'", name));
-            let (new, new_name) = PreparedStatements::global().write().insert(&parse);
+            let (new, new_name) = PreparedStatements::global()
+                .write()
+                .insert(&parse, Scope::Parsed);
             let name = new_name;
             let parse = parse.renamed(&name);
             assert!(new);
@@ -1920,7 +1923,7 @@ pub(crate) mod test {
         use crate::net::bind::Parameter;
         let global = PreparedStatements::global();
         let parse = Parse::named("random_name", "SELECT $1");
-        let (new, name) = global.write().insert(&parse);
+        let (new, name) = global.write().insert(&parse, Scope::Parsed);
         assert!(new);
         let parse = parse.renamed(&name);
         assert_eq!(parse.name(), "__pgdog_1");
@@ -2922,7 +2925,7 @@ pub(crate) mod test {
         let parse = Parse::named("ttl_client", "SELECT $1::bigint");
         let (_, name) = crate::frontend::PreparedStatements::global()
             .write()
-            .insert(&parse);
+            .insert(&parse, Scope::Parsed);
 
         let mut server = test_server().await;
         let statements = server.prepared_statements_mut();

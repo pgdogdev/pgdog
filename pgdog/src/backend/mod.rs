@@ -7,6 +7,7 @@ pub(crate) mod disconnect_reason;
 pub(crate) mod error;
 #[cfg(test)]
 pub(crate) mod fake_server;
+pub(crate) mod generation;
 pub(crate) mod maintenance_mode;
 pub(crate) mod passthrough_auth;
 pub(crate) mod pool;
@@ -25,6 +26,7 @@ pub(crate) mod validation;
 pub(crate) use connect_reason::ConnectReason;
 pub(crate) use disconnect_reason::DisconnectReason;
 pub(crate) use error::Error;
+pub(crate) use generation::Generation;
 pub(crate) use pool::{
     CanonicalOids, Cluster, ClusterShardConfig, Oids, Pool, Shard, ShardingSchema,
 };

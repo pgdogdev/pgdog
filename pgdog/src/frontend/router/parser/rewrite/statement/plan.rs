@@ -302,6 +302,28 @@ impl RewritePlan {
         None
     }
 
+    /// Rewrite a named statement used without a Parse, if it isn't rewritten
+    /// yet, e.g. because it was renamed for a new cluster after a config reload.
+    /// Runs before any server prepares it, so servers get the rewritten SQL.
+    fn apply_statement(&self, name: &str) {
+        if self.stmt.is_none() {
+            return;
+        }
+
+        let parse = {
+            let global = PreparedStatements::global();
+            let global = global.read();
+            if global.is_rewritten(name) {
+                return;
+            }
+            global.parse(name)
+        };
+
+        if let Some(mut parse) = parse {
+            self.apply_parse(&mut parse);
+        }
+    }
+
     /// Apply the rewrite plan to a Query message by updating the SQL.
     async fn apply_query(&self, query: &mut Query) -> Result<(), Error> {
         if self
@@ -351,7 +373,17 @@ impl RewritePlan {
                     anonymous_client_params = self.apply_parse(parse);
                 }
                 ProtocolMessage::Query(query) => self.apply_query(query).await?,
-                ProtocolMessage::Bind(bind) => self.apply_bind(bind, timezone, timestamps).await?,
+                ProtocolMessage::Bind(bind) => {
+                    if !bind.anonymous() {
+                        self.apply_statement(bind.statement());
+                    }
+                    self.apply_bind(bind, timezone, timestamps).await?
+                }
+                ProtocolMessage::Describe(describe)
+                    if describe.is_statement() && !describe.anonymous() =>
+                {
+                    self.apply_statement(describe.statement())
+                }
                 _ => {}
             }
         }
@@ -426,8 +458,29 @@ impl RewritePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frontend::router::parser::Scope;
     use crate::test_utils::set_env_var;
     use std::collections::HashSet;
+
+    #[test]
+    fn test_apply_statement_rewrites_statement_without_parse() {
+        let original = "INSERT INTO apply_statement (name) VALUES ($1)";
+        let rewritten = "INSERT INTO apply_statement (name, id) VALUES ($1, $2)";
+        let (_, name) = PreparedStatements::global()
+            .write()
+            .insert(&Parse::named("s", original), Scope::Parsed);
+        let plan = RewritePlan {
+            stmt: Some(rewritten.to_owned()),
+            ..Default::default()
+        };
+
+        plan.apply_statement(&name);
+
+        let global = PreparedStatements::global();
+        let global = global.read();
+        assert_eq!(global.rewritten_parse(&name).unwrap().query(), rewritten);
+        assert_eq!(global.parse(&name).unwrap().query(), original);
+    }
 
     #[tokio::test]
     async fn test_apply_query_without_recorded_sequences_skips_nextval() {
