@@ -63,22 +63,18 @@ fn has_unbanned_replica(candidates: &[&Target]) -> bool {
 /// by the label filter and `label_fallback`, and replicas behind the requested LSN.
 ///
 #[doc = include_str!("primary_reads.md")]
-fn primary_reads(
-    rw_split: ReadWriteSplit,
-    read_only: bool,
-    candidates: &[&Target],
-    strict_lsn: bool,
-    label_primary: bool,
-) -> bool {
+fn primary_reads(rw_split: ReadWriteSplit, read_only: bool, state: &LbState<'_>) -> bool {
     use ReadWriteSplit::*;
 
-    if label_primary {
+    let candidates = &state.candidates;
+
+    if state.force_primary {
         return true;
     }
 
     // No replica reached the LSN and the fallback is disabled:
     // only a primary that takes normal reads may serve.
-    if strict_lsn {
+    if state.strict_lsn {
         return rw_split == IncludePrimary && !read_only;
     }
 
@@ -186,6 +182,14 @@ impl Target {
     pub(super) fn health(&self) -> &TargetHealth {
         &self.pool.inner().health
     }
+}
+
+/// Represents the state for processing single request
+#[derive(Default)]
+struct LbState<'a> {
+    candidates: Targets<'a>,
+    force_primary: bool,
+    strict_lsn: bool,
 }
 
 /// Load balancer.
@@ -476,82 +480,102 @@ impl LoadBalancer {
         self.wait_primary().await?.get(request).await
     }
 
+    fn select_by_label(
+        &self,
+        request: &LbRequest<'_>,
+        state: &mut LbState<'_>,
+    ) -> Result<(), Error> {
+        let candidates = &mut state.candidates;
+
+        let Some(label) = request.label else {
+            candidates.retain(|c| !c.pool.addr().label_required);
+            return Ok(());
+        };
+
+        let with_labels: Targets = candidates
+            .iter()
+            .filter(|c| c.has_label(label))
+            .copied()
+            .collect();
+
+        if !with_labels.is_empty() {
+            *candidates = with_labels;
+            return Ok(());
+        }
+
+        match self.config.label_fallback() {
+            LabelFallback::Error => return Err(Error::NoReplicaWithLabel),
+            LabelFallback::Any => {
+                // leave the same candidates list
+            }
+            LabelFallback::Primary => {
+                // leave only the primary in list
+                candidates.retain(|c| c.role() == Role::Primary);
+
+                if candidates.is_empty() {
+                    return Err(Error::NoReplicaWithLabel);
+                }
+
+                state.force_primary = true;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Choose the read candidates for a request, before ban checks and strategy ordering.
     async fn select(&self, request: &LbRequest<'_>) -> Result<Targets<'_>, Error> {
-        let mut candidates: Targets = self
+        let candidates: Targets = self
             .targets
             .iter()
             .filter(|target| !target.pool.config().resharding_only) // Don't let reads on resharding-only replicas.
             .collect();
 
-        let label_fallback = self.config.label_fallback();
-        let mut label_missing = false;
+        let mut state = LbState {
+            candidates,
+            ..Default::default()
+        };
 
-        match request.label {
-            Some(label)
-                if candidates
-                    .iter()
-                    .any(|target| target.role() == Role::Replica && target.has_label(label)) =>
-            {
-                candidates.retain(|target| target.has_label(label))
-            }
-            Some(label) => {
-                label_missing = true;
-                match label_fallback {
-                    LabelFallback::Error => candidates.retain(|target| target.has_label(label)),
-                    LabelFallback::Primary => {
-                        candidates.retain(|target| target.role() == Role::Primary)
-                    }
-                    LabelFallback::Any => {
-                        candidates.retain(|target| !target.pool.addr().label_required)
-                    }
-                }
-            }
-            None => candidates.retain(|target| !target.pool.addr().label_required),
-        }
+        self.select_by_label(request, &mut state)?;
 
         // Remove any replicas that are behind the requested LSN.
         let mut behind_lsn = false;
         if let Some(lsn) = request.lsn {
-            let replicas_before_lsn_filter = has_replica(&candidates);
+            let replicas_before_lsn_filter = has_replica(&state.candidates);
             if replicas_before_lsn_filter
                 && self.config.lsn_wait.enabled()
-                && !candidates
+                && !state
+                    .candidates
                     .iter()
                     .any(|target| target.role() == Role::Replica && target.reached_lsn(lsn))
             {
-                Box::pin(self.wait_lsn(&candidates, lsn)).await?;
+                Box::pin(self.wait_lsn(&state.candidates, lsn)).await?;
             }
 
-            candidates.retain(|target| target.role() == Role::Primary || target.reached_lsn(lsn));
-            behind_lsn = replicas_before_lsn_filter && !has_replica(&candidates);
+            state
+                .candidates
+                .retain(|target| target.role() == Role::Primary || target.reached_lsn(lsn));
+            behind_lsn = replicas_before_lsn_filter && !has_replica(&state.candidates);
         }
 
-        let strict_lsn = behind_lsn && self.config.lsn_fallback() == LsnFallback::Error;
-        let label_primary = label_missing && label_fallback == LabelFallback::Primary;
-        let primary_reads = primary_reads(
-            self.rw_split,
-            request.read_only,
-            &candidates,
-            strict_lsn,
-            label_primary,
-        );
+        state.strict_lsn = behind_lsn && self.config.lsn_fallback() == LsnFallback::Error;
+        let primary_reads = primary_reads(self.rw_split, request.read_only, &state);
 
         if !primary_reads {
-            candidates.retain(|target| target.role() == Role::Replica);
+            state
+                .candidates
+                .retain(|target| target.role() == Role::Replica);
         }
 
-        if candidates.is_empty() {
+        if state.candidates.is_empty() {
             return Err(if behind_lsn {
                 Error::NoReplicaAtLsn
-            } else if label_missing && label_fallback != LabelFallback::Any {
-                Error::NoReplicaWithLabel
             } else {
                 Error::AllReplicasDown
             });
         }
 
-        Ok(candidates)
+        Ok(state.candidates)
     }
 
     /// Wait until a replica in `candidates` reaches `lsn`, or the `lsn_wait` timeout passes.

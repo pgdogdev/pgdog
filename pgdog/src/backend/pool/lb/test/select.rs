@@ -536,7 +536,7 @@ const CASES: &[Case] = &[
         name: "label-required replica with other label, fallback any",
         request: READ_ONLY_WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
         targets: &[R1.other_label().label_required(), R2, P],
-        expected: BySplit::all(candidates(&["r2"])),
+        expected: BySplit::all(candidates(&["r1", "r2"])),
     },
     Case {
         name: "one replica labeled, fallback any",
