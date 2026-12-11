@@ -10,8 +10,18 @@ use crate::util::truncate_utf8;
 static COMMENT_PREFIX: &str = r"(?i)^\s*(?:(?:--[^\n]*\n|/\*[\s\S]*?\*/)\s*)*";
 
 static CMD_BASE: &[&str] = &[
-    "(RE)?SET", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "LISTEN", "UNLISTEN", "NOTIFY",
-    "DISCARD", "ABORT",
+    "(RE)?SET",
+    "BEGIN",
+    "START",
+    "COMMIT",
+    "END",
+    "ROLLBACK",
+    "LISTEN",
+    "UNLISTEN",
+    "NOTIFY",
+    "DISCARD",
+    "ABORT",
+    "DEALLOCATE",
 ];
 
 static CMD_ADVISORY: &[&str] = &[
@@ -195,6 +205,14 @@ mod test {
         assert!(matches("NOTIFY test_channel, 'payload'"));
         assert!(matches("/* comment */ NOTIFY test_channel"));
         assert!(matches("-- comment\nNOTIFY test_channel, 'payload'"));
+    }
+
+    #[test]
+    fn test_deallocate() {
+        assert!(matches("DEALLOCATE a1"));
+        assert!(matches("deallocate prepare a1"));
+        assert!(matches("DEALLOCATE ALL"));
+        assert!(matches("/* comment */ DEALLOCATE a1"));
     }
 
     #[test]

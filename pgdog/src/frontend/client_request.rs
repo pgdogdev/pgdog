@@ -294,6 +294,13 @@ impl ClientRequest {
             .any(|m| ['E', 'Q', 'B'].contains(&m.code()))
     }
 
+    /// The request runs a statement, with a simple query or `Execute`.
+    pub(crate) fn runs_statement(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::Execute(_) | ProtocolMessage::Query(_)))
+    }
+
     /// Portal should outlive the batch, only Sync closes.
     pub(crate) fn opens_portal(&self) -> bool {
         self.messages
