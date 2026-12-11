@@ -371,7 +371,7 @@
           "const": "plain"
         },
         {
-          "description": "RDS IAM or Azure Workload identity.",
+          "description": "RDS IAM, Azure Workload Identity or GCP IAM.",
           "type": "string",
           "const": "external_token"
         }
