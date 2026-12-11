@@ -1,7 +1,11 @@
+use std::sync::Arc;
+
+use pgdog_stats::histogram;
+
 use crate::backend::{self, databases::databases};
 use crate::util::millis;
 
-use super::{Label, Measurement, Metric, MetricType, MetricUnit, OpenMetric};
+use super::{HistogramMeasurement, Label, Measurement, Metric, MetricType, MetricUnit, OpenMetric};
 
 pub(crate) struct PoolMetric {
     pub(crate) name: &'static str,
@@ -47,7 +51,7 @@ impl Pools {
             .map(|shard| shard.pool_iter().count())
             .sum::<usize>();
 
-        let mut metrics = Vec::with_capacity(69); // How many metrics we record in total.
+        let mut metrics = Vec::with_capacity(70); // How many metrics we record in total.
 
         let mut max_connections = Vec::with_capacity(pool_count);
         let mut min_connections = Vec::with_capacity(pool_count);
@@ -116,6 +120,12 @@ impl Pools {
         let mut avg_dml_commands = Vec::with_capacity(pool_count);
         let mut total_checkout_timeouts = Vec::with_capacity(pool_count);
         let mut avg_checkout_timeouts = Vec::with_capacity(pool_count);
+        let mut query_time_histogram = Vec::with_capacity(pool_count);
+
+        let histogram_bounds = histogram::bounds();
+        // Bounds are process-constant, so convert to seconds once per scrape
+        // and share the allocation across every pool's measurement.
+        let histogram_bounds_seconds: Arc<[f64]> = histogram_bounds.seconds().into();
 
         let general = &crate::config::config().config.general;
 
@@ -469,6 +479,18 @@ impl Pools {
                     avg_checkout_timeouts.push(Measurement {
                         labels: labels.clone(),
                         measurement: averages.checkout_timeouts.into(),
+                    });
+
+                    let histogram = stats.query_time_histogram;
+                    query_time_histogram.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: HistogramMeasurement::new(
+                            Arc::clone(&histogram_bounds_seconds),
+                            histogram.buckets(histogram_bounds),
+                            histogram.sum().as_secs_f64(),
+                            histogram.count(),
+                        )
+                        .into(),
                     });
                 }
             }
@@ -1033,6 +1055,14 @@ impl Pools {
             help: "Average number of connection pool checkout timeouts.",
             unit: None,
             metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "query_time_seconds",
+            measurements: query_time_histogram,
+            help: "Distribution of query execution times.",
+            unit: Some(MetricUnit::Seconds),
+            metric_type: MetricType::Histogram,
         }));
 
         Pools { metrics }
