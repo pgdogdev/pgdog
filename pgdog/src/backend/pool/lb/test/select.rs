@@ -1454,7 +1454,7 @@ async fn test_select_cases() {
             };
 
             let actual = match lb.select(&request).await {
-                Ok(selected) => Outcome::Candidates(names(&lb, case.targets, &selected)),
+                Ok(selected) => Outcome::Candidates(names(&lb, case.targets, &selected.candidates)),
                 Err(err) => Outcome::Error(err),
             };
             let expected = expected.outcome();

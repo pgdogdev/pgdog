@@ -148,3 +148,21 @@ async fn test_label_ignores_bans_when_all_matching_replicas_are_banned() {
 
     replicas.shutdown();
 }
+
+#[tokio::test]
+async fn test_label_fallback_any_respects_bans() {
+    let replicas = test_lb()
+        .configs(&replica_pool_configs(2))
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .config(LoadBalancerConfig {
+            label_fallback: Some(LabelFallback::Any),
+            ..Default::default()
+        })
+        .bans(&[0, 1])
+        .launch();
+
+    let result = get_with_label(&replicas, Some("missing")).await;
+    assert!(matches!(result, Err(Error::AllReplicasDown)), "{result:?}");
+
+    replicas.shutdown();
+}

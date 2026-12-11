@@ -59,9 +59,6 @@ fn has_unbanned_replica(candidates: &[&Target]) -> bool {
 
 /// Decide if the primary stays in `candidates` for a read.
 ///
-/// `candidates` must already exclude resharding-only targets, targets removed
-/// by the label filter and `label_fallback`, and replicas behind the requested LSN.
-///
 #[doc = include_str!("primary_reads.md")]
 fn primary_reads(rw_split: ReadWriteSplit, read_only: bool, state: &LbState<'_>) -> bool {
     use ReadWriteSplit::*;
@@ -180,11 +177,12 @@ impl Target {
     }
 }
 
-/// Represents the state for processing single request
-#[derive(Default)]
+/// State for processing a single request.
+#[derive(Debug, Default)]
 struct LbState<'a> {
     candidates: Targets<'a>,
     strict_lsn: bool,
+    label_matched: bool,
 }
 
 /// Load balancer.
@@ -495,6 +493,7 @@ impl LoadBalancer {
 
         if !with_labels.is_empty() {
             *candidates = with_labels;
+            state.label_matched = true;
         } else if self.config.label_fallback() == LabelFallback::Error {
             return Err(Error::NoReplicaWithLabel);
         }
@@ -503,7 +502,7 @@ impl LoadBalancer {
     }
 
     /// Choose the read candidates for a request, before ban checks and strategy ordering.
-    async fn select(&self, request: &LbRequest<'_>) -> Result<Targets<'_>, Error> {
+    async fn select(&self, request: &LbRequest<'_>) -> Result<LbState<'_>, Error> {
         let candidates: Targets = self
             .targets
             .iter()
@@ -554,7 +553,7 @@ impl LoadBalancer {
             });
         }
 
-        Ok(state.candidates)
+        Ok(state)
     }
 
     /// Wait until a replica in `candidates` reaches `lsn`, or the `lsn_wait` timeout passes.
@@ -582,10 +581,11 @@ impl LoadBalancer {
     async fn get_internal(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
         use LoadBalancingStrategy::*;
 
-        let candidates = self.select(request).await?;
+        let state = self.select(request).await?;
+        let candidates = &state.candidates;
 
-        // Let labeled requests use banned targets when no unbanned replica remains.
-        let ignore_ban = request.label.is_some() && !has_unbanned_replica(&candidates);
+        // Let requests with a matched label use banned targets when no unbanned replica remains.
+        let ignore_ban = state.label_matched && !has_unbanned_replica(candidates);
 
         // Exclude banned targets from balancing unless they are needed as a fallback.
         let mut healthy: Targets = candidates
