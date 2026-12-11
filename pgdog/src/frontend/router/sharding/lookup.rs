@@ -445,7 +445,7 @@ impl LookupCache {
 pub(crate) async fn resolve(
     cluster: &Cluster,
     pending: Vec<PendingLookup>,
-) -> Result<ResolvedLookups, ErrorResponse> {
+) -> Result<ResolvedLookups, Box<ErrorResponse>> {
     let schema = cluster.sharding_schema();
     resolve_with(cluster, schema.tables.lookup_cache(), pending).await
 }
@@ -459,7 +459,7 @@ pub(crate) async fn resolve_with(
     cluster: &Cluster,
     cache: &LookupCache,
     pending: Vec<PendingLookup>,
-) -> Result<ResolvedLookups, ErrorResponse> {
+) -> Result<ResolvedLookups, Box<ErrorResponse>> {
     // A statement can extract the same value more than once,
     // e.g. a multi-row INSERT with repeated values.
     let pending = pending.into_iter().collect::<HashSet<_>>();
@@ -479,7 +479,7 @@ pub(crate) async fn resolve_one(
     cluster: &Cluster,
     cache: &LookupCache,
     lookup: &PendingLookup,
-) -> Result<Arc<str>, ErrorResponse> {
+) -> Result<Arc<str>, Box<ErrorResponse>> {
     // Another statement could have resolved it in the meantime.
     if let Some(translated) = cache.get(&lookup.table, &lookup.value) {
         return Ok(translated);
@@ -495,7 +495,7 @@ pub(crate) async fn resolve_for_table(
     cache: &LookupCache,
     table: &ShardedTable,
     value: &str,
-) -> Result<Arc<str>, ErrorResponse> {
+) -> Result<Arc<str>, Box<ErrorResponse>> {
     let query = table
         .lookup_query
         .as_deref()
@@ -515,7 +515,7 @@ async fn run_lookup(
     table: &LookupTable,
     query: &str,
     value: &str,
-) -> Result<Arc<str>, ErrorResponse> {
+) -> Result<Arc<str>, Box<ErrorResponse>> {
     let params = [Parameter::new(value.as_bytes())];
     let start = Instant::now();
     let rows = safe_timeout(
@@ -540,10 +540,10 @@ async fn run_lookup(
             cache.insert(table.clone(), value.to_owned(), translated.clone());
             Ok(translated)
         }
-        None => Err(ErrorResponse::sharding_key_lookup(&format!(
+        None => Err(Box::new(ErrorResponse::sharding_key_lookup(&format!(
             "no row for value \"{}\"",
             value
-        ))),
+        )))),
     }
 }
 
