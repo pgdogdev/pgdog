@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::util::hostname;
 use pgdog_config::OtelTemporality;
 
-use super::open_metric::{MeasurementType, Metric};
+use super::open_metric::{MeasurementType, Metric, OpenMetricType};
 
 static RESOURCE_ATTRIBUTES: Lazy<Vec<KeyValue>> = Lazy::new(resource_attributes);
 
@@ -197,11 +197,14 @@ fn percent_decode(s: &str) -> String {
     result
 }
 
-fn measurement_to_f64(m: &MeasurementType) -> f64 {
+/// The scalar value of a measurement, or `None` for a histogram, which has no
+/// single value and is never exported as a `NumberDataPoint`.
+fn measurement_to_f64(m: &MeasurementType) -> Option<f64> {
     match m {
-        MeasurementType::Float(f) => *f,
-        MeasurementType::Integer(i) => *i as f64,
-        MeasurementType::Millis(ms) => *ms as f64,
+        MeasurementType::Float(f) => Some(*f),
+        MeasurementType::Integer(i) => Some(*i as f64),
+        MeasurementType::Millis(ms) => Some(*ms as f64),
+        MeasurementType::Histogram(_) => None,
     }
 }
 
@@ -226,9 +229,11 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
 
     let otel_metrics: Vec<OtelMetric> = metrics
         .iter()
+        // Histograms aren't exported over OTLP yet.
+        .filter(|metric| metric.metric_type() != OpenMetricType::Histogram)
         .map(|metric| {
             let name = format!("{}.{}", namespace, metric.name());
-            let is_counter = metric.metric_type() == "counter";
+            let is_counter = matches!(metric.metric_type(), OpenMetricType::Counter);
             let is_delta_counter = is_counter && temporality == OtelTemporality::Delta;
             let is_cumulative_counter = is_counter && temporality == OtelTemporality::Cumulative;
 
@@ -236,7 +241,7 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
                 .measurements()
                 .iter()
                 .filter_map(|m| {
-                    let running_total = measurement_to_f64(&m.measurement);
+                    let running_total = measurement_to_f64(&m.measurement)?;
 
                     let as_double = if is_delta_counter {
                         let key = CounterKey {
@@ -373,7 +378,7 @@ mod test {
             }],
             help: "Total queries".into(),
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: Some(OpenMetricType::Counter),
         });
 
         let request = build_request(&[&metric], &now_nanos());
@@ -394,7 +399,7 @@ mod test {
             }],
             help: "Counter".into(),
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: Some(OpenMetricType::Counter),
         })
     }
 
@@ -543,7 +548,7 @@ mod test {
             }],
             help: "Transaction time".into(),
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: Some(OpenMetricType::Counter),
         });
 
         let request = build_request(&[&metric], &now_nanos());
