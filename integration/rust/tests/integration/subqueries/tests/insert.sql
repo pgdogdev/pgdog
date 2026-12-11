@@ -156,3 +156,95 @@ WITH a AS (SELECT id, user_id FROM suborders), b AS (SELECT id FROM a WHERE user
 -- route insert: 0
 -- verify: SELECT * FROM subpackages ORDER BY id
 WITH a AS (SELECT id, user_id FROM suborders) INSERT INTO subpackages (id, user_id, order_id) SELECT x.id, x.user_id, x.id FROM a x JOIN a y ON x.id = y.id
+
+-- case
+-- what: INSERT INTO <st1> (<some cols with no pk col>) SELECT <constant> FROM generate_series(..)
+-- route select: any
+-- route insert: 0,1
+-- verify: SELECT * FROM subusers ORDER BY id
+-- custom_postgres_validation: INSERT INTO subusers(username, id) SELECT 'username', id FROM generate_series(6, 96) AS id
+-- exclude_col: id 
+INSERT INTO subusers(username) SELECT 'username' FROM generate_series(6, 96)
+
+-- case
+-- what: INSERT INTO <st1> (<some cols with no pk col>) SELECT <expression> FROM generate_series(..)
+-- route select: any
+-- route insert: 0,1
+-- verify: SELECT * FROM subusers ORDER BY id
+-- custom_postgres_validation: INSERT INTO subusers(username, id) SELECT 'username' || id AS username, id FROM generate_series(6, 96) AS id
+-- exclude_col: id
+INSERT INTO subusers(username) SELECT 'username' || i AS username FROM generate_series(6, 96) AS i
+
+-- case
+-- what: insert select + primary key re-write where primary key isn't the sharding key
+-- route select: any
+-- route insert: 0
+-- verify: SELECT * FROM subpackages ORDER BY id
+-- verify: SELECT count(*) FROM subpackages WHERE user_id = 1
+-- custom_postgres_validation: INSERT INTO subpackages (user_id, id) SELECT i % 2 + 1, i FROM generate_series(1, 50) AS i
+-- unique_col: id
+-- exclude_col: id
+INSERT INTO subpackages (user_id) SELECT i % 2 + 1 FROM generate_series(1, 50) AS i
+ 
+-- case
+-- what: INSERT INTO <st1> (<some cols with no pk col>) SELECT <constant>, <col> FROM <st2>
+--       This tests that INSERT .. SELECT .. (subquery) works with primary key rewrite for both const + col
+--       Uses a sharded table.
+-- route select: 0,1
+-- route insert: 0,1
+-- verify: SELECT * FROM subpackages ORDER BY user_id
+-- custom_postgres_validation: INSERT INTO subpackages (shipped_at, user_id, id) SELECT '2026-01-01', id, id FROM subusers
+-- unique_col: id
+-- exclude_col: id
+INSERT INTO subpackages (shipped_at, user_id) SELECT '2026-01-01', id FROM subusers
+
+
+-- case
+-- what: INSERT INTO <st1> (<some cols with no pk col>) SELECT .. FROM <st2> WHERE <col> IN (<sq>)
+--       Same as above (insert select + pk) but now testing the id generation + WHERE IN
+--       I'd argue that this case really won't matter; we generate the pk amount based on the amount of DataRows
+--       from the inner fetch; should be trivial.. but good in case of potential regressions 
+-- route select: 0,1
+-- route select: 0,1
+-- route insert: 0
+-- verify: SELECT * FROM subpackages ORDER BY order_id
+-- custom_postgres_validation: INSERT INTO subpackages (user_id, order_id, id) SELECT user_id, id, id FROM suborders WHERE user_id IN (SELECT id FROM subusers WHERE status = 'VIP')
+-- unique_col: id
+-- exclude_col: id
+INSERT INTO subpackages (user_id, order_id) SELECT user_id, id FROM suborders WHERE user_id IN (SELECT id FROM subusers WHERE status = 'VIP')
+
+-- case
+-- what: INSERT INTO <st1> (<cols without pk>) SELECT .. RETURNING *
+--       Specifically testing for the [RETURNING *] clause to ensure that the new IDs are returned
+--       correctly for the insert select + pk combo
+-- route select: any
+-- route insert: 0,1
+-- verify: SELECT * FROM subusers ORDER BY id
+-- verify: SELECT count(*) FROM subusers WHERE id IN (SELECT id FROM subusers WHERE username = 'returning')
+-- custom_postgres_validation: INSERT INTO subusers (username, id) SELECT 'returning', id FROM generate_series(6, 96) AS id RETURNING *
+-- unique_col: id
+-- exclude_col: id
+INSERT INTO subusers (username) SELECT 'returning' FROM generate_series(6, 96) RETURNING *
+
+-- case
+-- what: INSERT INTO <st1> (<cols without pk>) SELECT <col>, $1 FROM <st2>
+--       Testing what happens when we put a bind parameter next to a column when
+--       we mix insert select + pk
+-- $1 = 2026-01-01
+-- route select: 0,1
+-- route insert: 0,1
+-- verify: SELECT * FROM subpackages ORDER BY user_id
+-- custom_postgres_validation: INSERT INTO subpackages (user_id, shipped_at, id) SELECT id, $1::timestamptz, id FROM subusers
+-- exclude_col: id
+-- unique_col: id
+INSERT INTO subpackages (user_id, shipped_at) SELECT id, $1::timestamptz FROM subusers
+
+-- case
+-- what: INSERT INTO <st1> (<cols without pk>) SELECT .. FROM <st2>, no rows returned from the SELECT
+--       testing for CommandComplete tag accuracy w/ ins select + pk (w/ no rows)
+-- route select: 0,1
+-- route insert: any
+-- verify: SELECT * FROM subpackages ORDER BY id
+-- custom_postgres_validation: INSERT INTO subpackages (user_id, id) SELECT id, id FROM subusers WHERE status = 'none'
+-- exclude_col: id
+INSERT INTO subpackages (user_id) SELECT id FROM subusers WHERE status = 'none'

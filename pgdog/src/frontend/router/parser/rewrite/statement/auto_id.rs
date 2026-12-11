@@ -6,7 +6,10 @@ use pg_raw_parse::{ConstValue, Node, NodeMut, make, nodes};
 use pgdog_config::RewriteMode;
 
 use super::{Error, StatementRewrite};
-use crate::frontend::router::parser::{StatementParser, Table};
+use crate::frontend::router::parser::{
+    StatementParser, Table,
+    rewrite::statement::{RewritePlan, insert::Subquery},
+};
 
 impl StatementRewrite<'_> {
     /// Handle BIGINT primary key columns in INSERT statements based on config.
@@ -26,6 +29,7 @@ impl StatementRewrite<'_> {
         &mut self,
         mut node: nodes::InsertStmtMut<'a, '_>,
         mem: make::MemoryToken<'a>,
+        plan: &mut RewritePlan,
     ) -> Result<(), Error> {
         let mode = self.schema.rewrite.primary_key;
 
@@ -94,10 +98,30 @@ impl StatementRewrite<'_> {
         }
 
         if rewrite {
-            for column in missing_columns {
-                self.inject_column_with_auto_id(&mut node, mem, column, sequence_prefix.as_deref());
+            let insert_select_pk_cols =
+                plan.subqueries
+                    .iter_mut()
+                    .find_map(|subquery| match subquery {
+                        Subquery::InsertSelect { pk_cols_to_inject } => Some(pk_cols_to_inject),
+                        _ => None,
+                    });
+
+            if let Some(pk_cols_to_inject) = insert_select_pk_cols {
+                pk_cols_to_inject.extend(missing_columns.iter().map(|column| column.to_string()));
+            } else {
+                for column in missing_columns {
+                    // TODO: we could still fall into values_lists is empty here (if subqueries is empty). What then?
+                    // Should we error in that case here?
+                    self.inject_column_with_auto_id(
+                        &mut node,
+                        mem,
+                        column,
+                        sequence_prefix.as_deref(),
+                    );
+                }
+
+                self.rewritten = true;
             }
-            self.rewritten = true;
         }
 
         Ok(())

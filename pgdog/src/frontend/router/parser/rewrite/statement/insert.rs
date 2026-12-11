@@ -28,7 +28,7 @@ pub(crate) enum Subquery {
 
     /// Select subquery within an INSERT statement with a SELECT FROM
     /// e.g., INSERT INTO .. SELECT FROM generate_series(..)
-    InsertSelect,
+    InsertSelect { pk_cols_to_inject: Vec<String> },
 
     /// CTE present in query
     /// e.g., <EXAMPLE>

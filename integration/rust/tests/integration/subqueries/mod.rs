@@ -137,14 +137,14 @@ async fn setup_subqueries_suite(suffix: &str, first_time_running: bool) {
     admin_conn.execute("RELOAD").await.unwrap();
 
     // Ignored by default.
-    admin_conn
-        .execute("SET rewrite_subqueries TO rewrite")
-        .await
-        .unwrap();
-    admin_conn
-        .execute("SET rewrite_split_inserts TO rewrite")
-        .await
-        .unwrap();
+    for rewrite_type in ["subqueries", "split_inserts", "primary_key"] {
+        let sql_command = sqlx::AssertSqlSafe(format!("SET rewrite_{rewrite_type} TO rewrite"));
+
+        sqlx::raw_sql(sql_command)
+            .execute(&admin_conn)
+            .await
+            .unwrap();
+    }
 }
 
 /// Create tables. Reset pg_stat_monitor.

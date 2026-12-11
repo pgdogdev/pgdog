@@ -26,7 +26,11 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
             if is_insert_sharded {
                 // We're selecting data from something into a sharded table.
                 // Even if it's a function like generate_series, we need to evaluate it.
-                return Some(Subquery::InsertSelect);
+                //
+                // INVARIANT: Expects that this `Vec` will be filled after the auto_id runs after subquery parsing
+                return Some(Subquery::InsertSelect {
+                    pk_cols_to_inject: vec![],
+                });
             }
         }
 

@@ -67,7 +67,7 @@ impl<'ast> SubqueryMulti<'ast> {
             Subquery::Cte(alias) => {
                 parse_with_clause(entire_ast, alias)
             }
-            Subquery::InsertSelect => {
+            Subquery::InsertSelect {..} => {
                 parse_insert_select(entire_ast)
             }
             Subquery::WhereClauseCte(cte) => {
@@ -103,7 +103,7 @@ impl<'ast> SubqueryMulti<'ast> {
             //
             // However, We send the SELECT without the INSERT (to eval), so to properly
             // eval the SELECT, we copy the WITH clause to the SELECT (as SELECT .. FROM a would fail without a)
-            if matches!(subquery, Subquery::InsertSelect)
+            if matches!(subquery, Subquery::InsertSelect { .. })
                 && let Node::InsertStmt(insert) = self.top_level_statement
                 && let Some(with_clause) = insert.with_clause()
             {
@@ -134,6 +134,7 @@ impl<'ast> SubqueryMulti<'ast> {
                             Node::None,
                             rows,
                             row_description,
+                            &[],
                         );
 
                         // Need to form the alias for the CTE to be referenced within the other CTE,
