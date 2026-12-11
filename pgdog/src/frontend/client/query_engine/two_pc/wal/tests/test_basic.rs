@@ -12,7 +12,7 @@ async fn test_wal_basic() {
 
     assert!(segment.size() > 0);
     assert_eq!(segment.records().len(), 20 * 3); // 2 states, 1 remove
-    for transaction in segment.records().chunks_exact(3) {
+    for transaction in segment.records().as_chunks::<3>().0 {
         assert_eq!(transaction[0].code, 'i');
         assert!(transaction[0].data.len() > size_of::<u64>());
         assert_eq!(transaction[1].code, '2');
