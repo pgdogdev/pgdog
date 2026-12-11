@@ -99,6 +99,20 @@
         "query_parser_engine": "pg_query_raw",
         "query_size_limit": null,
         "query_size_limit_action": "warn",
+        "query_time_buckets": [
+          0.1,
+          0.3,
+          1.0,
+          3.0,
+          10.0,
+          30.0,
+          100.0,
+          300.0,
+          1000.0,
+          3000.0,
+          10000.0,
+          30000.0
+        ],
         "query_timeout": 9223372036854775807,
         "read_write_split": "include_primary",
         "read_write_strategy": "conservative",
@@ -1231,6 +1245,28 @@
           "description": "Action to take when a client query message exceeds `query_size_limit`.\n\n_Default:_ `warn`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#query_size_limit_action>",
           "$ref": "#/$defs/QuerySizeLimitAction",
           "default": "warn"
+        },
+        "query_time_buckets": {
+          "description": "Upper bounds, in milliseconds, of the `query_time_seconds` histogram buckets.\n\nEach bound emits one time series per pool, so prefer a short ladder that\nbrackets the latencies worth alerting on. Values are sorted and\ndeduplicated, and an implicit `+Inf` bucket is always appended. At most\n20 bounds are accepted and every one must be finite and greater than\nzero; a ladder PgDog cannot use is refused at startup rather than\nrepaired, so the exported buckets always match what was configured.\n\n**Note:** This setting cannot be changed at runtime. Restart PgDog after changing it.\n\n**Note:** A malformed `PGDOG_QUERY_TIME_BUCKETS` falls back to the default\nladder instead of being refused, matching every other environment variable.\n\n_Default:_ `[0.1, 0.3, 1, 3, 10, 30, 100, 300, 1000, 3000, 10000, 30000]`\n\nEnv: `PGDOG_QUERY_TIME_BUCKETS` (comma-separated milliseconds)\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#query_time_buckets>",
+          "type": "array",
+          "default": [
+            0.1,
+            0.3,
+            1.0,
+            3.0,
+            10.0,
+            30.0,
+            100.0,
+            300.0,
+            1000.0,
+            3000.0,
+            10000.0,
+            30000.0
+          ],
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
         },
         "query_timeout": {
           "description": "Maximum amount of time to wait for a Postgres query to finish executing.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#query_timeout>",
