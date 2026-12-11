@@ -1,7 +1,11 @@
+use std::sync::Arc;
+
+use pgdog_stats::histogram;
+
 use crate::backend::{self, databases::databases};
 use crate::util::millis;
 
-use super::{Measurement, Metric, OpenMetric, OpenMetricType};
+use super::{HistogramMeasurement, Measurement, Metric, OpenMetric, OpenMetricType};
 
 pub(crate) struct PoolMetric {
     pub(crate) name: String,
@@ -107,6 +111,12 @@ impl Pools {
         let mut avg_dml_commands = vec![];
         let mut total_checkout_timeouts = vec![];
         let mut avg_checkout_timeouts = vec![];
+        let mut query_time_histogram = vec![];
+
+        let histogram_bounds = histogram::bounds();
+        // Bounds are process-constant, so convert to seconds once per scrape
+        // and share the allocation across every pool's measurement.
+        let histogram_bounds_seconds: Arc<[f64]> = histogram_bounds.seconds().into();
 
         let general = &crate::config::config().config.general;
 
@@ -460,6 +470,18 @@ impl Pools {
                     avg_checkout_timeouts.push(Measurement {
                         labels: labels.clone(),
                         measurement: averages.checkout_timeouts.into(),
+                    });
+
+                    let histogram = stats.query_time_histogram;
+                    query_time_histogram.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: HistogramMeasurement::new(
+                            histogram_bounds_seconds.clone(),
+                            histogram.buckets(histogram_bounds),
+                            histogram.sum().as_secs_f64(),
+                            histogram.count(),
+                        )
+                        .into(),
                     });
                 }
             }
@@ -1032,6 +1054,14 @@ impl Pools {
             help: "Average number of connection pool checkout timeouts.".into(),
             unit: None,
             metric_type: None,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "query_time_seconds".into(),
+            measurements: query_time_histogram,
+            help: "Distribution of query execution times.".into(),
+            unit: Some("seconds".into()),
+            metric_type: Some(OpenMetricType::Histogram),
         }));
 
         Pools { metrics }
