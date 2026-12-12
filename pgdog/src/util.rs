@@ -135,6 +135,26 @@ pub(crate) fn number_human(n: u64) -> String {
     result.chars().rev().collect()
 }
 
+/// Formats `bytes` with units of Postgres's pg_size_pretty (base 1024)
+/// E.g., for 211, we return "211 bytes"
+/// For 104857600, we return "100.0 MB"
+pub(crate) fn human_bytes(bytes: usize) -> String {
+    const UNITS: [&str; 4] = ["kB", "MB", "GB", "TB"];
+
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit_index = 0;
+    while value >= 1024.0 && unit_index < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit_index += 1;
+    }
+
+    format!("{value:.1} {}", UNITS[unit_index])
+}
+
 /// Get user and database parameters.
 ///
 /// These parameters are standard and defined by the Postgres protocol.
@@ -274,6 +294,16 @@ mod test {
         assert_eq!(format_bytes(1073741824), "1.00 GB");
         assert_eq!(format_bytes(1610612736), "1.50 GB");
         assert_eq!(format_bytes(1099511627776), "1.00 TB");
+    }
+
+    #[test]
+    fn test_human_bytes() {
+        assert_eq!(human_bytes(0), "0 bytes");
+        assert_eq!(human_bytes(1023), "1023 bytes");
+        assert_eq!(human_bytes(1024), "1.0 kB");
+        assert_eq!(human_bytes(1536), "1.5 kB");
+        assert_eq!(human_bytes(100 * 1024 * 1024), "100.0 MB");
+        assert_eq!(human_bytes(2_469_606_195), "2.3 GB");
     }
 
     #[test]
