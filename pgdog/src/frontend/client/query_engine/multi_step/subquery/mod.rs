@@ -130,7 +130,7 @@ impl<'ast> SubqueryMulti<'ast> {
                 subqueries.iter().filter_map(|subquery| match subquery {
                     Subquery::JoinFrom(join_fetch) => Some(join_fetch.name.clone()),
                     Subquery::FromClause
-                    | Subquery::WhereClause
+                    | Subquery::WhereClause { .. }
                     | Subquery::InsertSelect
                     | Subquery::Cte(_)
                     | Subquery::WhereClauseCte(_) => None,

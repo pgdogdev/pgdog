@@ -2,8 +2,8 @@
 //!
 
 use crate::frontend::router::parser::rewrite::statement::{
-    insert::Subquery,
-    subquery::{SubqueryRewrite, where_clause::parse_where_clause},
+    insert::{CteInWhere, Subquery},
+    subquery::{SubqueryRewrite, where_clause::sub_links_in_where},
 };
 
 use pg_raw_parse::{Node, nodes::WithClause, walk::walk};
@@ -36,23 +36,36 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     /// If there's a CTE within a WHERE clause, we need to evaluate the CTE separately from the WHERE,
     /// so that <>
     pub(crate) fn handle_ctes_in_where_clause_subquery(&self) -> Vec<Subquery> {
-        let Some(Node::SelectStmt(subselect)) = parse_where_clause(self.outer_stmt) else {
-            return vec![];
-        };
+        for sub_link in sub_links_in_where(self.outer_stmt) {
+            let Node::SelectStmt(subselect) = sub_link.subselect() else {
+                continue;
+            };
 
-        let Some(with_clause) = subselect.with_clause() else {
-            return vec![];
-        };
+            let Some(with_clause) = subselect.with_clause() else {
+                continue;
+            };
 
-        let cte_names = cte_names(with_clause);
+            let cte_names = cte_names(with_clause);
 
-        with_clause
-            .ctes()
-            .into_iter()
-            .filter(|cte| reads_tables(cte.ctequery(), &cte_names))
-            .filter_map(|cte| cte.ctename())
-            .map(|cte_name| Subquery::WhereClauseCte(cte_name.to_string()))
-            .collect()
+            let ctes_that_read_tables: Vec<Subquery> = with_clause
+                .ctes()
+                .into_iter()
+                .filter(|cte| reads_tables(cte.ctequery(), &cte_names))
+                .filter_map(|cte| cte.ctename())
+                .map(|cte_name| {
+                    Subquery::WhereClauseCte(CteInWhere {
+                        location: sub_link.location,
+                        alias: cte_name.to_string(),
+                    })
+                })
+                .collect();
+
+            if !ctes_that_read_tables.is_empty() {
+                return ctes_that_read_tables;
+            }
+        }
+
+        vec![]
     }
 }
 

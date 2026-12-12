@@ -7,7 +7,9 @@ use pg_raw_parse::{
 use crate::{
     frontend::{
         client::query_engine::multi_step::SubqueryMulti,
-        router::parser::rewrite::statement::subquery::where_clause::has_sub_link_in_where,
+        router::parser::rewrite::statement::{
+            insert::CteInWhere, subquery::where_clause::sub_link_in_where_at_location,
+        },
     },
     net::{Bind, DataRow, RowDescription},
 };
@@ -15,19 +17,19 @@ use crate::{
 impl<'a> SubqueryMulti<'a> {
     pub fn handle_where_clause_cte<'mem>(
         &self,
-        alias: &String,
+        cte: &CteInWhere,
         mem: MemoryToken<'mem>,
         mut statement: Unique<'mem, Node<'mem>>,
         row_description: Option<&'a RowDescription>,
         data_rows: &'a [DataRow],
         new_bind: &mut Bind,
     ) -> Unique<'mem, Node<'mem>> {
-        let Some((sublink, _)) = has_sub_link_in_where(statement.as_ref()) else {
+        let Some(sublink) = sub_link_in_where_at_location(statement.as_ref(), cte.location) else {
             return statement;
         };
 
         let rewritten_subselect = self.handle_with_clause(
-            alias,
+            &cte.alias,
             mem,
             mem.make_unique(sublink.subselect()),
             row_description,
@@ -50,7 +52,7 @@ impl<'a> SubqueryMulti<'a> {
         });
 
         transform::transform(&mut where_clause, |node| match &*node {
-            NodeMut::SubLink(_) => {
+            NodeMut::SubLink(candidate) if candidate.location == cte.location => {
                 if let Some(rewritten_sublink) = rewritten_sublink.take() {
                     node.replace(rewritten_sublink);
                 }

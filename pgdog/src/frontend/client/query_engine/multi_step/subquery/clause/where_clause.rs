@@ -11,7 +11,9 @@ use pg_raw_parse::{
 use crate::{
     frontend::{
         client::query_engine::multi_step::SubqueryMulti,
-        router::parser::rewrite::{self, statement::insert::Subquery},
+        router::parser::rewrite::statement::{
+            insert::Subquery, subquery::where_clause::sub_link_in_where_at_location,
+        },
     },
     net::{Bind, DataRow, RowDescription},
 };
@@ -19,15 +21,14 @@ use crate::{
 impl<'a> SubqueryMulti<'a> {
     pub(crate) fn handle_where_clause<'mem>(
         &self,
+        location: i32,
         mem: MemoryToken<'mem>,
         mut statement: Unique<'mem, Node<'mem>>,
         row_description: Option<&RowDescription>,
         data_rows: &[DataRow],
         new_bind: &mut Bind,
     ) -> Unique<'mem, Node<'mem>> {
-        let Some((sublink, _)) =
-            rewrite::statement::subquery::where_clause::has_sub_link_in_where(statement.as_ref())
-        else {
+        let Some(sublink) = sub_link_in_where_at_location(statement.as_ref(), location) else {
             return statement;
         };
 
@@ -73,11 +74,12 @@ impl<'a> SubqueryMulti<'a> {
 
     /// Returns true if `subquery` is the subquery of an EXISTS (..) in WHERE.
     pub(crate) fn is_exists_in_where(&self, subquery: &Subquery) -> bool {
-        matches!(subquery, Subquery::WhereClause)
-            && rewrite::statement::subquery::where_clause::has_sub_link_in_where(
-                self.top_level_statement,
-            )
-            .is_some_and(|(sublink, _)| sublink.sub_link_type == SubLinkType::EXISTS_SUBLINK)
+        let Subquery::WhereClause { location } = subquery else {
+            return false;
+        };
+
+        sub_link_in_where_at_location(self.top_level_statement, *location)
+            .is_some_and(|sublink| sublink.sub_link_type == SubLinkType::EXISTS_SUBLINK)
     }
 
     fn rewrite_sublink_in_where_clause<'mem>(
