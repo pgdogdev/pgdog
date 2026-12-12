@@ -22,6 +22,8 @@ pub(crate) struct AstContext<'a> {
     pub(crate) timezone: Option<&'a ParameterValue>,
     /// Statement, and transaction DateTime<Utc> relevant to the current Query (if not being cached)
     pub(crate) query_timestamps: QueryTimestamps,
+    /// `ClientRequest::aliases_of_fetched_rows`
+    pub(crate) aliases_of_fetched_rows: &'a [String],
 }
 
 impl<'a> AstContext<'a> {
@@ -40,7 +42,16 @@ impl<'a> AstContext<'a> {
                 .get_known(KnownParameter::TimeZone)
                 .or_else(|| cluster.default_timezone()),
             query_timestamps,
+            aliases_of_fetched_rows: &[],
         }
+    }
+
+    pub(crate) fn with_aliases_of_fetched_rows(
+        mut self,
+        aliases_of_fetched_rows: &'a [String],
+    ) -> Self {
+        self.aliases_of_fetched_rows = aliases_of_fetched_rows;
+        self
     }
 }
 
@@ -59,6 +70,7 @@ impl Default for AstContext<'static> {
             search_path: Default::default(),
             timezone: Default::default(),
             query_timestamps: Default::default(),
+            aliases_of_fetched_rows: &[],
         }
     }
 }
