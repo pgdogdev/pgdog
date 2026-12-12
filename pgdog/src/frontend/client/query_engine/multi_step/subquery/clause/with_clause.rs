@@ -126,6 +126,7 @@ impl<'a> SubqueryMulti<'a> {
                 cte.ctequery(),
                 data_rows,
                 row_description,
+                &[],
             );
 
             let mut alias_col_names = mem.make_unique(cte.aliascolnames());

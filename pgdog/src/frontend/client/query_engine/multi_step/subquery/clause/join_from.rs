@@ -46,8 +46,15 @@ impl<'a> SubqueryMulti<'a> {
 
             let mut new_right_side = mem.make_node::<RangeSubselect>();
             new_right_side.as_mut().set_subquery(
-                Self::new_select_with_unnest(new_bind, mem, Node::None, data_rows, row_description)
-                    .uncast(),
+                Self::new_select_with_unnest(
+                    new_bind,
+                    mem,
+                    Node::None,
+                    data_rows,
+                    row_description,
+                    &[],
+                )
+                .uncast(),
             );
             new_right_side.as_mut().set_alias(alias.as_option());
             new_right_side.uncast()

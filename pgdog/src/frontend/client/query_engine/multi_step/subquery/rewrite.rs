@@ -12,19 +12,30 @@ use pg_raw_parse::{
 };
 
 use crate::{
+    frontend::client::query_engine::multi_step::Error,
     frontend::{
         client::query_engine::multi_step::SubqueryMulti,
         router::parser::rewrite::statement::insert::Subquery,
     },
     net::{Bind, DataRow, RowDescription},
+    unique_id::UniqueId,
 };
 
 impl<'ast> SubqueryMulti<'ast> {
     /// Returns the outer statement (& Bind for that statement) with the rows of all subqueries in place of the subqueries
-    pub(super) fn rewrite_outer_statement_with_subquery_response(&self) -> (Owned<RawStmt>, Bind) {
+    pub(super) fn rewrite_outer_statement_with_subquery_response(
+        &self,
+    ) -> Result<(Owned<RawStmt>, Bind), Error> {
         // TODO(jkaczman): if we're always passing these three, might as well make a new type or
         // hold these in the existing one
         let mut new_bind = self.current_level_bind.clone();
+
+        let needs_unique_id = self.subqueries.iter().any(|subquery| {
+            matches!(subquery, Subquery::InsertSelect { pk_cols_to_inject } if !pk_cols_to_inject.is_empty())
+        });
+        if needs_unique_id {
+            UniqueId::generator()?;
+        }
 
         let new_statement: Owned<RawStmt> = owned(|mem| {
             let mut statement: Unique<'_, Node<'_>> = mem.make_unique(self.top_level_statement);
@@ -51,7 +62,7 @@ impl<'ast> SubqueryMulti<'ast> {
             mem.make_raw_stmt(statement)
         });
 
-        (new_statement, new_bind)
+        Ok((new_statement, new_bind))
     }
 
     /// Puts the rows of `subquery` (`data_rows`) in place of `subquery` in `stmt`.
@@ -71,9 +82,14 @@ impl<'ast> SubqueryMulti<'ast> {
             Subquery::WhereClause { location } => {
                 self.handle_where_clause(*location, mem, stmt, row_description, data_rows, new_bind)
             }
-            Subquery::InsertSelect => {
-                self.handle_insert_select(mem, stmt, row_description, data_rows, new_bind)
-            }
+            Subquery::InsertSelect { pk_cols_to_inject } => self.handle_insert_select(
+                mem,
+                stmt,
+                row_description,
+                data_rows,
+                new_bind,
+                pk_cols_to_inject,
+            ),
             Subquery::WhereClauseCte(cte) => {
                 self.handle_where_clause_cte(cte, mem, stmt, row_description, data_rows, new_bind)
             }

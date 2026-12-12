@@ -1,4 +1,4 @@
-use std::{fmt::Display, sync::Arc};
+use std::{collections::HashSet, fmt::Display, sync::Arc};
 
 use anyhow::anyhow;
 use pg_stream::PgConnection;
@@ -10,7 +10,7 @@ use tokio::{
 
 use crate::integration::subqueries::{
     TABLES, setup_subqueries_suite,
-    wire::{self, Protocol},
+    wire::{self, Field, Protocol, WireMessage},
 };
 
 /// Execute `tests` with `workers_names` amount of workers, using the table suffixes
@@ -90,9 +90,15 @@ pub(crate) async fn execute_test_case(
     direct_conn: &mut PgConnection<TcpStream>,
     sharded_conn: &mut PgConnection<TcpStream>,
 ) -> Result<(), anyhow::Error> {
-    let mut sql = commands.sql.clone();
+    let mut pgdog_sql = commands.sql.clone();
+    let mut postgres_sql = commands
+        .custom_postgres_validation
+        .clone()
+        .unwrap_or(commands.sql.clone());
+
     for table in TABLES {
-        sql = sql.replace(table, format!("{table}_{suffix}").as_str());
+        pgdog_sql = pgdog_sql.replace(table, format!("{table}_{suffix}").as_str());
+        postgres_sql = postgres_sql.replace(table, format!("{table}_{suffix}").as_str());
     }
 
     for protocol in [Protocol::Simple, Protocol::Extended] {
@@ -103,7 +109,7 @@ pub(crate) async fn execute_test_case(
 
         let expected = wire::run(
             direct_conn,
-            sql.to_string(),
+            postgres_sql.clone(),
             protocol,
             Some(commands),
             suffix,
@@ -113,7 +119,7 @@ pub(crate) async fn execute_test_case(
 
         let actual = wire::run(
             sharded_conn,
-            sql.to_string(),
+            pgdog_sql.clone(),
             protocol,
             Some(commands),
             suffix,
@@ -121,14 +127,22 @@ pub(crate) async fn execute_test_case(
         )
         .await?;
 
-        if expected != actual {
+        if !messages_are_equal(&expected, &actual, commands.exclude_col.as_deref()) {
             return Err(anyhow!(
-                "{protocol:?} protocol {sql},\n expected = {expected:#?}, \nactual = {actual:#?}"
+                "{protocol:?} protocol {pgdog_sql},\n expected = {expected:#?}, \nactual = {actual:#?}"
+            ));
+        }
+
+        if let Some(unique_col) = &commands.unique_col
+            && !has_unique_values(&actual, unique_col)
+        {
+            return Err(anyhow!(
+                "{protocol:?} protocol {pgdog_sql}: {unique_col} col has NULL or duplicate values, actual = {actual:#?}"
             ));
         }
 
         // Run `command_to_verify` (e.g., SELECT * ALL ...) to ensure the rows are equal on each.
-        if let Some(command_to_verify) = commands.command_to_verify.as_ref() {
+        for command_to_verify in &commands.commands_to_verify {
             let mut command_to_verify = command_to_verify.to_string();
 
             for table in TABLES {
@@ -156,9 +170,17 @@ pub(crate) async fn execute_test_case(
             )
             .await?;
 
-            if expected != actual {
+            if !messages_are_equal(&expected, &actual, commands.exclude_col.as_deref()) {
                 println!("FAIL {protocol:?} {command_to_verify}");
                 return Err(anyhow!("verifying mismatch"));
+            }
+
+            if let Some(unique_col) = &commands.unique_col
+                && !has_unique_values(&actual, unique_col)
+            {
+                return Err(anyhow!(
+                    "{protocol:?} protocol {command_to_verify}: {unique_col} col has NULL or duplicate values, actual = {actual:#?}"
+                ));
             }
         }
 
@@ -168,10 +190,105 @@ pub(crate) async fn execute_test_case(
             setup_subqueries_suite(suffix, false).await;
         }
 
-        println!("[SUCCESS] {protocol:?} with {sql}!");
+        println!("[SUCCESS] {protocol:?} with {pgdog_sql}!");
     }
 
     Ok(())
+}
+
+/// Determine if `expected` (originating from Postgres) and `actual` (originating from PgDog)
+/// are equal. If `exclude_col` is Some(..), then the column is not compared between the two,
+/// and is always considered 'equal' (unless Postgres emits an error due to an improper INSERT, etc)
+fn messages_are_equal(
+    expected: &[WireMessage],
+    actual: &[WireMessage],
+    exclude_col: Option<&str>,
+) -> bool {
+    if expected == actual {
+        return true;
+    }
+
+    if let Some(exclude_col) = exclude_col {
+        if expected.len() != actual.len() {
+            return false;
+        }
+
+        let mut row_description_of_expected = None;
+
+        // Now try comparing everything *except for* the column in `exclude_col`
+        for (expected_message, actual_message) in expected.iter().zip(actual.iter()) {
+            if let WireMessage::RowDescription(expected_rd) = expected_message {
+                row_description_of_expected = Some(expected_rd);
+            }
+
+            let both_data_rows = matches!(
+                (expected_message, actual_message),
+                (WireMessage::DataRow(_), WireMessage::DataRow(_))
+            );
+
+            if !both_data_rows && expected_message != actual_message {
+                return false;
+            }
+
+            if let WireMessage::DataRow(expected_row) = expected_message
+                && let WireMessage::DataRow(actual_row) = actual_message
+                && expected_row != actual_row
+            {
+                for (col_idx, (expected_col, actual_col)) in
+                    expected_row.iter().zip(actual_row.iter()).enumerate()
+                {
+                    if expected_col != actual_col {
+                        let column_failed_on: &Field =
+                            row_description_of_expected.unwrap().get(col_idx).unwrap();
+
+                        if column_failed_on.name != exclude_col {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    false
+}
+
+/// When the `exlcude_col` comment assertion option is used for a given test case,
+/// we want to have the ability to still be able to assert on the values that
+/// we can't exactly compare as-is to Postgres due to something unique to us specifically,
+/// e.g., injecting primary key ids. This is another option `unique_col`, that allows
+/// assertion that case to ensure that the `unique_col` column is truly unique across shards.
+fn has_unique_values(messages: &[WireMessage], unique_col: &str) -> bool {
+    let mut unique_col_index = None;
+    let mut values = HashSet::new();
+
+    for message in messages {
+        match message {
+            WireMessage::RowDescription(fields) => {
+                unique_col_index = fields.iter().position(|field| field.name == unique_col);
+            }
+
+            WireMessage::DataRow(row) => {
+                let Some(unique_col_index) = unique_col_index else {
+                    continue;
+                };
+
+                let Some(value) = &row[unique_col_index] else {
+                    return false;
+                };
+
+                if !values.insert(value) {
+                    return false;
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    true
 }
 
 impl Display for TestCase {
@@ -193,12 +310,12 @@ pub struct TestCase {
     /// that this is the only test we want to run (via optional name)
     pub name: Option<String>,
 
-    /// Runs this after performing the action to determine
+    /// Runs these (in order) after performing the action to determine
     /// if the test was successful, e.g., if we don't want to add
     /// a RETURNING * after an UPDATE, DELETE, etc. to ensure
     /// that the table is in the same state as the Postgres
     /// instance.
-    pub command_to_verify: Option<String>,
+    pub commands_to_verify: Vec<String>,
 
     /// The SQL contains an INSERT, UPDATE or DELETE, so the tables
     /// are reset with fresh data after each run.
@@ -214,6 +331,24 @@ pub struct TestCase {
     ///
     /// Optional `sql: <query>` comment after `route` comment also asserts exact query ran
     pub routing_expectations: Vec<ExpectedStatement>,
+
+    /// Specified a query different from `sql` that we want to run
+    /// on Postgres to validate `sql` ran on PgDog. Notably,
+    /// this can be used when we have non-deterministic (e.g.,
+    /// from non-deterministic functions like unique_id) data
+    /// to consider to compare between the two. Usually
+    /// used in concert with `exclude_col`
+    pub custom_postgres_validation: Option<String>,
+
+    /// Exclude this column from being considered in the comparison between the
+    /// query executed on Postgres and the query executed
+    /// on PgDog.
+    pub exclude_col: Option<String>,
+
+    /// If specified, asserts that, for all rows returned, the `unique_col` column is unique.
+    /// Useful to ensure we don't have NULL columns or unexpecetd duplicates in situations where we can't
+    /// assert validity against Postgres when we're reliant on `exclude_col` option.
+    pub unique_col: Option<String>,
 }
 
 const SHARDS: usize = 2;
@@ -304,8 +439,11 @@ impl TestCase {
         // TODO(jkaczman): might be worthwhile in the future
         // to instead make these dynamically put into a map
         // as opposed to optional in a struct (maybe)
-        let mut command_to_verify: Option<String> = None;
+        let mut commands_to_verify: Vec<String> = Vec::new();
         let mut name: Option<String> = None;
+        let mut custom_postgres_validation: Option<String> = None;
+        let mut exclude_col: Option<String> = None;
+        let mut unique_col: Option<String> = None;
 
         let mut routing_expectations: Vec<ExpectedStatement> = Vec::new();
 
@@ -324,7 +462,7 @@ impl TestCase {
             }
 
             if line.starts_with("verify: ") {
-                command_to_verify = Some(line.trim().replace("verify: ", ""));
+                commands_to_verify.push(line.trim().replace("verify: ", ""));
             } else if line.starts_with("name") {
                 name = Some(line.trim().replace("name: ", ""));
             } else if line.starts_with("$") {
@@ -334,6 +472,13 @@ impl TestCase {
                 let content_for_param: &str = content_for_param.trim();
 
                 bind_params.push(content_for_param.to_string());
+            } else if line.starts_with("custom_postgres_validation") {
+                custom_postgres_validation =
+                    Some(line.trim().replace("custom_postgres_validation: ", ""));
+            } else if line.starts_with("exclude_col") {
+                exclude_col = Some(line.trim().replace("exclude_col: ", ""));
+            } else if line.starts_with("unique_col") {
+                unique_col = Some(line.trim().replace("unique_col: ", ""));
             } else if line.starts_with("route") {
                 let statement_type =
                     StatementType::parse(line.split(" ").nth(1).unwrap().trim_end_matches(':'));
@@ -378,10 +523,13 @@ impl TestCase {
             identifier,
             sql,
             name,
-            command_to_verify,
+            commands_to_verify,
             data_modifying,
             bind_params,
             routing_expectations,
+            custom_postgres_validation,
+            exclude_col,
+            unique_col,
         })
     }
 
