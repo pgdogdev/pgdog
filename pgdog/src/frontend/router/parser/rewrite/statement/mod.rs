@@ -84,6 +84,8 @@ pub(crate) struct StatementRewrite<'a> {
     timezone: Option<&'a ParameterValue>,
     /// Statement, and transaction DateTime<Utc> relevant to the current Query (if not being cached)
     query_timestamps: QueryTimestamps,
+    /// `ClientRequest::aliases_of_fetched_rows`
+    aliases_of_fetched_rows: &'a [String],
 }
 
 impl<'a> StatementRewrite<'a> {
@@ -103,7 +105,16 @@ impl<'a> StatementRewrite<'a> {
             search_path: ctx.search_path,
             timezone: ctx.timezone,
             query_timestamps: ctx.query_timestamps,
+            aliases_of_fetched_rows: &[],
         }
+    }
+
+    pub(crate) fn with_aliases_of_fetched_rows(
+        mut self,
+        aliases_of_fetched_rows: &'a [String],
+    ) -> Self {
+        self.aliases_of_fetched_rows = aliases_of_fetched_rows;
+        self
     }
 
     /// Maybe rewrite the statement and produce a rewrite plan
