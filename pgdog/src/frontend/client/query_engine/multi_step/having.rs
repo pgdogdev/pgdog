@@ -268,7 +268,7 @@ fn invalid(error: AggregateError) -> Error {
 }
 
 /// Parameter types the client declared for the statement `bind` executes.
-fn client_param_types(client_request: &ClientRequest, bind: &Bind) -> Vec<u32> {
+pub(crate) fn client_param_types(client_request: &ClientRequest, bind: &Bind) -> Vec<u32> {
     let parse = client_request
         .messages
         .iter()
@@ -278,9 +278,11 @@ fn client_param_types(client_request: &ClientRequest, bind: &Bind) -> Vec<u32> {
         })
         .or_else(|| client_request.last_parse.clone())
         .or_else(|| PreparedStatements::global().read().parse(bind.statement()));
+
     let Some(parse) = parse else {
         return vec![];
     };
+
     parse
         .data_types_ref()
         .get(2..)

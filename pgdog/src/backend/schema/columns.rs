@@ -125,6 +125,8 @@ impl From<DataRow> for Column {
                 ordinal_position: value.get::<i32>(7, Format::Text).unwrap_or(0),
                 is_primary_key: value.get_text(8).unwrap_or_default() == "true",
                 is_generated: value.get_text(9).unwrap_or_default() == "true",
+                udt_schema: value.get_text(10).unwrap_or_default(),
+                udt_name: value.get_text(11).unwrap_or_default(),
                 foreign_keys: Vec::new(),
             },
         }
