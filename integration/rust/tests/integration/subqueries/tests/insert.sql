@@ -265,3 +265,11 @@ INSERT INTO subpackages (user_id, shipped_at) SELECT id, $1::timestamptz FROM su
 -- custom_postgres_validation: INSERT INTO subpackages (user_id, id) SELECT id, id FROM subusers WHERE status = 'none'
 -- exclude_col: id
 INSERT INTO subpackages (user_id) SELECT id FROM subusers WHERE status = 'none'
+
+-- case
+-- what: INSERT INTO <st1> SELECT .. FROM <st1>, <st1> configured by db-wide sharding column only (not explicit table name in sharded_tables config)
+-- $1 = 2
+-- route select: 0,1
+-- route insert: 0
+-- verify: SELECT * FROM subposts ORDER BY id
+INSERT INTO subposts (id, account_id, reblog_of_id) SELECT id + 100, $1::bigint, id FROM subposts
