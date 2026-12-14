@@ -300,6 +300,18 @@ const CASES: &[LocatedCase] = &[
     }),
     // LSN.
     case(Case {
+        name: "no targets",
+        request: WITH_LSN,
+        targets: &[],
+        expected: BySplit::all(error(Error::AllReplicasDown)),
+    }),
+    case(Case {
+        name: "no targets",
+        request: READ_ONLY_WITH_LSN.with_config(LSN_FALLBACK_ERROR),
+        targets: &[],
+        expected: BySplit::all(error(Error::AllReplicasDown)),
+    }),
+    case(Case {
         name: "primary only",
         request: WITH_LSN,
         targets: &[P],
@@ -1091,7 +1103,7 @@ const CASES: &[LocatedCase] = &[
         targets: &[R1.behind_lsn(), R2.behind_lsn(), P],
         expected: BySplit {
             include_primary: candidates(&["p"]),
-            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_lag: candidates(&["p"]),
             include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
             exclude_primary: error(Error::NoReplicaAtLsn),
             prefer_primary: error(Error::NoReplicaAtLsn),
@@ -1102,8 +1114,8 @@ const CASES: &[LocatedCase] = &[
         request: READ_ONLY_WITH_LSN.with_config(LSN_FALLBACK_ERROR),
         targets: &[R1.behind_lsn(), R2.behind_lsn(), P],
         expected: BySplit {
-            include_primary: error(Error::NoReplicaAtLsn),
-            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary: candidates(&["p"]),
+            include_primary_if_replica_lag: candidates(&["p"]),
             include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
             exclude_primary: error(Error::NoReplicaAtLsn),
             prefer_primary: error(Error::NoReplicaAtLsn),
@@ -1115,7 +1127,7 @@ const CASES: &[LocatedCase] = &[
         targets: &[R1.banned().behind_lsn(), R2.banned().behind_lsn(), P],
         expected: BySplit {
             include_primary: candidates(&["p"]),
-            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_lag: candidates(&["p"]),
             include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
             exclude_primary: error(Error::NoReplicaAtLsn),
             prefer_primary: error(Error::NoReplicaAtLsn),
@@ -1137,7 +1149,7 @@ const CASES: &[LocatedCase] = &[
         ],
         expected: BySplit {
             include_primary: candidates(&["p"]),
-            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_lag: candidates(&["p"]),
             include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
             exclude_primary: error(Error::NoReplicaAtLsn),
             prefer_primary: error(Error::NoReplicaAtLsn),
@@ -1151,7 +1163,13 @@ const CASES: &[LocatedCase] = &[
             R2.labeled().behind_lsn(),
             P.labeled(),
         ],
-        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
+        expected: BySplit {
+            include_primary: candidates(&["p"]),
+            include_primary_if_replica_lag: candidates(&["p"]),
+            include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
+            exclude_primary: error(Error::NoReplicaAtLsn),
+            prefer_primary: error(Error::NoReplicaAtLsn),
+        },
     }),
     case(Case {
         name: "two replicas and primary, one banned at lsn, one behind",
@@ -1447,6 +1465,7 @@ async fn test_select_cases() {
 
     for LocatedCase { case, location } in CASES {
         let mut route = Route::read(ShardWithPriority::default());
+
         if case.request.lsn {
             route.lsn = Some(REQUEST_LSN);
         }
