@@ -131,7 +131,7 @@ impl<'ast> SubqueryMulti<'ast> {
                     Subquery::JoinFrom(join_fetch) => Some(join_fetch.name.clone()),
                     Subquery::FromClause
                     | Subquery::WhereClause { .. }
-                    | Subquery::InsertSelect
+                    | Subquery::InsertSelect { .. }
                     | Subquery::Cte(_)
                     | Subquery::WhereClauseCte(_) => None,
                 });
@@ -273,7 +273,7 @@ impl<'ast> SubqueryMulti<'ast> {
 
         // Re-write outer statement with the response
         let (new_ast, new_bind): (Owned<RawStmt>, Bind) =
-            self.rewrite_outer_statement_with_subquery_response();
+            self.rewrite_outer_statement_with_subquery_response()?;
 
         Ok((new_ast, new_bind))
     }

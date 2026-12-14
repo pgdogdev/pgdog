@@ -97,8 +97,14 @@ impl<'a> SubqueryMulti<'a> {
                 .uncast();
         }
 
-        let unnest_select =
-            Self::new_select_with_unnest(new_bind, mem, Node::None, data_rows, row_description);
+        let unnest_select = Self::new_select_with_unnest(
+            new_bind,
+            mem,
+            Node::None,
+            data_rows,
+            row_description,
+            &[],
+        );
 
         let mut rewritten_sublink = mem.make_unique(sublink);
         rewritten_sublink

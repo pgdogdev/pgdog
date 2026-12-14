@@ -18,16 +18,16 @@ pub(crate) enum Protocol {
     Extended,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub(crate) struct Field {
-    name: String,
+    pub(crate) name: String,
     type_oid: u32,
     type_size: i16,
     type_modifier: i32,
 }
 
 /// Backend message to be compared with only parts we expect to match between Postgres and PgDog.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub(crate) enum WireMessage {
     RowDescription(Vec<Field>),
     DataRow(Vec<Option<String>>),
