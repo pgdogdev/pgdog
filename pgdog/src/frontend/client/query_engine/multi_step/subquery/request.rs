@@ -3,6 +3,7 @@
 use pg_raw_parse::deparse;
 
 use crate::{
+    config::config,
     frontend::{
         ClientRequest,
         client::query_engine::{
@@ -15,7 +16,6 @@ use crate::{
         },
     },
     net::{Bind, DataRow, Describe, Parse, ProtocolMessage, Query, RowDescription},
-    state::State,
 };
 
 impl<'a> SubqueryMulti<'a> {
@@ -59,14 +59,14 @@ impl<'a> SubqueryMulti<'a> {
 
                     engine.backend.set_binds(&client_request);
 
+                    let cross_shard_fetch = config().config.cross_shard_fetch.clone();
+
                     Ok(Some(
                         multi_step::fetch_rows(
                             &mut engine.backend,
                             &client_request,
-                            Some(multi_step::SUBQUERY_FETCH_SIZE_LIMIT),
-                            multi_step::subquery_fetch_timeout(
-                                context.timeouts.query_timeout(&State::Active),
-                            ),
+                            Some(cross_shard_fetch.size_limit),
+                            Some(cross_shard_fetch.timeout()),
                         )
                         .await?,
                     ))

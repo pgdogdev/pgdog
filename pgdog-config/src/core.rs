@@ -11,9 +11,10 @@ use tracing::{error, info, warn};
 use crate::sharding::ShardedSchema;
 use crate::util::random_string;
 use crate::{
-    EnumeratedDatabase, LoadBalancer, LsnFallback, Memory, OmnishardedTable, PassthroughAuth,
-    PreparedStatementsLevel, QueryParser, QueryParserLevel, ReadWriteSplit, RewriteMode, Role,
-    ShardedMappingKey, ShardedTableConfig, SystemCatalogsBehavior, system_catalogs,
+    CrossShardFetch, EnumeratedDatabase, LoadBalancer, LsnFallback, Memory, OmnishardedTable,
+    PassthroughAuth, PreparedStatementsLevel, QueryParser, QueryParserLevel, ReadWriteSplit,
+    RewriteMode, Role, ShardedMappingKey, ShardedTableConfig, SystemCatalogsBehavior,
+    system_catalogs,
 };
 
 use super::database::Database;
@@ -407,6 +408,10 @@ pub struct Config {
     /// <https://docs.pgdog.dev/configuration/pgdog.toml/memory/>
     #[serde(default)]
     pub memory: Memory,
+
+    /// Limits for the the amount of rows/data that PgDog fetches from the shards for cross-shard subqueries, CTEs and JOINs.
+    #[serde(default)]
+    pub cross_shard_fetch: CrossShardFetch,
 
     /// OpenTelemetry push exporter settings.
     ///

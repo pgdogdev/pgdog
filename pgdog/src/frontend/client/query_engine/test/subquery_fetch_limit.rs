@@ -5,7 +5,6 @@ use pgdog_config::RewriteMode;
 use crate::{
     backend::databases::reload_from_existing,
     config::{config, load_test_sharded, set},
-    frontend::client::query_engine::multi_step::SUBQUERY_FETCH_SIZE_LIMIT,
     net::ErrorResponse,
     util::human_bytes,
 };
@@ -33,6 +32,7 @@ async fn test_subquery_fetch_size_limit() {
     let mut config = config().deref().clone();
     config.config.rewrite.enabled = true;
     config.config.rewrite.subqueries = RewriteMode::Rewrite;
+    let size_limit = config.config.cross_shard_fetch.size_limit;
     set(config).unwrap();
     reload_from_existing().unwrap();
 
@@ -56,7 +56,7 @@ async fn test_subquery_fetch_size_limit() {
 
     let expected_message = format!(
         "rows fetched for cross-shard subquery, CTE or JOIN are too large (more than {})",
-        human_bytes(SUBQUERY_FETCH_SIZE_LIMIT)
+        human_bytes(size_limit)
     );
 
     // Outside a transaction, the client gets the error and can run the next statement

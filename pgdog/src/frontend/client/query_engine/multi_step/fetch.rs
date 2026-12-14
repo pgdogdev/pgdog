@@ -9,29 +9,9 @@ use crate::{
 
 use std::time::Duration;
 
-use pgdog_config::MAX_DURATION;
-
 use super::{Error, error::SubqueryError};
 use tokio::time::Instant;
 use tracing::error;
-
-// When we fetch rows for a subquery, we keep them in-memory until sending them to the shards in a Bind message.
-// This will preemptively error at 100 MB to ensure that we don't run out of memory
-// Also worth noting that Postgres will throw an error if we send a Bind message over 1GB in size.
-// TODO(jkaczman): we could make this configurable (to an extent)
-pub(crate) const SUBQUERY_FETCH_SIZE_LIMIT: usize = 100 * 1024 * 1024;
-
-// The shards can take minutes before they send the first row in response to a subquery (e.g., when needing to scan a large table)
-// Size limit above is only helpful when we're actually being sent rows. What about before then when the db is processing?
-// To also cover that, we return an error after 30 seconds, as otherwise, the statement could run for an excessively large time, surprising the user.
-// TODO(jkaczman): make 30-second default configurable separately from query_timeout
-pub(crate) const SUBQUERY_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Returns SUBQUERY_FETCH_TIMEOUT if the user didn't set `[general] query_timeout` in pgdog.toml
-/// If the user set it (e.g., to 5 minutes), we return None (query_timeout then stops the statement, including the fetch)
-pub(crate) fn subquery_fetch_timeout(general_query_timeout: Duration) -> Option<Duration> {
-    (general_query_timeout >= MAX_DURATION).then_some(SUBQUERY_FETCH_TIMEOUT)
-}
 
 /// Send `request` and return its rows and [`RowDescription`].
 ///
@@ -129,10 +109,6 @@ mod test {
         util::{human_bytes, time::human_duration},
     };
 
-    use pgdog_config::General;
-
-    use crate::{frontend::client::timeouts::Timeouts, state::State};
-
     use super::*;
 
     fn request(sql: &str) -> ClientRequest {
@@ -221,24 +197,5 @@ mod test {
         .unwrap();
 
         assert_eq!(rows.len(), 1);
-    }
-
-    #[test]
-    fn test_subquery_fetch_timeout() {
-        // query_timeout isn't set by default
-        let general = General::default();
-        let query_timeout = Timeouts::from_config(&general).query_timeout(&State::Active);
-        assert_eq!(
-            subquery_fetch_timeout(query_timeout),
-            Some(SUBQUERY_FETCH_TIMEOUT)
-        );
-
-        // With query_timeout set (5 minutes here), query_timeout stops the fetch
-        let general = General {
-            query_timeout: 5 * 60 * 1000,
-            ..General::default()
-        };
-        let query_timeout = Timeouts::from_config(&general).query_timeout(&State::Active);
-        assert_eq!(subquery_fetch_timeout(query_timeout), None);
     }
 }
