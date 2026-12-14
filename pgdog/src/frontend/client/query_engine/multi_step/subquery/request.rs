@@ -3,6 +3,7 @@
 use pg_raw_parse::deparse;
 
 use crate::{
+    config::config,
     frontend::{
         ClientRequest,
         client::query_engine::{
@@ -58,8 +59,16 @@ impl<'a> SubqueryMulti<'a> {
 
                     engine.backend.set_binds(&client_request);
 
+                    let cross_shard_fetch = config().config.cross_shard_fetch.clone();
+
                     Ok(Some(
-                        multi_step::fetch_rows(&mut engine.backend, &client_request).await?,
+                        multi_step::fetch_rows(
+                            &mut engine.backend,
+                            &client_request,
+                            Some(cross_shard_fetch.size_limit),
+                            Some(cross_shard_fetch.timeout()),
+                        )
+                        .await?,
                     ))
                 }
 

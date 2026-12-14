@@ -1,6 +1,7 @@
 // Submodules
 pub mod auth;
 pub mod core;
+pub mod cross_shard_fetch;
 pub mod data_types;
 pub mod database;
 pub mod error;
@@ -30,6 +31,7 @@ pub mod vault;
 
 pub use auth::{AuthType, PassthroughAuth};
 pub use core::{Config, ConfigAndUsers};
+pub use cross_shard_fetch::CrossShardFetch;
 pub use data_types::*;
 pub use database::{
     Database, EnumeratedDatabase, LoadBalancingStrategy, ReadWriteSplit, ReadWriteStrategy, Role,

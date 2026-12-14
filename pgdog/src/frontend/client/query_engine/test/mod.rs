@@ -57,6 +57,7 @@ mod set_schema_sharding;
 mod sharded;
 mod sharded_prepared;
 mod spliced;
+mod subquery_fetch_limit;
 mod temp_table;
 mod test_omnisharded;
 mod transaction_state;
