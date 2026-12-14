@@ -291,3 +291,34 @@ async fn test_discard_all_reapplies_startup_parameters_to_the_server() {
         "the startup value should be re-applied to the server after the reset"
     );
 }
+
+#[tokio::test]
+async fn test_discard_all_drops_temp_tables() {
+    load_single_connection_test_pool();
+    let mut client = TestClient::new(Parameters::default()).await;
+
+    run_simple(&mut client, "CREATE TEMP TABLE t_discard_all (x int)").await;
+    run_simple(&mut client, "INSERT INTO t_discard_all VALUES (42)").await;
+    assert!(client.backend_locked());
+    let pinned_backend_pid = client.backend_pid().await;
+
+    run_simple(&mut client, "DISCARD ALL").await;
+    assert!(
+        !client.backend_locked(),
+        "DISCARD ALL should release the pin held by the temp table"
+    );
+    assert!(!client.backend_connected());
+
+    assert_eq!(
+        client.backend_pid().await,
+        pinned_backend_pid,
+        "single connection test pool should reuse the same backend"
+    );
+
+    client
+        .send_simple(Query::new("SELECT x FROM t_discard_all"))
+        .await;
+    let err = expect_message!(client.read().await, ErrorResponse);
+    assert_eq!(err.code, "42P01");
+    expect_message!(client.read().await, ReadyForQuery);
+}
