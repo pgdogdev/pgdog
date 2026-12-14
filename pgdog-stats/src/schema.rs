@@ -96,6 +96,7 @@ pub struct Relation {
     pub parent_table_schema: Option<String>,
     /// Name of the parent (partitioned) table, if this is a partition.
     pub parent_table_name: Option<String>,
+    pub has_child_tables: bool,
     /// Columns indexed by name, ordered by ordinal position.
     pub columns: IndexMap<String, Column>,
 }
@@ -112,6 +113,7 @@ impl Hash for Relation {
         self.oid.hash(state);
         self.parent_table_schema.hash(state);
         self.parent_table_name.hash(state);
+        self.has_child_tables.hash(state);
         for (key, value) in &self.columns {
             key.hash(state);
             value.hash(state);
