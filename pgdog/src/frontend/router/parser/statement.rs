@@ -269,6 +269,7 @@ impl<'a> SearchResult<'a> {
 
 /// Context for looking up table columns from the database schema.
 /// Used for INSERT statements without explicit column lists.
+#[derive(Clone, Copy)]
 pub(crate) struct SchemaLookupContext<'a> {
     /// The loaded database schema.
     pub(crate) db_schema: &'a Schema,
@@ -1089,6 +1090,11 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
                 }
             }
 
+            Node::BoolExpr(expr) if expr.boolop == BoolExprType::OR_EXPR => {
+                self.search_or_clause_for_single_shard_with_all_info(node)?;
+                Recurse::no()
+            }
+
             Node::BoolExpr(expr) => {
                 // Only AND expressions can determine a shard.
                 // OR expressions could route to multiple shards.
@@ -1102,6 +1108,170 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             Some(r) => ControlFlow::Break(r),
             None => ControlFlow::Continue(()),
         }
+    }
+
+    fn search_or_clause_for_single_shard_with_all_info(
+        &mut self,
+        or_expr: Node<'a>,
+    ) -> ControlFlow<Result<Shard, Error>> {
+        let is_read_only_select: bool = !self.mutates()
+            && matches!(self.stmt, Node::SelectStmt(select) if select.into_clause().is_none());
+
+        if self.ignore_subqueries || !is_read_only_select {
+            return ControlFlow::Continue(());
+        }
+
+        let Some(schema_lookup) = self.schema_lookup else {
+            return ControlFlow::Continue(());
+        };
+
+        let subqueries_in_or_clause: Vec<Node<'_>> = {
+            let mut subqueries_in_or_clause = Vec::new();
+            walk::walk_manual::<()>(or_expr, |node| match node {
+                Node::SelectStmt(_) => {
+                    subqueries_in_or_clause.push(node);
+                    Recurse::no()
+                }
+                _ => Recurse::yes(),
+            });
+            subqueries_in_or_clause
+        };
+
+        if subqueries_in_or_clause.is_empty() {
+            return ControlFlow::Continue(());
+        }
+
+        let subqueries_that_select_from_sharded_tables: Vec<Node<'_>> = {
+            let mut subqueries_that_select_from_sharded_tables: Vec<Node<'_>> = Vec::new();
+            let mut amount_of_sharded_tables_in_subqueries: usize = 0;
+
+            for subquery in subqueries_in_or_clause {
+                let Some(amount_of_sharded_tables_in_subquery) =
+                    Self::count_sharded_tables_if_the_rest_are_omnisharded(
+                        self.schema,
+                        schema_lookup,
+                        &self.tables_in_select_and_nested_selects(subquery),
+                    )
+                else {
+                    return ControlFlow::Continue(());
+                };
+
+                if amount_of_sharded_tables_in_subquery == 0 {
+                    continue;
+                }
+
+                let do_subqueries_only_select_omni_tables: bool =
+                    Self::count_sharded_tables_if_the_rest_are_omnisharded(
+                        self.schema,
+                        schema_lookup,
+                        &self.tables_in_nested_selects_only(subquery),
+                    ) == Some(0);
+
+                if !do_subqueries_only_select_omni_tables {
+                    return ControlFlow::Continue(());
+                }
+
+                amount_of_sharded_tables_in_subqueries += amount_of_sharded_tables_in_subquery;
+                subqueries_that_select_from_sharded_tables.push(subquery);
+            }
+
+            let is_every_sharded_table_selected_in_subqueries: bool =
+                Self::count_sharded_tables_if_the_rest_are_omnisharded(
+                    self.schema,
+                    schema_lookup,
+                    self.tables(),
+                ) == Some(amount_of_sharded_tables_in_subqueries);
+
+            if !is_every_sharded_table_selected_in_subqueries {
+                return ControlFlow::Continue(());
+            }
+
+            subqueries_that_select_from_sharded_tables
+        };
+
+        let explain_entries_before_subquery_searches: Option<usize> =
+            self.explain.as_ref().map(Vec::len);
+
+        let shard_corresponding_to_each_subquery: Vec<Option<usize>> =
+            subqueries_that_select_from_sharded_tables
+                .into_iter()
+                .map(|subquery| match self.search_stmt(subquery) {
+                    ControlFlow::Break(Ok(Shard::Direct(shard))) => Some(shard),
+                    ControlFlow::Break(Ok(Shard::All | Shard::Multi(_)) | Err(_))
+                    | ControlFlow::Continue(()) => None,
+                })
+                .collect::<Vec<_>>();
+
+        let shard_shared_by_all_subqueries: Option<usize> = shard_corresponding_to_each_subquery
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|shards| shards.into_iter().all_equal_value().ok());
+
+        match shard_shared_by_all_subqueries {
+            Some(shard) => ControlFlow::Break(Ok(Shard::Direct(shard))),
+            None => {
+                if let (Some(explain), Some(explain_entries_before_subquery_searches)) = (
+                    self.explain.as_mut(),
+                    explain_entries_before_subquery_searches,
+                ) {
+                    explain.truncate(explain_entries_before_subquery_searches);
+                }
+
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    fn tables_in_select_and_nested_selects(&self, node: Node<'a>) -> Vec<Table<'a>> {
+        let mut walk = Walk::default();
+        self.walk_stmt(node, &mut walk);
+        walk.tables
+    }
+
+    fn tables_in_nested_selects_only(&self, select: Node<'a>) -> Vec<Table<'a>> {
+        let Node::SelectStmt(outer_select) = select else {
+            return Vec::new();
+        };
+        let mut tables = Vec::new();
+        walk::walk_manual::<()>(select, |node| match node {
+            Node::SelectStmt(nested_select) if !ptr::eq(nested_select, outer_select) => {
+                tables.extend(self.tables_in_select_and_nested_selects(node));
+                Recurse::no()
+            }
+            _ => Recurse::yes(),
+        });
+        tables
+    }
+
+    fn count_sharded_tables_if_the_rest_are_omnisharded(
+        schema: &ShardingSchema,
+        schema_lookup: SchemaLookupContext<'_>,
+        tables: &[Table<'_>],
+    ) -> Option<usize> {
+        let SchemaLookupContext {
+            db_schema,
+            user,
+            search_path,
+        } = schema_lookup;
+
+        tables.iter().try_fold(0, |count_of_sharded_tables, table| {
+            let is_sharded = schema
+                .tables
+                .is_table_sharded(*table, db_schema, user, search_path);
+
+            let is_omnisharded = schema.tables.omnishards().contains_key(table.name)
+                || db_schema.is_ordinary_table_without_parent_or_child_tables(
+                    *table,
+                    user,
+                    search_path,
+                );
+
+            if !is_sharded && !is_omnisharded {
+                return None;
+            }
+
+            Some(count_of_sharded_tables + usize::from(is_sharded))
+        })
     }
 
     /// Use a WHERE value on an omnisharded table to constrain a joined
@@ -3535,6 +3705,99 @@ mod test {
         assert_eq!(
             run_test_with_fetched_rows(&table_with_the_same_name_in_a_subquery, &["sharded"]),
             run_test("SELECT * FROM sharded WHERE sharded.id = 5", None).unwrap()
+        );
+    }
+
+    /// Example query:
+    ///   SELECT id FROM teams
+    ///   WHERE id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7)
+    ///      OR id IN (SELECT team_id FROM invites WHERE invitee_tenant = 1 AND invitee_id = 7)
+    /// tables:
+    /// - teams and invites are omnisharded (no tenant_id column)
+    /// - members is sharded by tenant_id, which is NOT explicitly only on the members table (database-wide sharded on col tenant_id)
+    ///
+    /// We look for tenant_id in the loaded schema to find the sharded tables.
+    /// We know that the shard corresponding to tenant 1 has all qualifying members rows required for this query plus all rows of teams and invites (as they're omnisharded).
+    /// Therefore, we expect the query to go to the shard corresponding to tenant 1 only as it has everything needed for the query.
+    #[test]
+    fn test_or_with_both_sharded_and_omnisharded_subqueries_found_by_column_go_to_single_shard() {
+        let sharding_schema = ShardingSchema {
+            shards: 3,
+            tables: ShardedTables::new(
+                vec![ShardedTable {
+                    column: "tenant_id".into(),
+                    ..Default::default()
+                }],
+                vec![],
+                false,
+                SystemCatalogsBehavior::default(),
+            ),
+            ..Default::default()
+        };
+
+        let table = |name: &str, column_names: &[&str]| -> ((String, String), Relation) {
+            let columns = column_names
+                .iter()
+                // (adds position idx to each)
+                .zip(1..)
+                .map(|(column_name, ordinal_position)| {
+                    (
+                        column_name.to_string(),
+                        SchemaColumn {
+                            table_name: name.into(),
+                            column_name: column_name.to_string(),
+                            ordinal_position,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                })
+                .collect();
+            (
+                ("public".into(), name.into()),
+                Relation::test_table("public", name, columns),
+            )
+        };
+
+        let db_schema = Schema::from_parts(
+            vec!["public".into()],
+            HashMap::from([
+                table("teams", &["id", "name"]),
+                table(
+                    "invites",
+                    &["id", "team_id", "invitee_tenant", "invitee_id"],
+                ),
+                table("members", &["tenant_id", "id", "team_id", "user_id"]),
+            ]),
+        );
+
+        let shard = |stmt: &str| {
+            let raw = pg_raw_parse::parse(stmt).unwrap();
+            let stmt = raw.stmts().next().unwrap();
+            StatementParser::new(stmt, None, &sharding_schema)
+                .with_schema_lookup(SchemaLookupContext {
+                    db_schema: &db_schema,
+                    user: "test",
+                    search_path: None,
+                })
+                .shard()
+                .unwrap()
+        };
+
+        let shard_corresponding_to_tenant_1 = shard("SELECT * FROM members WHERE tenant_id = 1");
+        assert!(matches!(
+            shard_corresponding_to_tenant_1,
+            Some(Shard::Direct(_))
+        ));
+
+        assert_eq!(
+            shard(
+                "SELECT id FROM teams
+                 WHERE id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7)
+                    OR id IN (SELECT team_id FROM invites WHERE invitee_tenant = 1 AND invitee_id = 7)
+                 ORDER BY id"
+            ),
+            shard_corresponding_to_tenant_1
         );
     }
 }
