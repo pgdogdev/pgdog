@@ -27,7 +27,7 @@ pub(crate) use pgdog_config::LoadBalancer as LoadBalancerConfig;
 use pgdog_config::LookupResult;
 pub(crate) use pgdog_config::auth::AuthType;
 pub(crate) use pgdog_config::{
-    LoadBalancingStrategy, LsnFallback, ReadWriteSplit, ReadWriteStrategy, ServerTls,
+    LabelFallback, LoadBalancingStrategy, LsnFallback, ReadWriteSplit, ReadWriteStrategy, ServerTls,
 };
 pub(crate) use pooling::{ConnectionRecovery, PoolerMode, PreparedStatementsLevel};
 pub(crate) use rewrite::RewriteMode;

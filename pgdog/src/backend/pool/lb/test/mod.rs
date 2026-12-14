@@ -523,6 +523,7 @@ async fn test_lsn_wait() {
         .select(&request)
         .await
         .expect("replica caught up")
+        .candidates
         .iter()
         .map(|target| target.pool.id())
         .collect();
