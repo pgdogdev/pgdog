@@ -272,10 +272,22 @@ impl MultiShard {
                 // Helpers remain in the internal row through aggregation and
                 // sorting, then are removed before client-visible operations.
                 let plan = self.route.projection_rewrite_plan.as_deref();
-                if let Err(err) = self
-                    .buffer
-                    .aggregate(self.route.aggregate(), &self.decoder, plan)
-                {
+                // The client gets the first LIMIT + OFFSET groups, unless HAVING,
+                // DISTINCT ON or DISTINCT remove groups after they're sorted.
+                let drops_groups = plan
+                    .is_some_and(|plan| plan.having.is_some() || plan.distinct_on.is_some())
+                    || matches!(self.route.distinct(), Some(DistinctBy::Row));
+                let limit = self.route.limit();
+                let first = limit
+                    .limit
+                    .filter(|_| !drops_groups)
+                    .map(|count| count.saturating_add(limit.offset.unwrap_or(0)));
+                if let Err(err) = self.buffer.aggregate(
+                    self.route.aggregate(),
+                    &self.decoder,
+                    plan,
+                    first.map(|count| (count, self.route.order_by())),
+                ) {
                     self.buffer.clear();
                     return Err(err.into());
                 }
