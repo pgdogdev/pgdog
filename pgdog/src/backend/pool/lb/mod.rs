@@ -60,7 +60,7 @@ fn has_unbanned_replica(candidates: &[&Target]) -> bool {
 /// Decide if the primary stays in `candidates` for a read.
 ///
 #[doc = include_str!("primary_reads.md")]
-fn primary_reads(rw_split: ReadWriteSplit, read_only: bool, state: &LbState<'_>) -> bool {
+fn primary_reads(rw_split: ReadWriteSplit, read_only: bool, state: &LbRequestState<'_>) -> bool {
     use ReadWriteSplit::*;
 
     let candidates = &state.candidates;
@@ -179,7 +179,7 @@ impl Target {
 
 /// State for processing a single request.
 #[derive(Debug, Default)]
-struct LbState<'a> {
+struct LbRequestState<'a> {
     candidates: Targets<'a>,
     strict_lsn: bool,
     label_matched: bool,
@@ -476,7 +476,7 @@ impl LoadBalancer {
     fn select_by_label(
         &self,
         request: &LbRequest<'_>,
-        state: &mut LbState<'_>,
+        state: &mut LbRequestState<'_>,
     ) -> Result<(), Error> {
         let candidates = &mut state.candidates;
 
@@ -502,14 +502,14 @@ impl LoadBalancer {
     }
 
     /// Choose the read candidates for a request, before ban checks and strategy ordering.
-    async fn select(&self, request: &LbRequest<'_>) -> Result<LbState<'_>, Error> {
+    async fn select(&self, request: &LbRequest<'_>) -> Result<LbRequestState<'_>, Error> {
         let candidates: Targets = self
             .targets
             .iter()
             .filter(|target| !target.pool.config().resharding_only) // Don't let reads on resharding-only replicas.
             .collect();
 
-        let mut state = LbState {
+        let mut state = LbRequestState {
             candidates,
             ..Default::default()
         };
