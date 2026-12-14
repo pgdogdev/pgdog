@@ -12,7 +12,7 @@ if ! command -v apt-get >/dev/null 2>&1 || ! command -v dpkg >/dev/null 2>&1; th
 fi
 
 NEXTEST_VERSION="${NEXTEST_VERSION:-0.9.78}"
-LLVM_COV_VERSION="${LLVM_COV_VERSION:-0.6.10}"
+LLVM_COV_VERSION="${LLVM_COV_VERSION:-0.9.4}"
 CMAKE_VERSION="${CMAKE_VERSION:-3.31.6}"
 
 ARCH="$(uname -m)"
