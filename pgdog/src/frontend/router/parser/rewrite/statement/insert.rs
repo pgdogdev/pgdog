@@ -21,11 +21,14 @@ pub(crate) enum Subquery {
     FromClause,
 
     /// SELECT / UPDATE / DELETE with a subquery in a WHERE clause.
-    WhereClause,
+    /// It's possible that the WHERE clause can have multiple subqueries, e.g.,
+    /// WHERE id IN (SELECT user_id FROM orders) AND state IN (SELECT state FROM states),
+    /// `location` (derived from `SubLink::location`) here is used to figure out which `SubLink` we're to refer to for this specific WHERE clause
+    WhereClause { location: i32 },
 
     /// Select subquery within an INSERT statement with a SELECT FROM
     /// e.g., INSERT INTO .. SELECT FROM generate_series(..)
-    InsertSelect,
+    InsertSelect { pk_cols_to_inject: Vec<String> },
 
     /// CTE present in query
     /// e.g., <EXAMPLE>
@@ -33,7 +36,39 @@ pub(crate) enum Subquery {
     Cte(String),
 
     /// CTE present in WHERE clause
-    WhereClauseCte(String),
+    WhereClauseCte(CteInWhere),
+
+    /// SELECT with JOIN(s) of two sharded tables where we fetch the rows of the table after JOIN from all shards first
+    /// e.g., in SELECT .. FROM users x JOIN orders y ON x.status = y.status, we fetch orders y, then send the statement to all shards with the fetched rows in place of orders y
+    JoinFrom(JoinFetch),
+}
+
+/// Refers to a CTE inside some subquery in some WHERE clause,
+/// e.g., if we consider the example
+///
+/// WHERE id IN (WITH c AS (SELECT id FROM users) SELECT id FROM c)
+///
+/// `alias` here would be 'c'
+#[derive(Debug, Clone)]
+pub(crate) struct CteInWhere {
+    /// `SubLink::location` of the subquery that contains the CTE (it's possible that the WHERE clause can have multiple subqueries)
+    pub(crate) location: i32,
+    pub(crate) alias: String,
+}
+
+/// The table after JOIN that we fetch from all shards first
+/// E.g., for SELECT * FROM users x JOIN orders y ON x.status = y.status, we fetch orders y with SELECT * FROM orders y
+#[derive(Debug, Clone)]
+pub(crate) struct JoinFetch {
+    /// The position where the table starts in the SQL of the statement, e.g., 27 for orders in the example above
+    /// We find orders y in the AST with this position to build SELECT * FROM orders y and to put the fetched rows in place of orders y
+    pub(crate) location: i32,
+    /// The alias of the table (y in the example above), or the name of the table if the table doesn't have an alias
+    /// When we rewrite the statement, we use this name as the alias of the fetched rows
+    pub(crate) name: String,
+    /// Columns that the statement references from the table, e.g., [status] for SELECT x.id FROM users x JOIN orders y ON x.status = y.status
+    /// We only fetch these columns (unless None, in which case, we fetch all columns)
+    pub(crate) columns: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]

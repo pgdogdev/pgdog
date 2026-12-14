@@ -1,6 +1,11 @@
 use thiserror::Error;
 
-use crate::net::ErrorResponse;
+use std::time::Duration;
+
+use crate::{
+    net::ErrorResponse,
+    util::{human_bytes, time::human_duration},
+};
 
 #[derive(Debug, Error)]
 pub(crate) enum Error {
@@ -33,12 +38,27 @@ pub(crate) enum Error {
 
     #[error("sql parser: {0}")]
     SqlParser(#[from] pg_raw_parse::error::Error),
+
+    #[error("unique id: {0}")]
+    UniqueId(#[from] crate::unique_id::Error),
 }
 
 #[derive(Debug, Error)]
 pub(crate) enum SubqueryError {
     #[error("subquery is returning a column with an unsupported data type")]
     SubqueryReturningUnsupportedColumn,
+
+    #[error(
+        "rows fetched for cross-shard subquery, CTE or JOIN are too large (more than {})",
+        human_bytes(*.limit)
+    )]
+    FetchTooLarge { limit: usize },
+
+    #[error(
+        "rows fetched for cross-shard subquery, CTE or JOIN took too long (more than {})",
+        human_duration(*.timeout)
+    )]
+    FetchTooSlow { timeout: Duration },
 }
 
 #[derive(Debug, Error)]

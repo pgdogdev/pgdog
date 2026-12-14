@@ -84,6 +84,8 @@ pub(crate) struct StatementRewrite<'a> {
     timezone: Option<&'a ParameterValue>,
     /// Statement, and transaction DateTime<Utc> relevant to the current Query (if not being cached)
     query_timestamps: QueryTimestamps,
+    /// `ClientRequest::aliases_of_fetched_rows`
+    aliases_of_fetched_rows: &'a [String],
 }
 
 impl<'a> StatementRewrite<'a> {
@@ -103,7 +105,16 @@ impl<'a> StatementRewrite<'a> {
             search_path: ctx.search_path,
             timezone: ctx.timezone,
             query_timestamps: ctx.query_timestamps,
+            aliases_of_fetched_rows: &[],
         }
+    }
+
+    pub(crate) fn with_aliases_of_fetched_rows(
+        mut self,
+        aliases_of_fetched_rows: &'a [String],
+    ) -> Self {
+        self.aliases_of_fetched_rows = aliases_of_fetched_rows;
+        self
     }
 
     /// Maybe rewrite the statement and produce a rewrite plan
@@ -141,16 +152,23 @@ impl<'a> StatementRewrite<'a> {
         }
         plan.bind_params = BindParams::Original { param_count };
 
+        // INVARIANT: This is done **BEFORE** inject_auto_id to allow inject_auto_id to know if we're going to be
+        // re-writing a subquery. If we are, then special behavior is done in inject_auto_id.
+        // If this is moved to be after inject_auto_id, it will break.
+        if config().config.rewrite.subqueries == RewriteMode::Rewrite {
+            plan.subqueries = self.plan_subquery(stmt.stmt())?;
+        }
+
         // Inject pgdog.unique_id() for missing BIGINT primary keys.
         // This must run BEFORE the unique_id rewriter so the injected
         // function calls get processed.
         match stmt.stmt_mut() {
             NodeMut::InsertStmt(insert) => {
-                self.inject_auto_id(insert, mem)?;
+                self.inject_auto_id(insert, mem, &mut plan)?;
             }
             NodeMut::PrepareStmt(mut prepare) => {
                 if let NodeMut::InsertStmt(insert) = prepare.query_mut() {
-                    self.inject_auto_id(insert, mem)?;
+                    self.inject_auto_id(insert, mem, &mut plan)?;
                 }
             }
             _ => {}
@@ -233,11 +251,6 @@ impl<'a> StatementRewrite<'a> {
 
         if let Node::InsertStmt(insert) = stmt.stmt() {
             self.split_insert(insert, &mut plan)?;
-        }
-
-        // Handle planning subqueries
-        if config().config.rewrite.subqueries == RewriteMode::Rewrite {
-            plan.subqueries = self.plan_subquery(stmt.stmt())?;
         }
 
         if let Node::UpdateStmt(stmt) = stmt.stmt() {

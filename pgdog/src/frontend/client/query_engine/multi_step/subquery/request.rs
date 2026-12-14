@@ -1,8 +1,9 @@
 //! Sending and receiving logic for subqueries
 
-use pg_raw_parse::{Node, deparse};
+use pg_raw_parse::deparse;
 
 use crate::{
+    config::config,
     frontend::{
         ClientRequest,
         client::query_engine::{
@@ -23,13 +24,19 @@ impl<'a> SubqueryMulti<'a> {
     pub(crate) async fn send_query_string(
         &mut self,
         engine: &mut QueryEngine,
-        query_ast: Node<'_>,
         query_string: String,
         context: &mut QueryEngineContext<'_>,
         is_subquery: bool,
+        aliases_of_fetched_rows: Vec<String>,
     ) -> Result<Option<(Vec<DataRow>, Option<RowDescription>)>, Error> {
         let mut client_request: ClientRequest = self
-            .form_client_request(engine, query_string, context, is_subquery)
+            .form_client_request(
+                engine,
+                query_string,
+                context,
+                is_subquery,
+                aliases_of_fetched_rows,
+            )
             .await?;
 
         multi_step::update::route(engine, &mut client_request, context)?;
@@ -52,8 +59,16 @@ impl<'a> SubqueryMulti<'a> {
 
                     engine.backend.set_binds(&client_request);
 
+                    let cross_shard_fetch = config().config.cross_shard_fetch.clone();
+
                     Ok(Some(
-                        multi_step::fetch_rows(&mut engine.backend, &client_request).await?,
+                        multi_step::fetch_rows(
+                            &mut engine.backend,
+                            &client_request,
+                            Some(cross_shard_fetch.size_limit),
+                            Some(cross_shard_fetch.timeout()),
+                        )
+                        .await?,
                     ))
                 }
 
@@ -64,14 +79,20 @@ impl<'a> SubqueryMulti<'a> {
                     //
                     // Then, we send the re-written subquery here, and return the relevant DataRows / RD
 
-                    let (new_ast, new_bind) = {
+                    let (new_ast, new_bind, aliases_of_fetched_rows) = {
                         let mut subquery_multi =
-                            SubqueryMulti::new_sub_engine(self, query_ast, subqueries);
+                            SubqueryMulti::new_sub_engine(self, subqueries, &client_request);
 
-                        Box::pin(
+                        let (new_ast, new_bind) = Box::pin(
                             subquery_multi.evaluate_and_rewrite_outer_statement(engine, context),
                         )
-                        .await?
+                        .await?;
+
+                        (
+                            new_ast,
+                            new_bind,
+                            subquery_multi.aliases_of_fetched_rows_after_rewrite,
+                        )
                     };
 
                     self.current_level_bind = new_bind;
@@ -80,10 +101,10 @@ impl<'a> SubqueryMulti<'a> {
 
                     Box::pin(self.send_query_string(
                         engine,
-                        new_ast.stmt(),
                         rewritten_subquery_sql,
                         context,
                         true,
+                        aliases_of_fetched_rows,
                     ))
                     .await
                 }
@@ -116,7 +137,10 @@ impl<'a> SubqueryMulti<'a> {
             // hand-rolling it into the SQL.
             //
             // So, this just drops all Parse/Binds that we come across, as we know we're handling subqueries.
-            context.drop_extended_parse_and_bind = !self.is_extended_protocol;
+            //
+            // Why `|=` instead of `=`?
+            // Because for JOINs next to subqueries in WHERE, we'll rewrite the statement twice
+            context.drop_extended_parse_and_bind |= !self.is_extended_protocol;
 
             // TODO(jkaczman): We rely on INSERT split for insert statements.
             // If a user has that rewrite disabled, but subqueries
@@ -137,6 +161,7 @@ impl<'a> SubqueryMulti<'a> {
         mut query_string: String,
         context: &mut QueryEngineContext<'_>,
         is_subquery: bool,
+        aliases_of_fetched_rows: Vec<String>,
     ) -> Result<ClientRequest, Error> {
         let mut client_request = {
             let mut bind = Bind::default();
@@ -187,7 +212,9 @@ impl<'a> SubqueryMulti<'a> {
 
         let timestamps = context.timestamps();
         let cluster = engine.backend.cluster()?;
-        let ast_ctx = AstContext::from_cluster(cluster, context.params, timestamps);
+
+        let ast_ctx = AstContext::from_cluster(cluster, context.params, timestamps)
+            .with_aliases_of_fetched_rows(&aliases_of_fetched_rows);
 
         let query = crate::frontend::BufferedQuery::Query(Query::new(&query_string));
         let ast = Cache::get().query(&query, &ast_ctx, context.prepared_statements)?;
@@ -195,6 +222,7 @@ impl<'a> SubqueryMulti<'a> {
         client_request.ast = Some(ast.ast);
         client_request.cached = ast.cached;
         client_request.routing_comment = Some(ast.comment);
+        client_request.aliases_of_fetched_rows = aliases_of_fetched_rows;
 
         Ok(client_request)
     }
