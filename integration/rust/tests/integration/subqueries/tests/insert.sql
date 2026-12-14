@@ -273,3 +273,17 @@ INSERT INTO subpackages (user_id) SELECT id FROM subusers WHERE status = 'none'
 -- route insert: 0
 -- verify: SELECT * FROM subposts ORDER BY id
 INSERT INTO subposts (id, account_id, reblog_of_id) SELECT id + 100, $1::bigint, id FROM subposts
+
+-- case
+-- what: INSERT INTO <st1> SELECT $1, .. FROM <st2> (with uncast bind parameters)
+--       This is the statement that Mastodon sends for boosts (Status::SafeReblogInsert)
+--       Postgres is able to infer the type of each parameter based on the associated column that the parameter 'goes into', e.g., $3 is a timestamptz as it fills the shipped_at column which is of the tiemstamptz type.
+--       When the (cross-shard bc of INSERT) SELECT is separately fetched by us, it doesn't know the columns for the INSERT query so we have to lookup those types nd cast them.
+-- $1 = 100
+-- $2 = 2
+-- $3 = 2026-01-01
+-- $4 = 1
+-- route select: 0,1
+-- route insert: 0
+-- verify: SELECT * FROM subpackages ORDER BY id
+INSERT INTO subpackages (id, user_id, order_id, shipped_at) SELECT $1, $2, id, $3 FROM suborders WHERE id = $4

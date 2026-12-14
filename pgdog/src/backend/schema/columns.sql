@@ -8,7 +8,9 @@ SELECT
     c.data_type::text,
     c.ordinal_position::int,
     (pk.column_name IS NOT NULL)::text AS is_primary_key,
-    (c.is_generated = 'ALWAYS')::text AS is_generated
+    (c.is_generated = 'ALWAYS')::text AS is_generated,
+    c.udt_schema::text,
+    c.udt_name::text
 FROM
     information_schema.columns c
 LEFT JOIN (
@@ -45,13 +47,19 @@ SELECT
     pg_catalog.format_type(a.atttypid, a.atttypmod)::text AS data_type,
     a.attnum::int AS ordinal_position,
     'false'::text AS is_primary_key,
-    'false'::text AS is_generated
+    'false'::text AS is_generated,
+    type_namespace.nspname::text AS udt_schema,
+    t.typname::text AS udt_name
 FROM
     pg_catalog.pg_class cls
 JOIN
     pg_catalog.pg_namespace n ON n.oid = cls.relnamespace
 JOIN
     pg_catalog.pg_attribute a ON a.attrelid = cls.oid
+JOIN
+    pg_catalog.pg_type t ON t.oid = a.atttypid
+JOIN
+    pg_catalog.pg_namespace type_namespace ON type_namespace.oid = t.typnamespace
 LEFT JOIN
     pg_catalog.pg_attrdef d ON d.adrelid = cls.oid AND d.adnum = a.attnum
 WHERE
