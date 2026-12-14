@@ -285,8 +285,10 @@ fn client_param_types(client_request: &ClientRequest, bind: &Bind) -> Vec<u32> {
         .data_types_ref()
         .get(2..)
         .unwrap_or_default()
-        .chunks_exact(4)
-        .map(|oid| u32::from_be_bytes([oid[0], oid[1], oid[2], oid[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|oid| u32::from_be_bytes(*oid))
         .collect()
 }
 

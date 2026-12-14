@@ -23,7 +23,7 @@ async fn query_error(client: &mut TestClient, sql: &str) -> ErrorResponse {
     client.send_simple(Query::new(sql)).await;
     let error = client.read_until('Z').await.unwrap_err();
     client.read_until('Z').await.unwrap();
-    error
+    *error
 }
 
 #[tokio::test]

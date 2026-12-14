@@ -50,7 +50,7 @@ async fn mixed_set_more_than_one_query_error() {
         ))
         .await;
     let err = client.read_until('Z').await.unwrap_err();
-    assert_mixed_set_error(err);
+    assert_mixed_set_error(*err);
     assert_eq!(
         expect_message!(client.read().await, ReadyForQuery).status,
         'I'
