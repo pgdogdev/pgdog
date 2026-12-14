@@ -5,8 +5,7 @@ use pgdog_config::RewriteMode;
 use pgdog_postgres_types::{Array, DataType, Datum};
 use smallvec::SmallVec;
 
-use crate::frontend::router::parser::{Cache, Shard, Table};
-use crate::frontend::router::sharding::Tables;
+use crate::frontend::router::parser::{Cache, Column, Shard, Table};
 use crate::frontend::{ClientRequest, PreparedStatements};
 use crate::net::{
     Bind, Parse, ProtocolMessage, Query,
@@ -841,20 +840,10 @@ impl StatementRewrite<'_> {
             return Ok(());
         }
 
-        let tables = Tables::new(self.schema);
         if let Node::SelectStmt(select) = insert.select_stmt()
             && let Some((unnest_range_function, unnest_call)) = find_unnest_call(select)
             && let Some(relation) = insert.relation()
-            && tables
-                .sharded(Table::from(relation))
-                .is_some_and(|sharded_table| sharded_table.insert_sends_key_column(insert))
-
-            // Without a column list, the router reads the columns from the schema, so we only split if the schema has the table (otherwise, the router can't find the keys, and the rows would go to random shards).
-            && (!insert.cols().is_empty()
-                || self
-                    .db_schema
-                    .table(Table::from(relation), self.user, self.search_path)
-                    .is_some())
+            && self.target_columns_include_sharded_column(insert, Table::from(relation))
             && let Some(unnest_insert) =
                 plan_unnest_insert(insert, select, unnest_range_function, unnest_call)?
         {
@@ -897,6 +886,45 @@ impl StatementRewrite<'_> {
         plan.insert_split = Some(InsertSplitPlan::Values(values_splits));
 
         Ok(())
+    }
+
+    fn target_columns_include_sharded_column(
+        &self,
+        insert: &nodes::InsertStmt,
+        table: Table<'_>,
+    ) -> bool {
+        let target_columns: Vec<&str> = {
+            let target_columns_in_the_column_list: Vec<&str> = insert
+                .cols()
+                .into_iter()
+                .filter_map(|column| match column {
+                    Node::ResTarget(target) => target.name(),
+                    _ => None,
+                })
+                .collect();
+
+            if !target_columns_in_the_column_list.is_empty() {
+                target_columns_in_the_column_list
+            } else {
+                self.db_schema
+                    .table(table, self.user, self.search_path)
+                    .map(|relation| relation.column_names().collect())
+                    .unwrap_or_default()
+            }
+        };
+
+        let sharded_column = target_columns.into_iter().find(|column_name| {
+            self.schema
+                .tables()
+                .sharding_key(Column {
+                    name: column_name,
+                    table: Some(table.name),
+                    schema: table.schema,
+                })
+                .is_some()
+        });
+
+        sharded_column.is_some()
     }
 
     /// Build a VALUES list from the tuples of the original statement.
