@@ -68,14 +68,14 @@ impl<'ast> SubqueryMulti<'ast> {
             Subquery::FromClause => {
                 self.handle_from_clause(mem, stmt, row_description, data_rows, new_bind)
             }
-            Subquery::WhereClause => {
-                self.handle_where_clause(mem, stmt, row_description, data_rows, new_bind)
+            Subquery::WhereClause { location } => {
+                self.handle_where_clause(*location, mem, stmt, row_description, data_rows, new_bind)
             }
             Subquery::InsertSelect => {
                 self.handle_insert_select(mem, stmt, row_description, data_rows, new_bind)
             }
-            Subquery::WhereClauseCte(alias) => {
-                self.handle_where_clause_cte(alias, mem, stmt, row_description, data_rows, new_bind)
+            Subquery::WhereClauseCte(cte) => {
+                self.handle_where_clause_cte(cte, mem, stmt, row_description, data_rows, new_bind)
             }
             Subquery::Cte(alias) => {
                 self.handle_with_clause(alias, mem, stmt, row_description, data_rows, new_bind)

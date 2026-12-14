@@ -21,7 +21,10 @@ pub(crate) enum Subquery {
     FromClause,
 
     /// SELECT / UPDATE / DELETE with a subquery in a WHERE clause.
-    WhereClause,
+    /// It's possible that the WHERE clause can have multiple subqueries, e.g.,
+    /// WHERE id IN (SELECT user_id FROM orders) AND state IN (SELECT state FROM states),
+    /// `location` (derived from `SubLink::location`) here is used to figure out which `SubLink` we're to refer to for this specific WHERE clause
+    WhereClause { location: i32 },
 
     /// Select subquery within an INSERT statement with a SELECT FROM
     /// e.g., INSERT INTO .. SELECT FROM generate_series(..)
@@ -33,11 +36,24 @@ pub(crate) enum Subquery {
     Cte(String),
 
     /// CTE present in WHERE clause
-    WhereClauseCte(String),
+    WhereClauseCte(CteInWhere),
 
     /// SELECT with JOIN(s) of two sharded tables where we fetch the rows of the table after JOIN from all shards first
     /// e.g., in SELECT .. FROM users x JOIN orders y ON x.status = y.status, we fetch orders y, then send the statement to all shards with the fetched rows in place of orders y
     JoinFrom(JoinFetch),
+}
+
+/// Refers to a CTE inside some subquery in some WHERE clause,
+/// e.g., if we consider the example
+///
+/// WHERE id IN (WITH c AS (SELECT id FROM users) SELECT id FROM c)
+///
+/// `alias` here would be 'c'
+#[derive(Debug, Clone)]
+pub(crate) struct CteInWhere {
+    /// `SubLink::location` of the subquery that contains the CTE (it's possible that the WHERE clause can have multiple subqueries)
+    pub(crate) location: i32,
+    pub(crate) alias: String,
 }
 
 /// The table after JOIN that we fetch from all shards first
