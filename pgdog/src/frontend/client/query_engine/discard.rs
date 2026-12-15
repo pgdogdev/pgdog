@@ -55,7 +55,14 @@ impl QueryEngine {
                     self.backend
                         .execute("SELECT pg_advisory_unlock_all()")
                         .await?;
+                    // A tracked temp table pins the backend, so this client's
+                    // temp tables can only live on the connected backend.
+                    if !self.temp_tables.is_empty() {
+                        self.backend.execute("DISCARD TEMP").await?;
+                    }
                 }
+                // Not in a transaction (rejected above), so nothing to restore.
+                self.temp_tables.discard(false);
                 self.advisory_locks.clear();
                 context.prepared_statements.close_all();
                 self.backend.unlisten_all();
