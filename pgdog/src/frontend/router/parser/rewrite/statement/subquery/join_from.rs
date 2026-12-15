@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use itertools::Itertools;
 use pg_raw_parse::{
     Node,
-    nodes::{JoinExpr, JoinType, RangeVar},
+    nodes::{A_Expr_Kind, BoolExprType, JoinExpr, JoinType, RangeVar, SelectStmt},
     walk::{self, Recurse},
 };
 
@@ -261,6 +261,178 @@ pub(crate) fn table_at_location(stmt: Node<'_>, location: i32) -> Option<&RangeV
         Node::RangeVar(table) if table.location == location => ControlFlow::Break(table),
         _ => Recurse::yes(),
     })
+}
+
+/// The conditions that we add to the WHERE clause of the intermediate fetch of table after JOIN clause (cross-shard),
+/// allowing us to only fetch rows belonging to that table that the statement actually needs to use
+#[derive(Default)]
+pub(crate) struct ConditionsLimitingFetch<'a> {
+    /// The conditions that strictly compare column of fetched table to some value,
+    /// e.g., y.username <> $2 in .. JOIN users y ON x.status = y.status AND y.username <> $2
+    pub(crate) on_fetched_table: Vec<Node<'a>>,
+    /// JOIN keys for rows in the first table that pass the WHERE clause condition
+    ///
+    /// E.g., for .. FROM users x JOIN users y ON x.status = y.status WHERE x.id = $1,
+    /// we only fetch the rows in table y with y.status IN (SELECT x.status FROM users x WHERE x.id = $1)
+    pub(crate) join_keys_of_first_table: Option<FilteredJoinKeysOfFirstTable<'a>>,
+}
+
+/// JOIN keys for rows belonging to the first table that pass the WHERE condition,
+///
+/// e.g., SELECT x.status FROM users x WHERE x.id = $1 for .. FROM users x JOIN users y ON x.status = y.status WHERE x.id = $1
+/// (see fields below for context on example)
+pub(crate) struct FilteredJoinKeysOfFirstTable<'a> {
+    pub(crate) first_table: &'a RangeVar,
+    pub(crate) first_table_name: &'a str,
+    /// x.status
+    pub(crate) first_table_column: &'a str,
+    /// y.status
+    pub(crate) fetched_table_column: &'a str,
+    /// x.id = $1
+    pub(crate) conditions_on_first_table: Vec<Node<'a>>,
+}
+
+impl<'a> ConditionsLimitingFetch<'a> {
+    /// Returns the `ConditionsLimitingFetch` of the table at `location` in `stmt`
+    pub(crate) fn new(stmt: Node<'a>, location: i32) -> Self {
+        let join_of_fetched_table = |node: Node<'a>| -> Option<(
+            &'a SelectStmt,
+            &'a RangeVar,
+            &'a JoinExpr,
+            JoinRightSide<'a>,
+        )> {
+            let Node::SelectStmt(select) = node else {
+                return None;
+            };
+
+            let (first_table, joins) = parse_joins(node)?;
+
+            let (join, fetched_table) = joins
+                .into_iter()
+                .find(|(_, right_side)| right_side.table.location == location)?;
+
+            Some((select, first_table, join, fetched_table))
+        };
+
+        let join_of_fetched_table = join_of_fetched_table(stmt).or_else(|| {
+            walk::walk_manual(stmt, |node| match join_of_fetched_table(node) {
+                Some(found) => ControlFlow::Break(found),
+                None => Recurse::yes(),
+            })
+        });
+
+        let Some((select, first_table, join, fetched_table)) = join_of_fetched_table else {
+            return Self::default();
+        };
+
+        let conditions_in_where = conditions_joined_with_and(select.where_clause());
+
+        let on_fetched_table = conditions_joined_with_and(join.quals())
+            .into_iter()
+            .chain(conditions_in_where.iter().copied())
+            .filter(|condition| {
+                is_column_of_table_compared_to_value(*condition, fetched_table.name)
+            })
+            .collect();
+
+        let join_keys_of_first_table = FilteredJoinKeysOfFirstTable::new(
+            first_table,
+            join,
+            fetched_table.name,
+            &conditions_in_where,
+        );
+
+        Self {
+            on_fetched_table,
+            join_keys_of_first_table,
+        }
+    }
+}
+
+impl<'a> FilteredJoinKeysOfFirstTable<'a> {
+    /// Returns the `FilteredJoinKeysOfFirstTable` for `join`, which joins `first_table` to `fetched_table_name`
+    ///
+    /// Returns None if
+    /// - `conditions_in_where` doesn't have any conditions that compare column of the first table to some value
+    ///   (we'd then fetch the JOIN keys of all rows of the first table)
+    ///
+    /// - ON doesn't compare column of the first table with column of the fetched table using `=` operator
+    fn new(
+        first_table: &'a RangeVar,
+        join: &'a JoinExpr,
+        fetched_table_name: &str,
+        conditions_in_where: &[Node<'a>],
+    ) -> Option<Self> {
+        let first_table_name = name_of(first_table)?;
+
+        let conditions_on_first_table: Vec<Node<'a>> = conditions_in_where
+            .iter()
+            .copied()
+            .filter(|condition| is_column_of_table_compared_to_value(*condition, first_table_name))
+            .collect();
+
+        if conditions_on_first_table.is_empty() {
+            return None;
+        }
+
+        let (first_table_column, fetched_table_column) =
+            StatementParser::columns_equal_in_on_clause(join.quals())
+                .into_iter()
+                .flat_map(|(a, b)| [(a, b), (b, a)])
+                .find_map(|(first, fetched)| {
+                    (first.schema.is_none()
+                        && fetched.schema.is_none()
+                        && first.table == Some(first_table_name)
+                        && fetched.table == Some(fetched_table_name))
+                    .then_some((first.name, fetched.name))
+                })?;
+
+        Some(Self {
+            first_table,
+            first_table_name,
+            first_table_column,
+            fetched_table_column,
+            conditions_on_first_table,
+        })
+    }
+}
+
+/// Returns conditions that `expr` joins with AND,
+/// e.g., [x.id = 5, x.status = 'VIP'] for x.id = 5 AND x.status = 'VIP'
+fn conditions_joined_with_and(expr: Node<'_>) -> Vec<Node<'_>> {
+    match expr {
+        Node::BoolExpr(and) if and.boolop == BoolExprType::AND_EXPR => and
+            .args()
+            .into_iter()
+            .flat_map(conditions_joined_with_and)
+            .collect(),
+        Node::None => vec![],
+        condition => vec![condition],
+    }
+}
+
+/// Returns true if `condition` compares column of `table` to a constant or a parameter with an operator, e.g., y.id > $1 or y.status = 'VIP'
+fn is_column_of_table_compared_to_value(condition: Node<'_>, table: &str) -> bool {
+    let Node::A_Expr(expr) = condition else {
+        return false;
+    };
+
+    if expr.kind != A_Expr_Kind::AEXPR_OP {
+        return false;
+    }
+
+    let is_column_of_table = |node: Node<'_>| match node {
+        Node::ColumnRef(column) => matches!(
+            column.fields().into_iter().collect_vec().as_slice(),
+            [Node::String(name), Node::String(_)] if name.sval() == Some(table)
+        ),
+        _ => false,
+    };
+
+    let is_value = |node: Node<'_>| matches!(node, Node::A_Const(_) | Node::ParamRef(_));
+
+    (is_column_of_table(expr.lexpr()) && is_value(expr.rexpr()))
+        || (is_value(expr.lexpr()) && is_column_of_table(expr.rexpr()))
 }
 
 #[cfg(test)]

@@ -735,7 +735,7 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
     /// If we have AND, all rows that the JOIN joins have x.id = y.user_id
     /// However, ON x.id = y.user_id OR x.status = y.status also joins a row of x with id 1 to a row of y with user_id 2 if both rows have the same status
     /// Those two rows can be on different shards, so we only return pairs from AND (not from OR)
-    fn columns_equal_in_on_clause(on_clause: Node<'a>) -> Vec<(Column<'a>, Column<'a>)> {
+    pub(crate) fn columns_equal_in_on_clause(on_clause: Node<'a>) -> Vec<(Column<'a>, Column<'a>)> {
         use nodes::{A_Expr_Kind, BoolExprType};
 
         match on_clause {

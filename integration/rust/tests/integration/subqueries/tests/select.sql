@@ -486,8 +486,8 @@ ORDER BY "suborders"."id";
 -- case
 -- what: .. FROM suborders JOIN subusers ON .. WHERE subusers.id = 3
 --       We use the name subusers as the alias of the fetched rows, so subusers.id = 3 refers to the fetched rows, not to the table subusers
--- route select: 0,1
--- sql: SELECT subusers.id FROM subusers
+-- route select: 1
+-- sql: SELECT subusers.id FROM subusers WHERE subusers.id = 3
 -- route select: 0,1
 -- sql: SELECT suborders.id, subusers.id FROM suborders JOIN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) subusers(id) ON subusers.id = suborders.id WHERE subusers.id = 3
 SELECT "suborders"."id", "subusers"."id" FROM "suborders"
@@ -525,8 +525,10 @@ ORDER BY 1;
 -- what: .. FROM suborders o JOIN subusers u ON .. WHERE o.user_id = 2 (o.user_id is the sharding key of suborders)
 -- used by: Mastodon, which lists the notifications of the current account with current_account.notifications.without_suspended (WHERE notifications.account_id = ..)
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/controllers/api/v1/notifications_controller.rb#L59
--- route select: 0,1
--- sql: SELECT u.id FROM subusers u
+-- route select: 0
+-- sql: SELECT o.id FROM suborders o WHERE o.user_id = 2
+-- route select: 1
+-- sql: SELECT u.id FROM subusers u WHERE u.id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1))
 -- route select: 0
 -- sql: SELECT o.id, u.id FROM suborders o JOIN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) u(id) ON u.id = o.id WHERE o.user_id = 2 ORDER BY 1, 2
 SELECT o.id, u.id FROM suborders o
@@ -547,8 +549,10 @@ ORDER BY 1, 2;
 
 -- case
 -- what: JOIN on x.status = y.status with parameters in ON and WHERE
+-- route select: 0
+-- sql: SELECT x.status FROM subusers x WHERE x.id = $1
 -- route select: 0,1
--- sql: SELECT y.id, y.status, y.username FROM subusers y
+-- sql: SELECT y.id, y.status, y.username FROM subusers y WHERE y.username <> $1 AND y.status IN (SELECT u.c1 FROM unnest($2::pg_catalog._text) u(c1))
 -- route select: 0
 -- sql: SELECT x.id, y.id FROM subusers x JOIN (SELECT u.c1, u.c2, u.c3 FROM unnest($3::pg_catalog._int8, $4::pg_catalog._text, $5::pg_catalog._text) u(c1, c2, c3)) y(id, status, username) ON x.status = y.status AND y.username <> $2 WHERE x.id = $1 ORDER BY 1, 2
 -- $1 = 1
@@ -563,8 +567,8 @@ ORDER BY 1, 2;
 -- used by: Mastodon, which LEFT JOINs accounts to follows, account_stats and users to list the accounts that users follow
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/controllers/api/v1/accounts/following_accounts_controller.rb#L32-L37
 -- $1 = 1
--- route select: 0,1
--- sql: SELECT o.id, o.user_id FROM suborders o
+-- route select: 0
+-- sql: SELECT o.id, o.user_id FROM suborders o WHERE o.user_id = $1
 -- route select: 0,1
 -- sql: SELECT u.id, o.id, m.id FROM subusers u LEFT JOIN (SELECT u.c1, u.c2 FROM unnest($2::pg_catalog._int8, $3::pg_catalog._int8) u(c1, c2)) o(id, user_id) ON o.id = u.id LEFT JOIN suborders m ON m.user_id = u.id WHERE o.user_id = $1 ORDER BY 1, 2, 3
 SELECT u.id, o.id, m.id FROM subusers u
@@ -616,8 +620,8 @@ ORDER BY 1;
 -- used by: Mastodon, which joins lists to list_accounts, accounts and users to find the lists that new statuses would go to
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/concerns/account/interactions.rb#L261-L265
 -- $1 = 1
--- route select: 0,1
--- sql: SELECT la.id, la.user_id FROM suborders la
+-- route select: 0
+-- sql: SELECT la.id, la.user_id FROM suborders la WHERE la.user_id = $1
 -- route select: 0,1
 -- sql: SELECT l.id, a.username, mine.id FROM suborders l JOIN (SELECT u.c1, u.c2 FROM unnest($2::pg_catalog._int8, $3::pg_catalog._int8) u(c1, c2)) la(id, user_id) ON la.id = l.id JOIN subusers a ON a.id = l.user_id JOIN suborders mine ON mine.user_id = a.id WHERE la.user_id = $1 ORDER BY 1, 3
 SELECT l.id, a.username, mine.id FROM suborders l
@@ -643,7 +647,9 @@ ORDER BY 1, 2, 3;
 -- case
 -- what: .. WHERE id <= $1 AND id IN (SELECT .. FROM suborders o JOIN subusers u ON .. WHERE o.id >= $2)
 -- route select: 0,1
--- sql: SELECT u.id FROM subusers u
+-- sql: SELECT o.id FROM suborders o WHERE o.id >= $1
+-- route select: 0,1
+-- sql: SELECT u.id FROM subusers u WHERE u.id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1))
 -- route select: 0,1
 -- sql: SELECT u.id FROM suborders o JOIN (SELECT u.c1 FROM unnest($2::pg_catalog._int8) u(c1)) u(id) ON o.id = u.id WHERE o.id >= $1
 -- route select: 0,1
