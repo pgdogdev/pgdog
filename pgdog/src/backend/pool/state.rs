@@ -31,6 +31,7 @@ impl State {
     pub(super) fn get(pool: &Pool) -> Self {
         let now = Instant::now();
         let lsn_stats = pool.lsn_stats();
+        let config = pool.config().clone();
         let guard = pool.lock();
 
         State {
@@ -40,7 +41,7 @@ impl State {
                 total: guard.total(),
                 online: guard.online,
                 empty: guard.idle() == 0,
-                config: guard.config.clone(),
+                config,
                 paused: guard.paused,
                 waiting: guard.waiting.len(),
                 errors: guard.errors,
@@ -54,7 +55,7 @@ impl State {
                     .next()
                     .map(|req| now.duration_since(req.request.created_at))
                     .unwrap_or(Duration::ZERO),
-                pooler_mode: guard.config().pooler_mode,
+                pooler_mode: pool.config().pooler_mode,
                 replica_lag: guard.replica_lag,
                 force_close: guard.force_close,
                 lsn_stats: *lsn_stats,
