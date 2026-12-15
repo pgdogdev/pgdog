@@ -25,6 +25,7 @@ use crate::backend::replication::logical::publisher::replication_stream::{
 use crate::backend::replication::logical::publisher::{Lsn, Permanent, ReplicationSlot, Table};
 use crate::backend::replication::logical::resharding_state::ReshardingState;
 use crate::backend::replication::logical::run::ReshardingCommand;
+use crate::backend::replication::logical::run::replication::prepare_replication;
 use crate::backend::replication::logical::subscriber::replication_origin::ReplicationOrigin;
 use crate::backend::schema::sync::SchemaSyncError;
 use crate::backend::{
@@ -642,7 +643,7 @@ impl ReplicationClusterTask {
         replication_streams: &mut Vec<Arc<ReplicationStream>>,
         streams: &mut ReplicationStreams,
     ) -> Result<(), Error> {
-        state.prepare_replication(&ctx.cancellation_token()).await?;
+        prepare_replication(state, &ctx.cancellation_token()).await?;
         for source_shard in 0..state.source.shards().len() {
             let tables = state.pop_tables(source_shard)?;
             let slot = state.slot(source_shard)?;

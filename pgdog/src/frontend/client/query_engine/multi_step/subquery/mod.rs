@@ -18,7 +18,8 @@ use request::renumber_params_from_one;
 
 use pgdog_postgres_types::{Array, DataType};
 
-use super::Error;
+use super::{Error, having::client_param_types};
+
 use crate::{
     frontend::{
         ClientRequest,
@@ -27,6 +28,7 @@ use crate::{
     },
     net::{Bind, DataRow, Format, ProtocolMessage, RowDescription},
 };
+use pgdog_postgres_types::{Array, DataType};
 
 /// Evaluates the Subquery and injects the results into the top-level statement.
 pub(crate) struct SubqueryMulti<'ast> {
@@ -38,6 +40,9 @@ pub(crate) struct SubqueryMulti<'ast> {
     // This allows us to find the relevant parameters for each subquery level
     // within the client's Bind message.
     pub(super) top_level_bind: Option<&'ast Bind>,
+
+    // The parameter types of `top_level_bind` that the client declared in Parse (or 0 if the client didn't declare a type)
+    pub(super) top_level_param_types: Vec<u32>,
 
     // Start off with the very outer statement's Bind message.
     // Add our own parameters as we need to inject DataRows into the statement as
@@ -127,6 +132,10 @@ impl<'ast> SubqueryMulti<'ast> {
 
         let current_level_bind = top_level_bind.cloned().unwrap_or(Bind::default());
 
+        let top_level_param_types: Vec<u32> = top_level_bind
+            .map(|bind| client_param_types(client_request, bind))
+            .unwrap_or_default();
+
         let aliases_of_fetched_rows_after_rewrite = {
             let aliases_fetched_in_this_rewrite =
                 subqueries.iter().filter_map(|subquery| match subquery {
@@ -149,6 +158,7 @@ impl<'ast> SubqueryMulti<'ast> {
         Self {
             subqueries,
             top_level_bind,
+            top_level_param_types,
             current_level_bind,
             subquery_results: Vec::new(),
             is_extended_protocol,
@@ -164,6 +174,7 @@ impl<'ast> SubqueryMulti<'ast> {
     ) -> Self {
         Self {
             top_level_bind: parent_engine.top_level_bind,
+            top_level_param_types: parent_engine.top_level_param_types.clone(),
             is_extended_protocol: parent_engine.is_extended_protocol,
             ..Self::new(subqueries, client_request)
         }
@@ -213,12 +224,19 @@ impl<'ast> SubqueryMulti<'ast> {
 
         let current_statement: Node<'ast> = self.top_level_statement;
 
+        let insert_column_types: Vec<Option<(String, String)>> =
+            self.insert_column_types(engine, context)?;
+
         let subqueries = self.subqueries.clone();
         for subquery in &subqueries {
             // Send the subquery that we parsed through the QueryEngine, and fetch its response back
 
-            let (rewritten_subquery_ast, subquery_bind): (Owned<SelectStmt>, Bind) =
-                self.new_select_to_fetch_rows_of_subquery(subquery, current_statement)?;
+            let (rewritten_subquery_ast, subquery_bind): (Owned<SelectStmt>, Bind) = self
+                .new_select_to_fetch_rows_of_subquery(
+                    subquery,
+                    current_statement,
+                    &insert_column_types,
+                )?;
 
             let subquery_statement = renumber_params_from_one(&*rewritten_subquery_ast)?;
 

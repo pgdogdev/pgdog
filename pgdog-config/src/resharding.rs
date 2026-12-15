@@ -36,6 +36,7 @@ pub struct Resharding {
     /// How long, in milliseconds, a table copy waits for a failed 2PC commit
     /// to be committed or rolled back. On timeout, the copy fails.
     /// _Default:_ `600000` (10 minutes)
+    // TODO: deprecate and remove it since copy doesn't use manager anymore?
     #[serde(default = "Resharding::two_pc_cleanup_timeout")]
     pub two_pc_cleanup_timeout: u64,
 

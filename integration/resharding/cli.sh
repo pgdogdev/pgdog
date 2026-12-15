@@ -12,7 +12,7 @@ pgdog_cli data-sync --sync-only --skip-schema-sync --replication-slot "${CLI_SLO
 pgdog_cli schema-sync --phase post
 "${PGDOG_BIN}" "${PGDOG_ARGS[@]}" data-sync "${SYNC_ARGS[@]}" \
     --replicate-only --skip-schema-sync --replication-slot "${CLI_SLOT}" &
-MIGRATION_PID=$!
+RESHARDING_PID=$!
 prepare_resharding_verification
 wait_for_replication_catchup
 pgdog_cli schema-sync --validation

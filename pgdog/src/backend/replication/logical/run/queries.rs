@@ -321,7 +321,7 @@ impl Query for DeleteKey {
     }
 }
 
-fn text(value: &str) -> Parameter {
+pub(super) fn text(value: &str) -> Parameter {
     Parameter::new(value.as_bytes())
 }
 

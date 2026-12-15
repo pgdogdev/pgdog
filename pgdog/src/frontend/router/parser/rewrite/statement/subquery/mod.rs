@@ -84,8 +84,9 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
 
         // Determine if there are JOINs in the FROM clause of a SELECT where we have to fetch the tables after JOIN from all shards first
         // E.g., .. FROM users x JOIN orders y ON x.status = y.status
-        if let Some(subquery) = self.handle_subquery_in_join_from() {
-            return Ok(vec![subquery]);
+        let tables_to_fetch_for_joins: Vec<Subquery> = self.handle_subquery_in_join_from();
+        if !tables_to_fetch_for_joins.is_empty() {
+            return Ok(tables_to_fetch_for_joins);
         }
 
         Ok(vec![])

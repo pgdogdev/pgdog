@@ -120,6 +120,8 @@ mod tests {
                 ordinal_position: 1,
                 is_primary_key: false,
                 is_generated: false,
+                udt_schema: "pg_catalog".into(),
+                udt_name: "int8".into(),
                 foreign_keys: Vec::new(),
             }
             .into(),

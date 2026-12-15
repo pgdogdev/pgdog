@@ -6,13 +6,18 @@
 
 use pg_raw_parse::{
     Node, Owned,
-    make::{Unique, owned},
-    nodes::{CommonTableExpr, SelectStmt},
+    make::{MemoryToken, Unique, owned},
+    nodes::{CommonTableExpr, ResTarget, SelectStmt},
 };
+use pgdog_postgres_types::DataType;
 
 use crate::{
     frontend::{
-        client::query_engine::multi_step::{Error, SubqueryMulti},
+        client::query_engine::{
+            QueryEngine, QueryEngineContext,
+            multi_step::{Error, SubqueryMulti},
+        },
+        router::parser::Table,
         router::parser::rewrite::statement::{
             insert::{CteInWhere, Subquery},
             subquery::{
@@ -26,12 +31,146 @@ use crate::{
 };
 
 impl<'ast> SubqueryMulti<'ast> {
+    // Returns the schema and name in pg_type (e.g., ("pg_catalog", "timestamptz")) of the types of all columns associated with the top-level INSERT
+    //
+    // To do this:
+    // - If columns are explicitly specified in the INSERT query, returns those (with the column list order preserved)
+    // - If columns omitted, returns all columns belonging to the table
+    pub(super) fn insert_column_types(
+        &self,
+        engine: &QueryEngine,
+        context: &QueryEngineContext<'_>,
+    ) -> Result<Vec<Option<(String, String)>>, Error> {
+        let Node::InsertStmt(insert) = self.top_level_statement else {
+            return Ok(Vec::new());
+        };
+
+        let Some(relation) = insert.relation() else {
+            return Ok(Vec::new());
+        };
+
+        let cluster = engine.backend.cluster()?;
+        let schema = cluster.schema();
+
+        let Some(table_in_schema) = schema.table(
+            Table::from(relation),
+            cluster.user(),
+            context.params.search_path(),
+        ) else {
+            return Ok(Vec::new());
+        };
+
+        let insert_column_names: Vec<&str> = {
+            let insert_column_names_in_the_column_list: Vec<&str> = insert
+                .cols()
+                .into_iter()
+                .filter_map(|column| match column {
+                    Node::ResTarget(target) => target.name(),
+                    _ => None,
+                })
+                .collect();
+
+            if !insert_column_names_in_the_column_list.is_empty() {
+                insert_column_names_in_the_column_list
+            } else {
+                table_in_schema.column_names().collect()
+            }
+        };
+
+        Ok(insert_column_names
+            .into_iter()
+            .map(|column_name| {
+                table_in_schema
+                    .columns()
+                    .get(column_name)
+                    .filter(|column| !column.udt_name.is_empty())
+                    .map(|column| (column.udt_schema.clone(), column.udt_name.clone()))
+            })
+            .collect())
+    }
+
+    /// Returns the target list from `select` with added type casts on Bind params whose types we know
+    /// based on `insert_column_types`, e.g., SELECT $1, id becomes SELECT $1::pg_catalog.timestamptz, id
+    ///
+    /// Used in concert with INSERT .. SELECT .., where we know what columns we're inserting into
+    /// from the select, so we can pull the mathcing schema to get the data types and include
+    /// the explicit types on the params to prevent mismatches from not specifying them in the fetch
+    /// with the uncasted Bind param.
+    fn target_list_with_casts_on_params<'mem>(
+        &self,
+        mem: MemoryToken<'mem>,
+        select: &SelectStmt,
+        subquery: &Subquery,
+        insert_column_types: &[Option<(String, String)>],
+    ) -> Vec<Unique<'mem, &'mem ResTarget>> {
+        let mut new_list_of_res_targets: Vec<Unique<'_, &ResTarget>> = Vec::new();
+        for (target_position, target) in select.target_list().into_iter().enumerate() {
+            // We don't cast A_Const nodes (e.g., '2026-01-01') since `new_select_with_unnest` keeps constants as-is in the rewritten INSERT
+            // We don't cast ColumnRef nodes since those don't need types inferred
+            let Node::ParamRef(param_ref) = target.val() else {
+                new_list_of_res_targets.push(mem.make_unique(target));
+                continue;
+            };
+
+            let client_param_type: Option<u32> = self
+                .top_level_param_types
+                .get(param_ref.number as usize - 1)
+                .copied();
+
+            // E.g., "timestamptz" for 1184 ("_" dropped from array type "_timestamptz")
+            let pg_catalog_type_name: Option<&'static str> = client_param_type
+                .and_then(|type_oid| DataType::array_type_oid(type_oid as i32))
+                .and_then(DataType::array_type_name)
+                .and_then(|array_type_name| array_type_name.strip_prefix('_'));
+
+            // If the client didn't declare a parameter type (e.g., Rails doesn't), we cast the parameter to the type of the INSERT column that the parameter is associated with
+            // e.g., pg_catalog.timestamptz for shipped_at col.
+            //
+            // This is necessary as Postgres would read the parameter as text otherwise (and execution of the query would fail)
+            let type_to_cast_to: Option<(String, String)> = match pg_catalog_type_name {
+                Some(pg_catalog_type_name) => {
+                    Some(("pg_catalog".to_string(), pg_catalog_type_name.to_string()))
+                }
+
+                None if matches!(subquery, Subquery::InsertSelect { .. }) => {
+                    insert_column_types.get(target_position).cloned().flatten()
+                }
+
+                None => None,
+            };
+
+            let Some((type_schema, type_name)) = type_to_cast_to else {
+                new_list_of_res_targets.push(mem.make_unique(target));
+                continue;
+            };
+
+            let mut target = mem.make_unique(target);
+            let param_ref = mem.make_unique(param_ref);
+            let param_ref_within_type_cast = mem
+                .make_type_cast(
+                    param_ref.uncast(),
+                    mem.make_list(&[
+                        mem.make_string(Some(type_schema.as_str())),
+                        mem.make_string(Some(type_name.as_str())),
+                    ]),
+                )
+                .uncast();
+
+            target.as_mut().set_val(param_ref_within_type_cast.uncast());
+
+            new_list_of_res_targets.push(target);
+        }
+
+        new_list_of_res_targets
+    }
+
     /// Returns the SELECT that we send to the shards to fetch the rows of `subquery` (+ the Bind for that SELECT)
     /// E.g., for .. WHERE user_id IN (SELECT id FROM users), we return SELECT id FROM users.
     pub(super) fn new_select_to_fetch_rows_of_subquery(
         &self,
         subquery: &Subquery,
         entire_ast: Node<'ast>,
+        insert_column_types: &[Option<(String, String)>],
     ) -> Result<(Owned<SelectStmt>, Bind), Error> {
         if let Subquery::JoinFrom(join_fetch) = subquery {
             let table = table_at_location(entire_ast, join_fetch.location)
@@ -43,10 +182,14 @@ impl<'ast> SubqueryMulti<'ast> {
             ));
         }
 
-        let subquery_ast: Node<'ast> = self.parse_out_relevant_query_to_send(subquery, entire_ast);
+        let subquery_ast: Node<'_> = self.parse_out_relevant_query_to_send(subquery, entire_ast);
 
         // We might have to reference earlier statements and perform a re-write. E.g., if we have CTE b referencing CTE a, then we need to include the re-written CTE (w/ unnest) here
-        Ok(self.rewrite_subquery_ast_with_earlier_subquery_responses(subquery, subquery_ast))
+        Ok(self.rewrite_subquery_ast_with_earlier_subquery_responses(
+            subquery,
+            subquery_ast,
+            insert_column_types,
+        ))
     }
 
     /// Returns the SELECT of `subquery` inside `entire_ast`. E.g.,
@@ -88,6 +231,7 @@ impl<'ast> SubqueryMulti<'ast> {
         &self,
         subquery: &Subquery,
         subquery_ast: Node<'ast>,
+        insert_column_types: &[Option<(String, String)>],
     ) -> (Owned<SelectStmt>, Bind) {
         let Node::SelectStmt(select) = subquery_ast else {
             unreachable!("We only allow subselects to be subqueries");
@@ -96,7 +240,14 @@ impl<'ast> SubqueryMulti<'ast> {
         let mut subquery_bind = self.current_level_bind.clone();
 
         let rewritten_subquery_ast = owned(|mem| {
-            let mut subquery_ast = mem.make_unique(select);
+            let mut subquery_ast: Unique<'_, &SelectStmt> = mem.make_unique(select);
+
+            let target_list_with_casts_on_params: Vec<Unique<'_, &ResTarget>> =
+                self.target_list_with_casts_on_params(mem, select, subquery, insert_column_types);
+
+            subquery_ast
+                .as_mut()
+                .set_target_list(mem.make_list(target_list_with_casts_on_params.as_slice()));
 
             // For INSERT .. SELECT, the WITH clause is attached to the INSERT
             // --> e.g., WITH a AS (..) INSERT INTO orders SELECT .. FROM a

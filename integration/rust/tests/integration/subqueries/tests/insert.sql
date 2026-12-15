@@ -291,4 +291,17 @@ INSERT INTO subposts (id, account_id, reblog_of_id) SELECT id + 100, $1::bigint,
 -- route insert: 0
 -- sql: INSERT INTO subposts (id, account_id, reblog_of_id, text) SELECT u.c1, u.c2, u.c3, u.c4 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8, $3::pg_catalog._int8, $4::pg_catalog._text) u(c1, c2, c3, c4)
 -- verify: SELECT * FROM subposts ORDER BY id
+
 INSERT INTO subposts (id, account_id, reblog_of_id, text) SELECT id + 1000, $1::bigint, $2::bigint, $3::text FROM subposts WHERE id IN ($4, $5, $6, $7, $8, $9, $10)
+-- what: INSERT INTO <st1> SELECT $1, .. FROM <st2> (with uncast bind parameters)
+--       This is the statement that Mastodon sends for boosts (Status::SafeReblogInsert)
+--       Postgres is able to infer the type of each parameter based on the associated column that the parameter 'goes into', e.g., $3 is a timestamptz as it fills the shipped_at column which is of the tiemstamptz type.
+--       When the (cross-shard bc of INSERT) SELECT is separately fetched by us, it doesn't know the columns for the INSERT query so we have to lookup those types nd cast them.
+-- $1 = 100
+-- $2 = 2
+-- $3 = 2026-01-01
+-- $4 = 1
+-- route select: 0,1
+-- route insert: 0
+-- verify: SELECT * FROM subpackages ORDER BY id
+INSERT INTO subpackages (id, user_id, order_id, shipped_at) SELECT $1, $2, id, $3 FROM suborders WHERE id = $4

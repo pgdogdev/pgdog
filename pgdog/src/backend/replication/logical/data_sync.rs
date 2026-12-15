@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::time::Instant;
 
 use tokio::select;
@@ -6,7 +5,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use pgdog_config::CopyFormat;
-use pgdog_stats::TaskId;
+use pgdog_stats::{ReshardingId, TaskId};
 
 use crate::backend::pool::Address;
 use crate::backend::replication::copy_statement::TableColumnSplit;
@@ -16,7 +15,6 @@ use crate::backend::replication::{CopyStatement, publisher};
 use crate::backend::{Cluster, Server};
 use crate::config;
 use crate::frontend::router::parser::binary::header::Header;
-use crate::net::prelude::Protocol;
 use crate::net::{CopyData, DataRow, Format, ToBytes};
 use crate::util::escape_identifier;
 use crate::util::sql::quote_literal;
@@ -24,8 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::Error;
 use super::ensure_validation;
-use super::publisher::Table;
-use super::subscriber::{CopySubscriber, connect_address, connect_primary};
+use super::publisher::{ShardTables, Table};
+use super::run::copy::{CopyMarker, CopyMarkerKey};
+use super::subscriber::{CopySubscriber, connect_address};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CopyProgress {
@@ -45,6 +44,8 @@ pub(crate) struct DataSync<'a> {
     pub(crate) dest: &'a Cluster,
     pub(crate) format: CopyFormat,
     pub(crate) task_id: TaskId,
+    pub(crate) run: ReshardingId,
+    pub(crate) source_shard: usize,
 }
 
 impl DataSync<'_> {
@@ -128,7 +129,12 @@ impl DataSync<'_> {
                 copy_sub.flush(vec![CopyData::new(&[255, 255])]).await?;
             }
 
-            copy_sub.copy_done(cancel).await?;
+            let marker = CopyMarker {
+                run: self.run,
+                key: CopyMarkerKey::new(&table, self.source_shard),
+                lsn: table.lsn,
+            };
+            copy_sub.copy_done(&marker).await?;
             if let Err(err) = copy_sub.disconnect().await {
                 warn!(
                     "data sync for \"{}\".\"{}\" is committed, but the disconnect after it failed: {err} [{}]",
@@ -307,52 +313,8 @@ pub(super) fn source_regclass(table: &Table) -> String {
     ))
 }
 
-/// Returns `true` if any reachable destination shard holds rows from a prior COPY
-/// attempt. Emits a single WARN listing the shards that do hold rows.
-pub(crate) async fn validate_destination_has_rows(table: &Table, dest: &Cluster) -> bool {
-    let schema = &table.table.schema;
-    let name = &table.table.name;
-    let sql = format!(
-        "SELECT 1 FROM \"{}\".\"{}\" LIMIT 1",
-        escape_identifier(schema),
-        escape_identifier(name),
-    );
-
-    let mut shards_with_rows = vec![];
-    for shard in dest.shards().iter() {
-        let result: Result<bool, Error> = async {
-            let mut server = connect_primary(shard).await?;
-            Ok(server
-                .execute_checked(sql.as_str())
-                .await?
-                .iter()
-                .any(|m| m.code() == 'D'))
-        }
-        .await;
-
-        let shard = shard.number();
-        match result {
-            Ok(true) => shards_with_rows.push(shard),
-            Ok(false) => debug!("destination \"{schema}\".\"{name}\" is empty on shard {shard}"),
-            Err(err) => warn!(
-                "could not verify rows of destination \"{schema}\".\"{name}\" on shard {shard}: {err}; \
-                 proceeding as if empty"
-            ),
-        }
-    }
-
-    if !shards_with_rows.is_empty() {
-        warn!(
-            "destination \"{schema}\".\"{name}\" holds rows from a prior COPY attempt on shard(s) {shards_with_rows:?}; \
-                 truncate before re-running the copy: TRUNCATE \"{schema}\".\"{name}\";",
-        );
-    }
-
-    !shards_with_rows.is_empty()
-}
-
 /// Check that every table has a usable replica identity.
-pub(crate) fn validate_replica_identity(tables: &HashMap<usize, Vec<Table>>) -> Result<(), Error> {
+pub(crate) fn validate_replica_identity(tables: &ShardTables) -> Result<(), Error> {
     let validation_errors: Vec<_> = tables
         .values()
         .flat_map(|t| t.iter())
@@ -463,129 +425,6 @@ mod test {
         for ddl in &[
             "DROP PUBLICATION IF EXISTS pub_full_identity_nothing_test",
             "DROP TABLE IF EXISTS pub_test_nothing",
-        ] {
-            server.execute(*ddl).await.unwrap();
-        }
-    }
-
-    /// Leftover rows on the destination must be detected, also after the
-    /// cluster's pools are shut down (RELOAD replaces the cluster mid-copy).
-    #[tokio::test]
-    async fn destination_row_check_detects_leftover_rows() {
-        crate::logger();
-
-        let mut server = test_replication_server().await;
-        for ddl in &[
-            "CREATE TABLE IF NOT EXISTS data_sync_leftover_rows (id BIGINT PRIMARY KEY)",
-            "TRUNCATE data_sync_leftover_rows",
-            "DROP PUBLICATION IF EXISTS pub_data_sync_leftover_rows",
-            "CREATE PUBLICATION pub_data_sync_leftover_rows FOR TABLE data_sync_leftover_rows",
-        ] {
-            server.execute(*ddl).await.unwrap();
-        }
-
-        let cluster = Cluster::new_test(&config());
-        cluster.launch();
-
-        let tables = tables_sync(
-            &cluster,
-            cluster.sharded_tables(),
-            "pub_data_sync_leftover_rows",
-        )
-        .await
-        .unwrap();
-        let table = tables
-            .values()
-            .flatten()
-            .next()
-            .expect("publication holds one table")
-            .clone();
-
-        assert!(
-            !validate_destination_has_rows(&table, &cluster).await,
-            "an empty destination must report no rows"
-        );
-
-        server
-            .execute("INSERT INTO data_sync_leftover_rows VALUES (1)")
-            .await
-            .unwrap();
-        assert!(
-            validate_destination_has_rows(&table, &cluster).await,
-            "a destination with rows must be detected"
-        );
-
-        cluster.shutdown();
-        assert!(
-            validate_destination_has_rows(&table, &cluster).await,
-            "a shut-down pool must not hide rows"
-        );
-
-        for ddl in &[
-            "DROP PUBLICATION IF EXISTS pub_data_sync_leftover_rows",
-            "DROP TABLE IF EXISTS data_sync_leftover_rows",
-        ] {
-            server.execute(*ddl).await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn destination_row_check_is_scoped_to_partition() {
-        crate::logger();
-
-        let mut server = test_replication_server().await;
-        for ddl in &[
-            "DROP PUBLICATION IF EXISTS pub_data_sync_partition_rows",
-            "DROP TABLE IF EXISTS data_sync_partition_rows",
-            "CREATE TABLE data_sync_partition_rows (id BIGINT NOT NULL, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
-            "CREATE TABLE data_sync_partition_rows_p1 PARTITION OF data_sync_partition_rows FOR VALUES FROM (0) TO (100)",
-            "CREATE TABLE data_sync_partition_rows_p2 PARTITION OF data_sync_partition_rows FOR VALUES FROM (100) TO (200)",
-            "CREATE PUBLICATION pub_data_sync_partition_rows FOR TABLE data_sync_partition_rows",
-        ] {
-            server.execute(*ddl).await.unwrap();
-        }
-
-        let cluster = Cluster::new_test(&config());
-        cluster.launch();
-
-        let tables = tables_sync(
-            &cluster,
-            cluster.sharded_tables(),
-            "pub_data_sync_partition_rows",
-        )
-        .await
-        .unwrap();
-        let partition = |name: &str| {
-            tables
-                .values()
-                .flatten()
-                .find(|table| table.table.name == name)
-                .unwrap_or_else(|| panic!("publication holds partition {name}"))
-                .clone()
-        };
-        let p1 = partition("data_sync_partition_rows_p1");
-        let p2 = partition("data_sync_partition_rows_p2");
-        assert_eq!(p1.table.parent_name, "data_sync_partition_rows");
-        assert_eq!(p2.table.parent_name, "data_sync_partition_rows");
-
-        server
-            .execute("INSERT INTO data_sync_partition_rows VALUES (150)")
-            .await
-            .unwrap();
-
-        assert!(
-            !validate_destination_has_rows(&p1, &cluster).await,
-            "rows of a sibling partition must not block the retry of this partition"
-        );
-        assert!(
-            validate_destination_has_rows(&p2, &cluster).await,
-            "rows of this partition must be detected"
-        );
-
-        cluster.shutdown();
-        for ddl in &[
-            "DROP PUBLICATION IF EXISTS pub_data_sync_partition_rows",
-            "DROP TABLE IF EXISTS data_sync_partition_rows",
         ] {
             server.execute(*ddl).await.unwrap();
         }

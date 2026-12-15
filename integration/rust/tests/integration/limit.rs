@@ -85,6 +85,155 @@ async fn limit_across_shards() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[tokio::test]
+async fn bound_limit_on_groups_of_the_sharding_key() -> Result<(), Box<dyn std::error::Error>> {
+    let sharded = connections_sqlx().await.get(1).cloned().unwrap();
+
+    // NOT NULL: every customer's group is complete on the shard it routes to,
+    // so each shard pages its own groups.
+    reset_table(
+        &sharded,
+        "limit_groups_test",
+        "(customer_id BIGINT NOT NULL, value INTEGER)",
+    )
+    .await?;
+    // Customer k has k rows. One row per INSERT: each is routed by its key.
+    for customer in 1..=12_i64 {
+        for _ in 0..customer {
+            sqlx::query("INSERT INTO limit_groups_test (customer_id, value) VALUES ($1, 1)")
+                .bind(customer)
+                .execute(&sharded)
+                .await?;
+        }
+    }
+
+    // Plain LIMIT and OFFSET are covered by the SQL regression suite, which
+    // can't bind parameters or accept any of several valid results.
+    let groups = |rows: Vec<sqlx::postgres::PgRow>| {
+        rows.iter()
+            .map(|row| (row.get::<i64, _>(0), row.get::<i64, _>(1)))
+            .collect::<Vec<_>>()
+    };
+
+    let sql = "SELECT customer_id, count(*) FROM limit_groups_test \
+               GROUP BY customer_id ORDER BY count(*) DESC LIMIT $1 OFFSET $2";
+    for (limit, offset, expected) in [
+        (3_i64, 2_i64, vec![(10, 10), (9, 9), (8, 8)]),
+        (5, 10, vec![(2, 2), (1, 1)]),
+    ] {
+        let rows = sqlx::query(sql)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&sharded)
+            .await?;
+        assert_eq!(groups(rows), expected, "LIMIT {limit} OFFSET {offset}");
+    }
+
+    // Without ORDER BY, any 4 complete groups.
+    let rows = sharded
+        .fetch_all(
+            "SELECT customer_id, count(*) FROM limit_groups_test GROUP BY customer_id LIMIT 4",
+        )
+        .await?;
+    let rows = groups(rows);
+    assert_eq!(rows.len(), 4);
+    assert!(
+        rows.iter().all(|(customer, count)| customer == count),
+        "{rows:?}"
+    );
+
+    cleanup(&sharded, "limit_groups_test").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn limit_on_merged_groups() -> Result<(), Box<dyn std::error::Error>> {
+    let sharded = connections_sqlx().await.get(1).cloned().unwrap();
+    reset_table(
+        &sharded,
+        "limit_merge_test",
+        "(customer_id BIGINT, category TEXT)",
+    )
+    .await?;
+    // Each row has its own customer, so every category's rows are on both
+    // shards and PgDog merges the groups.
+    let categories = [("a", 5), ("b", 4), ("c", 4), ("d", 3), ("e", 3), ("f", 1)];
+    let mut customer = 0_i64;
+    for (category, rows) in categories {
+        for _ in 0..rows {
+            customer += 1;
+            sqlx::query("INSERT INTO limit_merge_test (customer_id, category) VALUES ($1, $2)")
+                .bind(customer)
+                .bind(category)
+                .execute(&sharded)
+                .await?;
+        }
+    }
+
+    let groups = |rows: Vec<sqlx::postgres::PgRow>| {
+        rows.iter()
+            .map(|row| (row.get::<String, _>(0), row.get::<i64, _>(1)))
+            .collect::<Vec<_>>()
+    };
+    let expected = |groups: &[(&str, i64)]| {
+        groups
+            .iter()
+            .map(|(category, count)| (category.to_string(), *count))
+            .collect::<Vec<_>>()
+    };
+
+    for (sql, first) in [
+        (
+            "SELECT category, count(*) FROM limit_merge_test \
+             GROUP BY category ORDER BY count(*) DESC, category LIMIT 3",
+            &[("a", 5), ("b", 4), ("c", 4)][..],
+        ),
+        (
+            "SELECT category, count(*) FROM limit_merge_test \
+             GROUP BY category ORDER BY 2 DESC, 1 LIMIT 2 OFFSET 2",
+            &[("c", 4), ("d", 3)],
+        ),
+        (
+            "SELECT category, count(*) FROM limit_merge_test \
+             GROUP BY category ORDER BY 2 DESC, 1 LIMIT 0",
+            &[],
+        ),
+        // HAVING removes groups after they're sorted: "a" isn't one of the first two.
+        (
+            "SELECT category, count(*) FROM limit_merge_test GROUP BY category \
+             HAVING count(*) < 5 ORDER BY 2 DESC, 1 LIMIT 2",
+            &[("b", 4), ("c", 4)],
+        ),
+    ] {
+        assert_eq!(
+            groups(sharded.fetch_all(sql).await?),
+            expected(first),
+            "{sql}"
+        );
+    }
+
+    let rows = sqlx::query(
+        "SELECT category, count(*) FROM limit_merge_test \
+         GROUP BY category ORDER BY 2 DESC, 1 LIMIT $1 OFFSET $2",
+    )
+    .bind(3_i64)
+    .bind(1_i64)
+    .fetch_all(&sharded)
+    .await?;
+    assert_eq!(groups(rows), expected(&[("b", 4), ("c", 4), ("d", 3)]));
+
+    // DISTINCT removes rows after they're sorted: the first three counts are 5, 4 and 3.
+    let counts: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT count(*) FROM limit_merge_test GROUP BY category ORDER BY 1 DESC LIMIT 3",
+    )
+    .fetch_all(&sharded)
+    .await?;
+    assert_eq!(counts, [5, 4, 3]);
+
+    cleanup(&sharded, "limit_merge_test").await;
+    Ok(())
+}
+
 async fn reset_table(pool: &PgPool, table: &str, schema: &str) -> Result<(), sqlx::Error> {
     for shard in [0, 1] {
         pool.execute(unsafe_sql!(
