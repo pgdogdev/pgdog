@@ -357,8 +357,8 @@ can roll back. Each resharding needs its own slot name: two runs with the same e
 one source share the slots.
 
 Each run also writes a row to `pgdog.resharding` on destination shard 0 when it starts, with stage
-`initializing`. While the stage is `initializing`, a stop or an error drops the slots that the run
-created and deletes the row, also with `cleanup_on_cancel false`.
+`initializing`. A stop or an error follows `cleanup_on_cancel` at every stage, also in `initializing`.
+A resumed run always keeps its slots, origins and row; only the run end and abort drop them.
 The cutover deletes the row and releases the lock, so the reverse phase is not resumable: a stop or
 an error during reverse replication drops the reverse slots and origins. If the process crashes
 before the cutover, the slot survives and keeps accumulating WAL on the source, and the row stays. A new run with the

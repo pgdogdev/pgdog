@@ -13,7 +13,8 @@ The Overview gives a short picture of the design. Part 1 gives the plan. Part 2 
 |3. Copy and table sync resume|Implemented.|
 |4. Schema phase resume|Planned.|
 |5. Cutover recovery|Planned.|
-|6. Operations|Planned.|
+|6. Reverse replication resume|Planned. Open issues.|
+|7. Operations|Planned.|
 
 # Overview
 
@@ -27,7 +28,7 @@ The run owns its row through a session advisory lock on the run key (source, des
 
 The copy (Stage 3) adds the table `pgdog.resharding_copy` on every destination shard. Each copied part writes its marker row to this table in the same 2PC transaction as its rows, so the destination itself records which parts are done.
 
-The option `cleanup_on_cancel` decides what a stop does. With `true` (the default), a stop drops the slots that the run created and all its origins, and deletes the row, as before. With `false`, a stop after `initializing` keeps the slots, the origins and the row, so the run can resume later or the operator can abort it.
+The option `cleanup_on_cancel` decides what a stop does. With `true` (the default), a stop drops the slots that the run created and all its origins, and deletes the row, as before. With `false`, a stop at any stage keeps the slots, the origins and the row, so the run can resume later or the operator can abort it. A resumed run always keeps them. Only the run end and abort drop them.
 
 ## Parts and relations
 
@@ -85,16 +86,18 @@ flowchart LR
 stateDiagram-v2
     [*] --> Initializing: start, row inserted, lock held
     Initializing --> Running: slots created (stage copy_tables or replication)
-    Initializing --> [*]: stop or error, objects dropped, row deleted
+    Initializing --> [*]: stop with cleanup_on_cancel true, objects dropped, row deleted
+    Initializing --> Paused: stop with cleanup_on_cancel false, lock released
     Running --> [*]: run ends or cutover, row deleted
     Running --> [*]: stop with cleanup_on_cancel true, row deleted
     Running --> Paused: stop with cleanup_on_cancel false, lock released
     Running --> Paused: pgdog crash, Postgres frees the lock
     Paused --> [*]: WITH (abort), objects dropped, row deleted
     Paused --> Running: WITH (resume), slots and origins loaded
+    Paused --> Initializing: WITH (resume) at initializing, pre-data again, missing slots created
 ```
 
-A crash in `initializing` also leaves a paused row. Abort then drops every slot with the run's name.
+A crash in `initializing` also leaves a paused row. A resume runs pre-data again, reuses the slots with the run's name and creates the missing ones. Abort drops every slot with the run's name.
 
 ## Pros and cons
 
@@ -144,20 +147,21 @@ flowchart LR
   S2 --> S3[Stage 3: Copy and table sync resume]
   S3 --> S4[Stage 4: Schema phase resume]
   S2 --> S5[Stage 5: Cutover recovery]
-  S4 --> S6[Stage 6: Operations]
-  S5 --> S6
+  S5 --> S6[Stage 6: Reverse replication resume]
+  S4 --> S7[Stage 7: Operations]
+  S6 --> S7
 ```
 
-|Phase|S1|S2|S3|S4|S5|
-|---|---|---|---|---|---|
-|Pre-data schema|no|no|no|yes|yes|
-|Slot creation|no|yes|yes|yes|yes|
-|Copy|no|no|yes|yes|yes|
-|Post-data schema|no|no|partly|yes|yes|
-|Table sync|no|no|yes|yes|yes|
-|Forward replication|no|REPLICATE only|yes|yes|yes|
-|Cutover|no|no|no|no|yes|
-|Reverse replication|no|no|no|no|no|
+|Phase|S1|S2|S3|S4|S5|S6|
+|---|---|---|---|---|---|---|
+|Pre-data schema|no|no|no|yes|yes|yes|
+|Slot creation|no|yes|yes|yes|yes|yes|
+|Copy|no|no|yes|yes|yes|yes|
+|Post-data schema|no|no|partly|yes|yes|yes|
+|Table sync|no|no|yes|yes|yes|yes|
+|Forward replication|no|REPLICATE only|yes|yes|yes|yes|
+|Cutover|no|no|no|no|yes|yes|
+|Reverse replication|no|no|no|no|no|yes|
 
 Integration tests are new scripts in the resharding integration suite. pgbench writes during each scenario.
 
@@ -289,7 +293,7 @@ The primary key of `RESHARDING` is `id`, a UUID v7 that pgdog generates when it 
 
 `RESHARDING` is the table `pgdog.resharding`. It has one row per unfinished resharding, on destination shard 0. The row describes the resharding and every object it keeps.
 
-Stage values: `initializing`, `copy_tables`, `replication`. The row is inserted when the run starts, with `initializing`. The copy path writes `copy_tables` after all forward slots exist. Replication writes `replication` after all forward slots and origins exist. While the stage is `initializing`, a stop or an error drops the slots that the run created and all its origins, and deletes the row, also with `cleanup_on_cancel false`. Cutover deletes the row, so the reverse phase has no row and is never resumed. A resume refuses a row in `initializing`, so a resume never creates a slot: a missing slot is an error.
+Stage values: `initializing`, `copy_tables`, `replication`. The row is inserted when the run starts, with `initializing`. The copy path writes `copy_tables` after all forward slots exist. Replication writes `replication` after all forward slots and origins exist. While the stage is `initializing`, a stop or an error follows `cleanup_on_cancel` as at every other stage. Cutover deletes the row, so the reverse phase has no row and is never resumed. A resume at `initializing` loads no slots: it runs pre-data again, reuses the slots that exist and creates the missing ones. A resume at a later stage never creates a slot: a missing slot is an error.
 
 All slots use the stored name: one forward slot per source shard. Reverse slots use the same name, but no row describes them. Each slot has one origin on each shard of the other side. Each table part is its own redo unit.
 
@@ -366,7 +370,7 @@ flowchart TD
   B -- no --> B1[Fresh run: row insert, pre-data, slots] --> C
   B -- yes --> G{Stage}
   C[copy_tables: copy, post-data, table sync] --> G1
-  G -- initializing --> XI[Refused: abort only]
+  G -- initializing --> B2[Pre-data again, missing slots created] --> C
   G -- copy_tables --> C
   G -- replication --> G1[S2: forward replication] --> H[Cutover in one go]
   H --> R[Reverse replication, not recorded]
@@ -382,7 +386,7 @@ For each side effect, the state records what resume needs before the effect, or 
 |STOP_TASK|Pauses. Slots and origins stay. Traffic resumes if it was stopped.|1|
 |RESHARD, COPY_DATA, REPLICATE `WITH (abort)`. CLI `data-sync --abort`.|The key is (source, destination, publication). The command kind must match the stored row: RESHARD and COPY_DATA are one kind, REPLICATE is another. The options of the command are not compared. The slot must match when it is given. The config snapshot is not checked. Abort only cleans up a paused or crashed run before the cutover. After the cutover, the run has no row, and abort fails. If the run holds the lock, abort refuses with an error and the run continues. Stop the run first with `STOP_TASK` on the instance that owns it. The abort runs as a registered task, `abort <command> <source> -> <destination>` in `SHOW TASKS`. It drops every slot with the run's name, all its origins and the row. Destination data stays. Admin returns the task id. The CLI waits for the task.|1|
 |`SHOW TASKS`|Existing command. No change.|1|
-|`SHOW RESHARDING`|New command. It lists every unfinished resharding from the state tables. Columns: `source`, `destination`, `command`, `publication`, `stage`, `state`, `instance`, `task_id`, `replication_slot`, `started_at`, `resumed_at`. Stage 6 adds slot WAL status and retained bytes.|1|
+|`SHOW RESHARDING`|New command. It lists every unfinished resharding from the state tables. Columns: `source`, `destination`, `command`, `publication`, `stage`, `state`, `instance`, `task_id`, `replication_slot`, `started_at`, `resumed_at`. Stage 7 adds slot WAL status and retained bytes.|1|
 |RESHARD, COPY_DATA, REPLICATE `WITH (resume)`. CLI `data-sync --resume`.|Continues the paused or crashed resharding with the same key (source, destination, publication). The command kind and the slot must match the stored row. Without a slot argument, the stored slot is used. A running run refuses with the lock owner. The task then checks the full command and the config snapshot. `resume` together with `abort` or `cleanup_on_cancel` is refused. The reply does not change. COPY_DATA replies with the stored slot.|2|
 |CUTOVER|No change.|5|
 
@@ -407,7 +411,7 @@ Abort and resume search shard 0 of the destination. A cutover deletes the row, s
 - If the release of the table copy fails at the run end, markers and prepared transactions can stay with no row. Remove them by hand, see Stage 3.
 - A stop with `cleanup_on_cancel true`, an abort and a resume connect to every destination shard, also for REPLICATE runs. One unreachable destination shard makes them fail. A failed cleanup keeps the slots, the origins and the row.
 - The check for rows before a copy reads each source child partition by its name on the destination. A destination with another partition layout is refused.
-- The reverse phase after a cutover is not resumable. A stop or an error in the reverse phase drops the reverse slots and origins, also with `cleanup_on_cancel false`. To replicate in the reverse direction again, start REPLICATE.
+- The reverse phase after a cutover is not resumable. A stop or an error in the reverse phase drops the reverse slots and origins, also with `cleanup_on_cancel false`. To replicate in the reverse direction again, start REPLICATE. Stage 6 plans to change this.
 
 # Part 3. Stages
 
@@ -423,7 +427,7 @@ In this stage, "resumable run" means a run with `cleanup_on_cancel false`. "Canc
 2. Open a dedicated state connection to destination shard 0. Create `pgdog.resharding` with idempotent DDL. Take the session advisory lock on the key (source, destination, publication) with `pg_advisory_lock`. The connection's `lock_timeout` is `[resharding] state_heartbeat_interval` (default 5 s), so a run waits that long for an old session to end, then fails. Fail if the key has a row.
 3. Probe the slots before the run creates them. If all slots exist, the run reuses them, and a live run keeps them on stop. If only some slots exist, refuse.
 4. Capture the config snapshot: the shard counts and sharding rules of both clusters.
-5. Insert the row right after the key check: command with its options, publication, slot name, stage `initializing`, config snapshot, owner task (instance id, run id, task id), format version, start time. While the stage is `initializing`, a stop or error always drops the slots that the run created and all its origins, deletes the row and releases the lock, also with `cleanup_on_cancel false`. After a crash in `initializing`, the row stays, and abort drops every slot with the run's name.
+5. Insert the row right after the key check: command with its options, publication, slot name, stage `initializing`, config snapshot, owner task (instance id, run id, task id), format version, start time. A stop or error in `initializing` follows `cleanup_on_cancel` as in step 8. After a crash in `initializing`, the row stays. A resume then runs pre-data again and creates the missing slots, and abort drops every slot with the run's name.
 6. Write `copy_tables` when the copy path has created all forward slots. Write `replication` when replication has all forward slots and origins. A write never moves the stored stage back.
 7. Every `[resharding] state_heartbeat_interval` (default 5 s) the store runs a heartbeat query on its state connection. A state query that leaves the connection unusable reconnects, takes the lock again and runs again, up to `[resharding] retry_max_attempts` times with `retry_delay` between attempts. A hung connection ends at the socket in about 2 minutes. The run stops only if another session holds the lock. A heartbeat that cannot reconnect logs a warning and tries again at the next interval.
 8. On stop, error, shutdown or lock loss, with `cleanup_on_cancel false`: stop tasks, keep slots and origins, release the lock. With `true`: drop the slots that the run created and all its origins, then delete the row and release the lock. A broken state connection reconnects as in step 7. If the drop fails, or another instance holds the lock, the row stays, so abort can finish the cleanup. After a crash, Postgres frees the lock and the row stays.
@@ -488,7 +492,7 @@ How resume rebuilds the run:
 
 1. The command builds the run state in resume mode. Before it registers the task, it reads the row and checks the command kind, the slot and the lock. A held lock refuses with the lock owner. Without a slot argument, the run takes the stored slot.
 2. The task takes the lock and reads the row again. It validates the full command, the slot, the config snapshot and the stage.
-3. It loads the slots and the origins in parallel. Every slot must exist and still have its WAL. At stage `replication`, every origin must exist. The resume never creates a slot, and never resets origin progress. At `copy_tables`, the resume loads the slots only, see Stage 3.
+3. It loads the slots and the origins in parallel. Every slot must exist and still have its WAL. At stage `replication`, every origin must exist. The resume never resets origin progress. At `copy_tables`, the resume loads the slots only, see Stage 3. At `initializing`, it loads nothing: the run starts again under the same row, runs pre-data again, reuses the slots that exist and creates the missing ones. A resume at a later stage never creates a slot.
 4. Only after these checks, the task writes the new owner and `resumed_at`. A failed check leaves the row unchanged and releases the lock.
 5. The loaded slots and origins go into the shared run state. Replication finds them and skips creation. A resumed run is always resumable: a stop or an error keeps its slots, origins and row.
 6. A REPLICATE run has no copy, so its table watermarks start at zero. A replicate-only RESHARD run runs its pre-data and post-data schema sync again. Both skip existing objects.
@@ -500,7 +504,7 @@ How replication continues without duplicates:
 - Each shard updates its origin in the same transaction as the applied changes. Origin progress and data therefore always agree on each shard.
 - Changes for a table at or below its copy LSN are skipped, because the copy already has them.
 
-A resume refuses a row in `initializing`. The stage `replication` is written only after all forward slots and origins exist. So a missing slot or origin at resume means that someone dropped it, and the run cannot continue safely.
+At `initializing`, a resume creates the missing slots, because the run has not used them yet. The stage `replication` is written only after all forward slots and origins exist. So a missing slot or origin at a later stage means that someone dropped it, and the run cannot continue safely.
 
 ### Interface changes
 
@@ -565,7 +569,7 @@ Goal: COPY_DATA and RESHARD survive a stop or crash during copy and table sync. 
 - The copy runs `PREPARE TRANSACTION` and `COMMIT PREPARED` itself. It does not use the 2PC `Manager` or its WAL. The transaction name is `__pgdog_rsh_<run>_<source shard>_<source table oid>_<destination shard>`. These transactions are not in `SHOW TRANSACTIONS`.
 - Copy progress is stored in the table `pgdog.resharding_copy` on each destination shard (shard marker).
 - Every run kind creates `pgdog.resharding_copy` on every destination shard when it touches copy state: the copy, a resume, an abort, a cleanup after `initializing` and the run end. This includes REPLICATE runs that copy nothing. The destination role needs CREATE on every destination shard, and every destination shard must be reachable for these steps.
-- A start command with `WITH (resume)` accepts runs stopped in copy, post-data schema sync, table sync and replication, for all commands. A run at `initializing` is still refused.
+- A start command with `WITH (resume)` accepts runs stopped in pre-data schema sync, copy, post-data schema sync, table sync and replication, for all commands. A run at `initializing` runs pre-data again and creates its missing slots.
 - `WITH (abort)` also finishes the prepared transactions of the run and deletes its markers.
 - A fresh copy into a destination table that has rows is refused before any data moves. Abort keeps the copied rows and deletes the markers, so a new run after an abort is refused until the operator truncates or drops the copied destination tables.
 - New errors: `max_prepared_transactions` below the number of parallel copies on a destination shard; a part lost on some shards; destination tables with rows that the run did not copy; a prepared transaction with the run prefix that pgdog did not create.
@@ -733,13 +737,13 @@ None.
 
 ## Stage 5. Cutover recovery
 
-Goal: a crash at any cutover step is recoverable. Reverse replication is never resumed: after the cutover, the operator starts REPLICATE when needed.
+Goal: a crash at any cutover step is recoverable. This stage does not resume reverse replication. Stage 6 adds that.
 
 Today cutover drops the forward slots before the config swap. A crash between them loses data. The swap is in memory only, so a restart reads the old config.
 
 ### Interface changes
 
-- Cutover deletes the row at its end, as in Stage 1. The reverse phase is not recorded.
+- Cutover deletes the row at its end, as in Stage 1. The reverse phase is not recorded. Stage 6 changes this.
 - The state stores the cutover step. Stage 5 adds the column `cutover_step` with additive DDL and the default `none`. Rows from earlier stages read as `none`.
 - The config swap survives a restart (with P1, P2 or P4), or resume prints the needed change (P3).
 - CUTOVER is unchanged.
@@ -814,7 +818,39 @@ Result: an injected failure at each cutover step, then resume, ends in the actio
 - The enterprise release-traffic hook can run alone after a restart. Unverified. If not, resume refuses and asks the operator to release maintenance mode.
 - Postgres allows forward and reverse slots at the same time. If a slot limit blocks R1, use R2.
 
-## Stage 6. Operations
+## Stage 6. Reverse replication resume
+
+Goal: reverse replication after a cutover follows the same rules as the forward phases. A stop, an error or a crash keeps the reverse slots and their origins, and a resume continues reverse replication from the slot confirmed flush with no duplicate apply. A user asked for this.
+
+### Today
+
+- The replication task runs forward replication, cuts over, then runs reverse replication. Each cutover flips the direction. A cutover in the reverse direction is a rollback.
+- The cutover deletes the row and releases the lock before it creates the reverse slots. The reverse phase has no row and no lock.
+- STOP_TASK in the reverse phase ends the rollback window: the task reports the migration as complete and drops all reverse slots and origins.
+- An error in the reverse phase drops only the reverse slots that the run created, through the slot `existing` flag. A reverse slot left over from an earlier attempt stays.
+- A crash leaves the reverse slots and origins with no row. The operator drops them by hand.
+
+### Rules
+
+- Every reverse slot belongs to the run. The reverse phase never keeps a slot because it existed before.
+- A stop or an error follows `cleanup_on_cancel`, as in the forward phases. A resumed run always keeps its objects. Only the end of the rollback window and abort drop them.
+
+### Unresolved issues
+
+- Record of the reverse phase: keep the row through the cutover with a new stage value, for example `reverse_replication`, or write a new row with the swapped key. This changes Stage 5, where the cutover deletes the row.
+- Run key, lock and row location after the config swap: the old destination is now the source. Abort and resume search destination shard 0 today. Stage 5 adds the search on the source side.
+- Config snapshot: the stored snapshot is from before the swap. A resume after the swap must compare it with the swapped config, or store a new snapshot at the cutover.
+- End of the rollback window: STOP_TASK cannot both pause the run and end the migration. A resumable reverse phase needs an explicit command that ends the rollback window and drops the reverse objects.
+- Resume command: which command and key resume the reverse phase, and how a resume at a rollback cutover continues.
+- Reverse origins: the resume must load them, and a missing origin refuses the resume, as in Stage 2.
+- Slot ownership flag: if every forward and reverse run keeps its objects on stop, the slot `existing` flag and `take_owned_slots` lose their last reader. Decide whether the non-resumable mode (`cleanup_on_cancel true`) stays.
+- Interaction with the Stage 5 reverse slot timing (R1 or R2).
+
+### Tests
+
+To define when the unresolved issues are decided. At minimum: a stop, an error and a crash in reverse replication, then a resume, give no lost or duplicate changes on the old source.
+
+## Stage 7. Operations
 
 ### Interface changes
 
@@ -822,7 +858,7 @@ Result: an injected failure at each cutover step, then resume, ends in the actio
 
 Tests: second-instance resume for every stage.
 
-Result: all scenarios of Stages 1 to 5 pass.
+Result: all scenarios of Stages 1 to 6 pass.
 
 ### Open questions
 
