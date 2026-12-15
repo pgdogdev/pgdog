@@ -77,9 +77,9 @@ impl Pool {
             inner: Arc::new(InnerSync {
                 comms: Comms::new(),
                 addr: config.address.clone(),
-                inner: Mutex::new(Inner::new(config.config, id)),
+                inner: Mutex::new(Inner::new(config.config.clone(), id)),
                 id,
-                config: config.config,
+                config: config.config.clone(),
                 health: TargetHealth::new(),
                 params: OnceCell::new(),
                 lsn_stats: RwLock::new(LsnStats::default()),
@@ -507,7 +507,7 @@ impl Pool {
     pub(super) fn server_options(&self) -> ServerOptions {
         let mut options = ServerOptions::default();
 
-        let config = self.inner.config;
+        let config = &self.inner.config;
 
         if let Some(statement_timeout) = config.statement_timeout {
             options.add(Parameter {
