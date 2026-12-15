@@ -409,17 +409,14 @@ fn build(
         Some(aggregate)
     };
     // Shards return every group; PgDog applies LIMIT and OFFSET after the merge.
-    // Complete groups can be paged by their shard like plain rows, which
-    // `rewrite_offset` does. Without it, the shards return every group here too.
-    let remove_limit = if groups_on_one_shard {
-        !rewrite_offset
-            && (!matches!(select.limit_count(), Node::None)
-                || !matches!(select.limit_offset(), Node::None))
-    } else {
-        aggregate
-            .as_ref()
-            .is_some_and(|aggregate| pages_merged_groups(select, aggregate))
-    };
+    let remove_limit = aggregate
+        .as_ref()
+        .is_some_and(|aggregate| pages_merged_groups(select, aggregate));
+    // Complete groups are paged like plain rows: each shard returns its first
+    // LIMIT + OFFSET groups, which include every group the client gets. A LIMIT
+    // alone is sent as it is. The route holds the values PgDog pages with.
+    let page_on_shards =
+        rewrite_offset || (groups_on_one_shard && !matches!(select.limit_offset(), Node::None));
 
     let mut plan = ProjectionRewritePlan {
         disjoint_distinct: if groups_on_one_shard {
@@ -481,12 +478,12 @@ fn build(
                 .map(Box::new);
         if remove_limit {
             offset::remove_select(&mut select.as_mut(), mem);
-        } else if rewrite_offset && !has_having {
+        } else if page_on_shards && !has_having {
             offset::rewrite_select(&mut select.as_mut(), mem);
         }
         Ok::<_, Error>(select)
     })?;
-    if plan.is_noop() && !rewrite_offset && !remove_limit {
+    if plan.is_noop() && !page_on_shards && !remove_limit {
         return Ok(None);
     }
     let sql: Arc<str> = pg_raw_parse::deparse(&*rewritten)?.as_str().into();
@@ -741,15 +738,30 @@ mod tests {
                 "SELECT id, count(DISTINCT category), avg(id), string_agg(region, ',') \
                  FROM items GROUP BY id",
             ),
-            // Each shard filters its own complete groups. They return all of
-            // them, and PgDog applies LIMIT and OFFSET.
+            // Each shard filters its own complete groups and returns the first
+            // LIMIT + OFFSET of them. PgDog applies LIMIT and OFFSET.
             (
                 "SELECT id, count(*) + 1 FROM items GROUP BY id \
                  HAVING variance(DISTINCT id) > 1 LIMIT 5 OFFSET 2",
                 "SELECT id, count(*) + 1 FROM items GROUP BY id \
                  HAVING variance(DISTINCT id) > 1 \
-                 LIMIT CASE WHEN 5::bigint < 0 THEN 5::bigint END \
-                 OFFSET CASE WHEN 2::bigint < 0 THEN 2::bigint END",
+                 LIMIT 5::bigint + 2::bigint",
+            ),
+            // A LIMIT alone is sent as it is: each shard's first groups
+            // include every group of the overall first ones.
+            (
+                "SELECT id, count(*) FROM items GROUP BY id ORDER BY 2 DESC LIMIT 10",
+                "SELECT id, count(*) FROM items GROUP BY id ORDER BY 2 DESC LIMIT 10",
+            ),
+            (
+                "SELECT id, region, count(*) FROM items GROUP BY id, region LIMIT $1",
+                "SELECT id, region, count(*) FROM items GROUP BY id, region LIMIT $1",
+            ),
+            // OFFSET alone has no bound: shards return every group.
+            (
+                "SELECT id, count(*) FROM items GROUP BY id ORDER BY 2 OFFSET 3",
+                "SELECT id, count(*) FROM items GROUP BY id ORDER BY 2 \
+                 OFFSET CASE WHEN 3::bigint < 0 THEN 3::bigint END",
             ),
             // The sort key is final on the shard, so it only needs projecting.
             (

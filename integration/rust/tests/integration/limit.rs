@@ -86,6 +86,67 @@ async fn limit_across_shards() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
+async fn bound_limit_on_groups_of_the_sharding_key() -> Result<(), Box<dyn std::error::Error>> {
+    let sharded = connections_sqlx().await.get(1).cloned().unwrap();
+
+    // NOT NULL: every customer's group is complete on the shard it routes to,
+    // so each shard pages its own groups.
+    reset_table(
+        &sharded,
+        "limit_groups_test",
+        "(customer_id BIGINT NOT NULL, value INTEGER)",
+    )
+    .await?;
+    // Customer k has k rows. One row per INSERT: each is routed by its key.
+    for customer in 1..=12_i64 {
+        for _ in 0..customer {
+            sqlx::query("INSERT INTO limit_groups_test (customer_id, value) VALUES ($1, 1)")
+                .bind(customer)
+                .execute(&sharded)
+                .await?;
+        }
+    }
+
+    // Plain LIMIT and OFFSET are covered by the SQL regression suite, which
+    // can't bind parameters or accept any of several valid results.
+    let groups = |rows: Vec<sqlx::postgres::PgRow>| {
+        rows.iter()
+            .map(|row| (row.get::<i64, _>(0), row.get::<i64, _>(1)))
+            .collect::<Vec<_>>()
+    };
+
+    let sql = "SELECT customer_id, count(*) FROM limit_groups_test \
+               GROUP BY customer_id ORDER BY count(*) DESC LIMIT $1 OFFSET $2";
+    for (limit, offset, expected) in [
+        (3_i64, 2_i64, vec![(10, 10), (9, 9), (8, 8)]),
+        (5, 10, vec![(2, 2), (1, 1)]),
+    ] {
+        let rows = sqlx::query(sql)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&sharded)
+            .await?;
+        assert_eq!(groups(rows), expected, "LIMIT {limit} OFFSET {offset}");
+    }
+
+    // Without ORDER BY, any 4 complete groups.
+    let rows = sharded
+        .fetch_all(
+            "SELECT customer_id, count(*) FROM limit_groups_test GROUP BY customer_id LIMIT 4",
+        )
+        .await?;
+    let rows = groups(rows);
+    assert_eq!(rows.len(), 4);
+    assert!(
+        rows.iter().all(|(customer, count)| customer == count),
+        "{rows:?}"
+    );
+
+    cleanup(&sharded, "limit_groups_test").await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn limit_on_merged_groups() -> Result<(), Box<dyn std::error::Error>> {
     let sharded = connections_sqlx().await.get(1).cloned().unwrap();
     reset_table(
