@@ -1,1 +1,1 @@
-DROP TABLE IF EXISTS sql_regression_customers;
+DROP TABLE IF EXISTS sql_regression_samples;

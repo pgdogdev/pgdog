@@ -2,6 +2,6 @@
 -- tags: standard sharded
 -- transactional: true
 
-SELECT customer_id, COUNT(*) FROM sql_regression_customers GROUP BY customer_id ORDER BY COUNT(*) DESC LIMIT 3;
-SELECT customer_id, COUNT(*) FROM sql_regression_customers GROUP BY customer_id ORDER BY 2 DESC LIMIT 3 OFFSET 2;
-SELECT customer_id, COUNT(*) FROM sql_regression_customers GROUP BY customer_id HAVING COUNT(*) > 2 ORDER BY customer_id LIMIT 2 OFFSET 1;
+SELECT id, COUNT(*) FROM sql_regression_samples GROUP BY id ORDER BY COUNT(*) DESC LIMIT 3;
+SELECT id, COUNT(*) FROM sql_regression_samples GROUP BY id ORDER BY 2 DESC LIMIT 3 OFFSET 2;
+SELECT id, COUNT(*) FROM sql_regression_samples GROUP BY id HAVING COUNT(*) > 2 ORDER BY id LIMIT 2 OFFSET 1;
