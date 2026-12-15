@@ -641,6 +641,26 @@ INNER JOIN "subposts" ON "subposts"."account_id" = "subusers"."id"
 ORDER BY 1, 2, 3;
 
 -- case
+-- what: WITH clause attached to a cross-shard JOIN
+-- used by: Mastodon, which suggests the accounts that the accounts you follow also follow (friends of friends) with WITH first_degree AS (..) .. accounts JOIN follows .. JOIN account_stats ..
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/account_suggestions/friends_of_friends_source.rb#L10-L39
+-- 
+-- route select: 0
+-- sql: SELECT f.id FROM suborders f WHERE f.user_id = 1
+-- route select: 0,1
+-- sql: SELECT * FROM suborders o
+-- route select: 0,1
+-- sql: WITH first_degree(id) AS (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) SELECT u.id, o.id, p.id FROM subusers u JOIN (SELECT u.c1, u.c2, u.c3, u.c4 FROM unnest($2::pg_catalog._int8, $3::pg_catalog._int8, $4::pg_catalog._text, $5::pg_catalog._timestamptz) u(c1, c2, c3, c4)) o(id, user_id, state, created_at) ON o.id = u.id JOIN subposts p ON p.account_id = u.id WHERE o.user_id IN (SELECT * FROM first_degree) ORDER BY 1, 2, 3
+WITH first_degree AS (
+    SELECT f.id FROM suborders f WHERE f.user_id = 1
+)
+SELECT u.id, o.id, p.id FROM subusers u
+JOIN suborders o ON o.id = u.id
+JOIN subposts p ON p.account_id = u.id
+WHERE o.user_id IN (SELECT * FROM first_degree)
+ORDER BY 1, 2, 3;
+
+-- case
 -- what: .. WHERE id <= $1 AND id IN (SELECT .. FROM suborders o JOIN subusers u ON .. WHERE o.id >= $2)
 -- route select: 0,1
 -- sql: SELECT u.id FROM subusers u

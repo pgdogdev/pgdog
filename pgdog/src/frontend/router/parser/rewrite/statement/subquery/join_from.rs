@@ -129,10 +129,6 @@ fn parse_joins<'a>(
         return None;
     }
 
-    if select.with_clause().is_some() {
-        return None;
-    }
-
     let Ok(Node::JoinExpr(last_join)) = select.from_clause().into_iter().exactly_one() else {
         return None;
     };
@@ -156,6 +152,39 @@ fn parse_joins<'a>(
     };
 
     joins.reverse();
+
+    {
+        // If we have a WITH clause, it's possible for the table name in the FROM clause to refer
+        // to one of our CTEs (instead of a table).
+        //
+        // E.g., 'b' in
+        //   WITH b AS (..) SELECT .. JOIN b y ON ..
+        //
+        // If that was the case, we'd then fetch the table b instead of using the CTE b,
+        // so we don't rewrite JOINs with a table that has the same name of some CTE
+
+        let cte_names: Vec<&str> = match select.with_clause() {
+            Some(with) => with.ctes().iter().filter_map(|cte| cte.ctename()).collect(),
+            None => Vec::new(),
+        };
+
+        let is_cte = |table: &RangeVar| {
+            table.schemaname().is_none()
+                && table
+                    .relname()
+                    .is_some_and(|name| cte_names.contains(&name))
+        };
+
+        if is_cte(first_table) {
+            return None;
+        }
+
+        for (_, right_side) in &joins {
+            if is_cte(right_side.table) {
+                return None;
+            }
+        }
+    }
 
     Some((first_table, joins))
 }
@@ -439,7 +468,7 @@ mod tests {
         assert!(!is_rewritten("SELECT * FROM a x, b y WHERE x.c = y.c"));
 
         // If we have WITH, names in FROM can refer to CTEs (here, b refers to the CTE b)
-        // We don't tell CTEs apart from tables here yet, so we'd fetch the table b instead of using the CTE b
+        // We'd fetch the table b instead of using the CTE b, so we don't rewrite JOINs with a table that has the name of a CTE
         assert!(!is_rewritten(
             "WITH b AS (SELECT 1 AS c) SELECT * FROM a x JOIN b y ON x.c = y.c"
         ));
