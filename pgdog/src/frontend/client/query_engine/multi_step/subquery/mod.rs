@@ -4,7 +4,7 @@
 //! Please do not work on without discussing with @jkaczman first.
 
 use pg_raw_parse::{
-    Node, Owned, deparse,
+    Node, Owned,
     nodes::{RawStmt, SelectStmt},
 };
 
@@ -13,6 +13,8 @@ mod clause;
 mod evaluate;
 mod request;
 mod rewrite;
+
+use request::renumber_params_from_one;
 
 use pgdog_postgres_types::{Array, DataType};
 
@@ -183,12 +185,12 @@ impl<'ast> SubqueryMulti<'ast> {
 
         self.current_level_bind = new_bind;
 
-        let rewritten_outer_statement = deparse(new_ast.stmt())?.as_str().to_string();
+        let rewritten_outer_statement = renumber_params_from_one(new_ast.stmt())?;
 
         // Send the re-written statement
         self.send_query_string(
             engine,
-            rewritten_outer_statement.to_string(),
+            rewritten_outer_statement,
             context,
             // `is_subquery` = false will send the response right back to the client
             false,
@@ -218,14 +220,14 @@ impl<'ast> SubqueryMulti<'ast> {
             let (rewritten_subquery_ast, subquery_bind): (Owned<SelectStmt>, Bind) =
                 self.new_select_to_fetch_rows_of_subquery(subquery, current_statement)?;
 
-            let subquery_sql = deparse(&*rewritten_subquery_ast)?.as_str().to_string();
+            let subquery_statement = renumber_params_from_one(&*rewritten_subquery_ast)?;
 
             let current_level_bind = std::mem::replace(&mut self.current_level_bind, subquery_bind);
 
             let results = self
                 .send_query_string(
                     engine,
-                    subquery_sql.to_string(),
+                    subquery_statement,
                     context,
                     // 'is_subquery' will allow us to get the response back
                     true,
