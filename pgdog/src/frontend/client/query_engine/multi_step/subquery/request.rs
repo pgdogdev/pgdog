@@ -1,6 +1,6 @@
 //! Sending and receiving logic for subqueries
 
-use pg_raw_parse::deparse;
+use pg_raw_parse::{Node, NodeMut, deparse, make::owned, walk};
 
 use crate::{
     config::config,
@@ -24,7 +24,7 @@ impl<'a> SubqueryMulti<'a> {
     pub(crate) async fn send_query_string(
         &mut self,
         engine: &mut QueryEngine,
-        query_string: String,
+        statement: StatementToSend,
         context: &mut QueryEngineContext<'_>,
         is_subquery: bool,
         aliases_of_fetched_rows: Vec<String>,
@@ -32,7 +32,7 @@ impl<'a> SubqueryMulti<'a> {
         let mut client_request: ClientRequest = self
             .form_client_request(
                 engine,
-                query_string,
+                statement,
                 context,
                 is_subquery,
                 aliases_of_fetched_rows,
@@ -97,11 +97,11 @@ impl<'a> SubqueryMulti<'a> {
 
                     self.current_level_bind = new_bind;
 
-                    let rewritten_subquery_sql = deparse(new_ast.stmt())?.as_str().to_string();
+                    let rewritten_subquery = renumber_params_from_one(new_ast.stmt())?;
 
                     Box::pin(self.send_query_string(
                         engine,
-                        rewritten_subquery_sql,
+                        rewritten_subquery,
                         context,
                         true,
                         aliases_of_fetched_rows,
@@ -158,11 +158,18 @@ impl<'a> SubqueryMulti<'a> {
     async fn form_client_request(
         &self,
         engine: &mut QueryEngine,
-        mut query_string: String,
+        statement: StatementToSend,
         context: &mut QueryEngineContext<'_>,
         is_subquery: bool,
         aliases_of_fetched_rows: Vec<String>,
     ) -> Result<ClientRequest, Error> {
+        // TODO(jkaczman): we need to also update the original (top-lvl) ClientRequest's Bind
+        // to get rid of the evaluated params that are extra (self.top_level_bind)
+        let StatementToSend {
+            sql: query_string,
+            old_parameter_numbers,
+        } = statement;
+
         let mut client_request = {
             let mut bind = Bind::default();
 
@@ -171,34 +178,14 @@ impl<'a> SubqueryMulti<'a> {
                 bind.set_binary_results();
             }
 
-            let mut actual_param_index = 1;
-            let mut actual_param_index_str = format!("${actual_param_index}");
+            for number in old_parameter_numbers {
+                let old_bind_param = self
+                    .current_level_bind
+                    .parameter(number as usize - 1)
+                    .unwrap()
+                    .unwrap();
 
-            for index in 1..=self.current_level_bind.params_raw().len() {
-                // If we have a Bind parameter within the subquery, then we should
-                // include it in our Bind message. This also means that we have to rename
-                // it to a local scheme to the subquery itself (e.g., if the first
-                // one we encounter in the subquery is $2, needs to be renamed to $1)
-                //
-                // TODO(jkaczman): we need to also update the original (top-lvl) ClientRequest's Bind
-                // to get rid of the evaluated params that are extra (self.top_level_bind)
-                // TODO(jkaczman): This also won't work if we have 10 Bind params ($1 matching on $10)
-                let param_str = format!("${}", index);
-                if query_string.contains(param_str.as_str()) {
-                    query_string =
-                        query_string.replace(param_str.as_str(), actual_param_index_str.as_str());
-
-                    actual_param_index += 1;
-                    actual_param_index_str = format!("${}", actual_param_index);
-
-                    let old_bind_param = self
-                        .current_level_bind
-                        .parameter(index - 1)
-                        .unwrap()
-                        .unwrap();
-
-                    bind.push_param(old_bind_param.parameter().clone(), old_bind_param.format());
-                }
+                bind.push_param(old_bind_param.parameter().clone(), old_bind_param.format());
             }
 
             ClientRequest::from(vec![
@@ -226,4 +213,53 @@ impl<'a> SubqueryMulti<'a> {
 
         Ok(client_request)
     }
+}
+
+/// Represents the SQL that we'll send for some statement as well as the Bind parameters that we re-numbered to start at 1.
+pub(crate) struct StatementToSend {
+    pub(crate) sql: String,
+    /// The previous bind parameter numbers (e.g., 11, 12, 13 turned into 1, 2, 3, so this is 11, 12, 13)
+    pub(crate) old_parameter_numbers: Vec<i32>,
+}
+
+/// Re-numbers the Bind parameters in `statement` starting at $1 (in ascending order),
+/// and then de-parses `statement` into SQL text.
+///
+/// E.g., for INSERT INTO posts (id, text) SELECT .. FROM unnest($11, $12),
+/// we return INSERT INTO posts (id, text) SELECT .. FROM unnest($1, $2) with the `old_parameter_numbers` 11 and 12.
+pub(crate) fn renumber_params_from_one<'a>(
+    statement: impl Into<Node<'a>>,
+) -> Result<StatementToSend, Error> {
+    let statement: Node<'a> = statement.into();
+
+    let current_param_nums: Vec<i32> = {
+        let mut numbers = Vec::new();
+        walk::walk(statement, |node| {
+            if let Node::ParamRef(param) = node {
+                numbers.push(param.number);
+            }
+        });
+
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers
+    };
+
+    let renumbered_statement = owned(|mem| {
+        let mut statement = mem.make_unique(statement);
+        walk::walk_mut(statement.as_mut(), |node| {
+            if let NodeMut::ParamRef(param) = node {
+                let new_number =
+                    current_param_nums.partition_point(|number| *number < param.number) + 1;
+                param.set_number(new_number as i32);
+            }
+        });
+
+        mem.make_raw_stmt(statement)
+    });
+
+    Ok(StatementToSend {
+        sql: deparse(renumbered_statement.stmt())?.as_str().to_string(),
+        old_parameter_numbers: current_param_nums,
+    })
 }

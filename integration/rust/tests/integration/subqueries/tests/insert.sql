@@ -275,6 +275,26 @@ INSERT INTO subpackages (user_id) SELECT id FROM subusers WHERE status = 'none'
 INSERT INTO subposts (id, account_id, reblog_of_id) SELECT id + 100, $1::bigint, id FROM subposts
 
 -- case
+-- what: INSERT INTO <st1> SELECT .. with 10 or more bind parameters 
+-- $1 = 2
+-- $2 = 1
+-- $3 = boost
+-- $4 = 1
+-- $5 = 2
+-- $6 = 3
+-- $7 = 4
+-- $8 = 5
+-- $9 = 6
+-- $10 = 7
+-- route select: 0,1
+-- sql: SELECT id + 1000, $1::bigint, $2::bigint, $3::text FROM subposts WHERE id IN ($4, $5, $6, $7, $8, $9, $10)
+-- route insert: 0
+-- sql: INSERT INTO subposts (id, account_id, reblog_of_id, text) SELECT u.c1, u.c2, u.c3, u.c4 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8, $3::pg_catalog._int8, $4::pg_catalog._text) u(c1, c2, c3, c4)
+-- verify: SELECT * FROM subposts ORDER BY id
+
+INSERT INTO subposts (id, account_id, reblog_of_id, text) SELECT id + 1000, $1::bigint, $2::bigint, $3::text FROM subposts WHERE id IN ($4, $5, $6, $7, $8, $9, $10)
+
+-- case
 -- what: INSERT INTO <st1> SELECT $1, .. FROM <st2> (with uncast bind parameters)
 --       This is the statement that Mastodon sends for boosts (Status::SafeReblogInsert)
 --       Postgres is able to infer the type of each parameter based on the associated column that the parameter 'goes into', e.g., $3 is a timestamptz as it fills the shipped_at column which is of the tiemstamptz type.
