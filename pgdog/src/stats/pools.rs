@@ -129,12 +129,12 @@ impl Pools {
 
                     max_connections.push(Measurement {
                         labels: labels.clone(),
-                        measurement: state.config.max.into(),
+                        measurement: state.max_pool_size.into(),
                     });
 
                     min_connections.push(Measurement {
                         labels: labels.clone(),
-                        measurement: state.config.min.into(),
+                        measurement: state.min_pool_size.into(),
                     });
 
                     cl_waiting.push(Measurement {

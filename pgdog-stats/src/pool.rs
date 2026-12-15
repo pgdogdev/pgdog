@@ -297,9 +297,12 @@ pub struct State {
     pub online: bool,
     /// Pool has no idle connections.
     pub empty: bool,
-    /// Pool configuration.
-    #[serde(skip)]
-    pub config: PoolConfig,
+    /// Minimum pool size for the current pool role.
+    #[serde(default)]
+    pub min_pool_size: usize,
+    /// Maximum pool size for the current pool role.
+    #[serde(default)]
+    pub max_pool_size: usize,
     /// The pool is paused.
     pub paused: bool,
     /// Number of clients waiting for a connection.

@@ -1,65 +1,42 @@
-use std::{
-    ops::{Deref, DerefMut},
-    time::Duration,
-};
+use std::time::Duration;
 
+use pgdog_stats::State;
 use tokio::time::Instant;
 
 use super::Pool;
 
-/// Pool state.
-#[derive(Debug)]
-pub(crate) struct State {
-    inner: pgdog_stats::State,
-}
-
-impl Deref for State {
-    type Target = pgdog_stats::State;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for State {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-impl State {
-    pub(super) fn get(pool: &Pool) -> Self {
+impl Pool {
+    /// Pool state.
+    pub(crate) fn state(&self) -> State {
         let now = Instant::now();
-        let lsn_stats = pool.lsn_stats();
-        let config = pool.config().clone();
-        let guard = pool.lock();
+        let lsn_stats = self.lsn_stats();
+        let guard = self.lock();
 
         State {
-            inner: pgdog_stats::State {
-                checked_out: guard.checked_out(),
-                idle: guard.idle(),
-                total: guard.total(),
-                online: guard.online,
-                empty: guard.idle() == 0,
-                config,
-                paused: guard.paused,
-                waiting: guard.waiting.len(),
-                errors: guard.errors,
-                out_of_sync: guard.out_of_sync,
-                re_synced: guard.re_synced,
-                locked: guard.count_locked_connections(),
-                stats: *guard.stats,
-                maxwait: guard
-                    .waiting
-                    .iter()
-                    .next()
-                    .map(|req| now.duration_since(req.request.created_at))
-                    .unwrap_or(Duration::ZERO),
-                pooler_mode: pool.config().pooler_mode,
-                replica_lag: guard.replica_lag,
-                force_close: guard.force_close,
-                lsn_stats: *lsn_stats,
-            },
+            checked_out: guard.checked_out(),
+            idle: guard.idle(),
+            total: guard.total(),
+            online: guard.online,
+            empty: guard.idle() == 0,
+            min_pool_size: guard.min(),
+            max_pool_size: guard.max(),
+            paused: guard.paused,
+            waiting: guard.waiting.len(),
+            errors: guard.errors,
+            out_of_sync: guard.out_of_sync,
+            re_synced: guard.re_synced,
+            locked: guard.count_locked_connections(),
+            stats: *guard.stats,
+            maxwait: guard
+                .waiting
+                .iter()
+                .next()
+                .map(|req| now.duration_since(req.request.created_at))
+                .unwrap_or(Duration::ZERO),
+            pooler_mode: self.config().pooler_mode,
+            replica_lag: guard.replica_lag,
+            force_close: guard.force_close,
+            lsn_stats: *lsn_stats,
         }
     }
 }
