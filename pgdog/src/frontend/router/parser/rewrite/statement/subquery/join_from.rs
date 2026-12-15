@@ -24,10 +24,13 @@ struct JoinRightSide<'a> {
 }
 
 impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
-    pub(crate) fn handle_subquery_in_join_from(&self) -> Option<Subquery> {
-        let (first_table, join, right_side) = parse_join(self.outer_stmt)?;
+    pub(crate) fn handle_subquery_in_join_from(&self) -> Vec<Subquery> {
+        let Some((first_table, joins)) = parse_joins(self.outer_stmt) else {
+            return Vec::new();
+        };
 
-        // If we have JOINs where one of the two tables isn't sharded, all rows of that table are on all shards, so we send those JOINs as-is
+        // If the first table isn't sharded, then it's omni, so all rows from that first table are on all shards,
+        // therefore we send those JOINs as-is
         //
         // TODO(jkaczman): LEFT JOINs from tables that aren't sharded to sharded tables return extra rows
         // E.g., for SELECT s.state, u.id FROM states s LEFT JOIN users u ON u.state = s.state, if the only user in CA is user 3 on Shard B:
@@ -35,20 +38,71 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
         // - Shard B: the state CA and user 3 are on Shard B, so Shard B returns (CA, 3)
         // The client receives both rows, but Postgres only returns (CA, 3)
         // We should fetch users from all shards first and then send the statement to one shard, since all shards would then return the same rows
-        if !self.is_table_sharded(first_table) || !self.is_table_sharded(right_side.table) {
-            return None;
+        if !self.is_table_sharded(first_table) {
+            return Vec::new();
         }
 
         let parser = StatementParser::new(self.outer_stmt, None, self.statement_rewrite.schema);
-        if parser.is_joined_on_sharding_keys(join, right_side.name) {
-            return None;
-        }
 
-        Some(Subquery::JoinFrom(JoinFetch {
-            location: right_side.table.location,
-            name: right_side.name.to_string(),
-            columns: columns_needed_from_table(self.outer_stmt, join, right_side.name),
-        }))
+        // We traverse left to right.
+        //
+        // We don't fetch the first table; each shard uses its own rows that it already has for the first table.
+        // We don't fetch omnisharded tables as they're present on all shards and don't need to be specially handled by us.
+        // We don't fetch sharded tables if:
+        //  - the JOIN compares their sharding key with the sharding key of the first table
+        //  - or to some sharded table to their left that we didn't fetch (transitively, by this same rule)
+        //
+        // We fetch all other tables.
+        //
+        // E.g., in .. FROM users u LEFT JOIN orders o ON o.id = u.id LEFT JOIN orders m ON m.user_id = u.id,
+        // - we don't fetch tables u and m
+        // - we fetch table o
+        let tables_to_fetch: Vec<&JoinRightSide<'_>> = {
+            let mut names_of_tables_we_dont_fetch: Vec<&str> = Vec::new();
+
+            // We don't read the column names in aliases such as users u(status, id), so we can't tell which columns belonging to table u are sharding keys
+            if first_table
+                .alias()
+                .is_none_or(|alias| alias.colnames().is_empty())
+                && let Some(name_of_first_table) = name_of(first_table)
+            {
+                names_of_tables_we_dont_fetch.push(name_of_first_table);
+            }
+
+            let mut tables_to_fetch = Vec::new();
+            for (join, right_side) in &joins {
+                if !self.is_table_sharded(right_side.table)
+                    || parser.is_joined_on_sharding_keys(
+                        join,
+                        right_side.name,
+                        &names_of_tables_we_dont_fetch,
+                    )
+                {
+                    names_of_tables_we_dont_fetch.push(right_side.name);
+                } else {
+                    tables_to_fetch.push(right_side);
+                }
+            }
+
+            tables_to_fetch
+        };
+
+        let all_joins: Vec<&JoinExpr> = joins.iter().map(|(join, _)| *join).collect();
+
+        tables_to_fetch
+            .into_iter()
+            .map(|right_side| {
+                Subquery::JoinFrom(JoinFetch {
+                    location: right_side.table.location,
+                    name: right_side.name.to_string(),
+                    columns: columns_needed_from_table(
+                        self.outer_stmt,
+                        &all_joins,
+                        right_side.name,
+                    ),
+                })
+            })
+            .collect()
     }
 
     fn is_table_sharded(&self, table: &RangeVar) -> bool {
@@ -61,10 +115,12 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     }
 }
 
-/// Returns the first table, the JOIN and the right side of the JOIN, if `outer_stmt` is SELECT .. FROM <first table> [LEFT | CROSS | NATURAL] JOIN <right side> .. (without WITH or FOR UPDATE)
-/// E.g., for SELECT .. FROM users x JOIN orders y ON x.status = y.status, we return users x, the JOIN and orders y
+/// Returns the first table and the JOINs (from left to right) if `outer_stmt` is SELECT .. FROM <first table> [LEFT | CROSS | NATURAL] JOIN <right side> .. [more JOINs] (without WITH or FOR UPDATE)
+/// E.g., we return table users x and the JOINs with tables orders y and items z for SELECT .. FROM users x JOIN orders y ON .. JOIN items z ON ..
 /// Returns None for all other statements, e.g., SELECT .. FROM users x RIGHT JOIN orders y ON ..
-fn parse_join<'a>(outer_stmt: Node<'a>) -> Option<(&'a RangeVar, &'a JoinExpr, JoinRightSide<'a>)> {
+fn parse_joins<'a>(
+    outer_stmt: Node<'a>,
+) -> Option<(&'a RangeVar, Vec<(&'a JoinExpr, JoinRightSide<'a>)>)> {
     let Node::SelectStmt(select) = outer_stmt else {
         return None;
     };
@@ -77,19 +133,31 @@ fn parse_join<'a>(outer_stmt: Node<'a>) -> Option<(&'a RangeVar, &'a JoinExpr, J
         return None;
     }
 
-    let Ok(Node::JoinExpr(join)) = select.from_clause().into_iter().exactly_one() else {
+    let Ok(Node::JoinExpr(last_join)) = select.from_clause().into_iter().exactly_one() else {
         return None;
     };
 
-    if !matches!(join.jointype, JoinType::JOIN_INNER | JoinType::JOIN_LEFT) {
-        return None;
-    }
+    // first table is at the bottom of the left sides
+    // (Postgres parses x JOIN y JOIN z as: (x JOIN y) JOIN z)
+    let mut joins = Vec::new();
+    let mut join = last_join;
+    let first_table = loop {
+        if !matches!(join.jointype, JoinType::JOIN_INNER | JoinType::JOIN_LEFT) {
+            return None;
+        }
 
-    let Node::RangeVar(first_table) = join.larg() else {
-        return None;
+        joins.push((join, parse_right_side(join)?));
+
+        match join.larg() {
+            Node::RangeVar(first_table) => break first_table,
+            Node::JoinExpr(join_on_the_left) => join = join_on_the_left,
+            _ => return None,
+        }
     };
 
-    Some((first_table, join, parse_right_side(join)?))
+    joins.reverse();
+
+    Some((first_table, joins))
 }
 
 /// Returns the right side of `join` if the right side is a table, e.g., orders y in .. JOIN orders y ON ..
@@ -124,8 +192,15 @@ fn parse_right_side<'a>(join: &'a JoinExpr) -> Option<JoinRightSide<'a>> {
 /// - `stmt` could refer to columns belonging to y without 'y.' in front (e.g., status, y.*, whole row y, USING (status) or an alias from JOIN)
 /// - another table in `stmt` is also called y, since y.status could then maybe be a column belonging to that table
 /// - `stmt` doesn't need any columns belonging to y (e.g., .. CROSS JOIN users y), since the number of rows of y is the length of the unnest(..) arrays (one per column)
-fn columns_needed_from_table(stmt: Node<'_>, join: &JoinExpr, name: &str) -> Option<Vec<String>> {
-    if join.is_natural || !join.using_clause().is_empty() || join.alias().is_some() {
+fn columns_needed_from_table(
+    stmt: Node<'_>,
+    joins: &[&JoinExpr],
+    name: &str,
+) -> Option<Vec<String>> {
+    if joins
+        .iter()
+        .any(|join| join.is_natural || !join.using_clause().is_empty() || join.alias().is_some())
+    {
         return None;
     }
 
@@ -192,21 +267,22 @@ pub(crate) fn table_at_location(stmt: Node<'_>, location: i32) -> Option<&RangeV
 mod tests {
     use super::*;
 
-    /// Returns true if `parse_join` accepts `sql`
+    /// Returns true if `parse_joins` accepts `sql`
     /// E.g., we return true for SELECT * FROM a x JOIN b y ON x.c = y.c and false for SELECT * FROM a x RIGHT JOIN b y ON x.c = y.c
     ///
-    /// `parse_join` doesn't read the sharding config, so a and b don't have to be sharded tables in these tests
+    /// `parse_joins` doesn't read the sharding config, so tables a and b don't have to be sharded tables in these tests
     fn is_rewritten(sql: &str) -> bool {
         let raw = pg_raw_parse::parse(sql).unwrap();
-        parse_join(raw.stmts().next().unwrap()).is_some()
+        parse_joins(raw.stmts().next().unwrap()).is_some()
     }
 
     // Returns the columns belonging to y that we fetch for `sql` (None for all columns)
     fn columns_needed(sql: &str) -> Option<Vec<String>> {
         let raw = pg_raw_parse::parse(sql).unwrap();
         let stmt = raw.stmts().next().unwrap();
-        let (_, join, right_side) = parse_join(stmt).unwrap();
-        columns_needed_from_table(stmt, join, right_side.name)
+        let (_, joins) = parse_joins(stmt).unwrap();
+        let (join, right_side) = &joins[0];
+        columns_needed_from_table(stmt, &[*join], right_side.name)
     }
 
     // This tests that we fetch the columns belonging to y that the statement needs (in the order of the statement)
@@ -281,16 +357,21 @@ mod tests {
         assert_eq!(columns_needed("SELECT x.c FROM a x CROSS JOIN b y"), None);
     }
 
-    // This tests that `parse_join` accepts SELECT * FROM a x JOIN b y ON x.c = y.c
+    // This tests that `parse_joins` accepts SELECT * FROM a x JOIN b y ON x.c = y.c
     // If a and b are sharded tables and c isn't the sharding key of both tables, we fetch y for this JOIN
     // Fetching y means that we read all rows of b from all shards first and then send the statement to all shards with those rows in place of b y
     // The tests below change parts of this statement (e.g., RIGHT JOIN instead of JOIN)
     #[test]
     fn test_join_is_rewritten() {
         assert!(is_rewritten("SELECT * FROM a x JOIN b y ON x.c = y.c"));
+
+        // JOINs between three tables, where we fetch the tables that aren't joined on the sharding keys to a table that we don't fetch
+        assert!(is_rewritten(
+            "SELECT * FROM a x JOIN b y ON x.c = y.c JOIN d z ON z.c = y.c"
+        ));
     }
 
-    // This tests that `parse_join` rejects the JOINs that we can't rewrite by fetching y
+    // This tests that `parse_joins` rejects the JOINs that we can't rewrite by fetching table y
     // We send these JOINs to the shards as-is
     #[test]
     fn test_joins_that_we_cant_rewrite() {
@@ -323,7 +404,7 @@ mod tests {
         ));
     }
 
-    // This tests that `parse_join` rejects the JOINs that we could rewrite by fetching y, but don't rewrite yet
+    // This tests that `parse_joins` rejects the JOINs that we could rewrite by fetching table y, but don't rewrite yet
     //
     // Why aren't these JOINs in the subquery suite (tests/select.sql)?
     // Because the suite compares the rows that the client receives with the rows that Postgres returns
@@ -352,11 +433,6 @@ mod tests {
         // The sharding config only lists tables, so we can't tell whether the derived table (SELECT c FROM a) x is sharded
         assert!(!is_rewritten(
             "SELECT * FROM (SELECT c FROM a) x JOIN b y ON x.c = y.c"
-        ));
-
-        // For JOINs between three tables, we'd have to pick which tables stay on the shards and which tables we fetch
-        assert!(!is_rewritten(
-            "SELECT * FROM a x JOIN b y ON x.c = y.c JOIN d z ON z.c = y.c"
         ));
 
         // FROM a x, b y joins the tables with a comma and a condition in WHERE, which we don't rewrite yet (only JOIN .. ON ..)

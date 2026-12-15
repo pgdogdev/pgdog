@@ -668,16 +668,17 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
         }
     }
 
-    /// Returns true if the ON clause of `join` compares the sharding keys of both tables with `=` and both tables have the same `ShardingFunction`
-    /// E.g., we return true for .. FROM users x JOIN orders y ON x.id = y.user_id (users sharded by id, orders sharded by user_id)
-    /// The rows of x and y that the JOIN joins fundamentally align to the same shard, so we send the statement as-is
+    /// Returns true if the ON clause of `join` compares the sharding key of the table after JOIN (`right_side_name`) with `=` to the sharding key of a table in `names_of_tables_we_dont_fetch`, and both tables have the same `ShardingFunction`
+    /// E.g., we return true for .. FROM users x JOIN orders y ON x.id = y.user_id (table users sharded by column id, table orders by column user_id, and we don't fetch table x)
+    /// The rows of x and y that the JOIN joins fundamentally align to the same shard, so we don't fetch table y either
     ///
-    /// If we return false, we fetch y from all shards first and rewrite the statement
+    /// If we return false, we fetch table y from all shards first and rewrite the statement
     /// E.g., we return false for ON x.status = y.status, since users and orders with the same status can be on different shards
     pub(crate) fn is_joined_on_sharding_keys(
         &self,
         join: &'a nodes::JoinExpr,
         right_side_name: &str,
+        names_of_tables_we_dont_fetch: &[&str],
     ) -> bool {
         let Node::SelectStmt(select) = self.stmt else {
             return false;
@@ -705,9 +706,9 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             for (right_side_column, other_column) in [(a, b), (b, a)] {
                 // We skip y.user_id = y.user_id (both columns belong to y) and y.user_id = id (we don't look up which table id belongs to)
                 if right_side_column.table != Some(right_side_name)
-                    || other_column
-                        .table
-                        .is_none_or(|table| table == right_side_name)
+                    || other_column.table.is_none_or(|table| {
+                        table == right_side_name || !names_of_tables_we_dont_fetch.contains(&table)
+                    })
                 {
                     continue;
                 }
@@ -1743,6 +1744,7 @@ mod test {
         }
     }
 
+    /// Test helper.
     /// Returns what `is_joined_on_sharding_keys` returns for the first JOIN in `stmt`, where y is the table after JOIN
     /// E.g., we return true for SELECT * FROM sharded x JOIN sharded y ON x.id = y.id, since x.id and y.id are both sharding keys
     fn joined_on_sharding_keys(stmt: &str) -> bool {
@@ -1755,7 +1757,19 @@ mod test {
         let Some(Node::JoinExpr(join)) = select.from_clause().into_iter().next() else {
             panic!("no JOIN");
         };
-        StatementParser::new(stmt, None, &schema).is_joined_on_sharding_keys(join, "y")
+        let Node::RangeVar(first_table) = join.larg() else {
+            panic!("no first table");
+        };
+        let name_of_first_table = first_table
+            .alias()
+            .and_then(|alias| alias.aliasname())
+            .or(first_table.relname())
+            .unwrap();
+        StatementParser::new(stmt, None, &schema).is_joined_on_sharding_keys(
+            join,
+            "y",
+            &[name_of_first_table],
+        )
     }
 
     // This tests that we send JOINs on x.id = y.id to the shards as-is (without fetching y)

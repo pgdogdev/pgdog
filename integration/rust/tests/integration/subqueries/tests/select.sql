@@ -559,6 +559,88 @@ WHERE x.id = $1
 ORDER BY 1, 2;
 
 -- case
+-- what: LEFT JOIN, LEFT JOIN, where the first LEFT JOIN isn't on the sharding keys
+-- used by: Mastodon, which LEFT JOINs accounts to follows, account_stats and users to list the accounts that users follow
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/controllers/api/v1/accounts/following_accounts_controller.rb#L32-L37
+-- $1 = 1
+-- route select: 0,1
+-- sql: SELECT o.id, o.user_id FROM suborders o
+-- route select: 0,1
+-- sql: SELECT u.id, o.id, m.id FROM subusers u LEFT JOIN (SELECT u.c1, u.c2 FROM unnest($2::pg_catalog._int8, $3::pg_catalog._int8) u(c1, c2)) o(id, user_id) ON o.id = u.id LEFT JOIN suborders m ON m.user_id = u.id WHERE o.user_id = $1 ORDER BY 1, 2, 3
+SELECT u.id, o.id, m.id FROM subusers u
+LEFT JOIN suborders o ON o.id = u.id
+LEFT JOIN suborders m ON m.user_id = u.id
+WHERE o.user_id = $1
+ORDER BY 1, 2, 3;
+
+-- case
+-- what: if we receive JOINs on the sharding keys (here being o.user_id = y.id) to tables that we're already fetching (in this case, table y is joined on x.status = y.status), we then fetch table o too
+-- used by: Mastodon, which LEFT JOINs statuses to corresponding reblogs as well as to the accounts of those reblogs to list the statuses of accounts
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/lib/account_statuses_filter.rb#L49-L58
+-- route select: 0,1
+-- sql: SELECT y.id, y.status FROM subusers y
+-- route select: 0,1
+-- sql: SELECT o.id, o.user_id FROM suborders o
+-- route select: 0,1
+-- sql: SELECT x.id, y.id, o.id FROM subusers x JOIN (SELECT u.c1, u.c2 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text) u(c1, c2)) y(id, status) ON x.status = y.status JOIN (SELECT u.c1, u.c2 FROM unnest($3::pg_catalog._int8, $4::pg_catalog._int8) u(c1, c2)) o(id, user_id) ON o.user_id = y.id ORDER BY 1, 2, 3
+SELECT x.id, y.id, o.id FROM subusers x
+JOIN subusers y ON x.status = y.status
+JOIN suborders o ON o.user_id = y.id
+ORDER BY 1, 2, 3;
+
+-- case
+-- what: three tables joined on the sharding keys
+-- used by: Mastodon, which joins accounts to account_stats and users on the account id to list accounts
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/controllers/api/v1/accounts/following_accounts_controller.rb#L32-L34
+-- route select: 0,1
+-- sql: SELECT u.id, o.id, o2.id FROM subusers u JOIN suborders o ON o.user_id = u.id JOIN suborders o2 ON o2.user_id = u.id ORDER BY 1, 2, 3
+SELECT u.id, o.id, o2.id FROM subusers u
+JOIN suborders o ON o.user_id = u.id
+JOIN suborders o2 ON o2.user_id = u.id
+ORDER BY 1, 2, 3;
+
+-- case
+-- what: if we have tables that aren't sharded (substates) between sharded tables, we don't fetch them
+--       We fetch table u (column o.id isn't a sharding key), and don't fetch table substates seperately, since all shards have all necessary rows of that table w/o our help.
+-- route select: 0,1
+-- sql: SELECT u.username, u.id FROM subusers u
+-- route select: 0,1
+-- sql: SELECT o.id, s.shipping, u.username FROM suborders o JOIN substates s ON s.state = o.state JOIN (SELECT u.c1, u.c2 FROM unnest($1::pg_catalog._text, $2::pg_catalog._int8) u(c1, c2)) u(username, id) ON u.id = o.id ORDER BY 1
+SELECT o.id, s.shipping, u.username FROM suborders o
+JOIN substates s ON s.state = o.state
+JOIN subusers u ON u.id = o.id
+ORDER BY 1;
+
+-- case
+-- what: four tables, where only the first JOIN isn't on the sharding keys
+-- used by: Mastodon, which joins lists to list_accounts, accounts and users to find the lists that new statuses would go to
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/concerns/account/interactions.rb#L261-L265
+-- $1 = 1
+-- route select: 0,1
+-- sql: SELECT la.id, la.user_id FROM suborders la
+-- route select: 0,1
+-- sql: SELECT l.id, a.username, mine.id FROM suborders l JOIN (SELECT u.c1, u.c2 FROM unnest($2::pg_catalog._int8, $3::pg_catalog._int8) u(c1, c2)) la(id, user_id) ON la.id = l.id JOIN subusers a ON a.id = l.user_id JOIN suborders mine ON mine.user_id = a.id WHERE la.user_id = $1 ORDER BY 1, 3
+SELECT l.id, a.username, mine.id FROM suborders l
+JOIN suborders la ON la.id = l.id
+JOIN subusers a ON a.id = l.user_id
+JOIN suborders mine ON mine.user_id = a.id
+WHERE la.user_id = $1
+ORDER BY 1, 3;
+
+-- case
+-- what: Uses three tables without aliases where only the first JOIN isn't on the sharding keys
+-- used by: Mastodon, which writes JOINs without aliases (Rails), e.g., for the lists that new statuses go to
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/concerns/account/interactions.rb#L261-L265
+-- route select: 0,1
+-- sql: SELECT suborders.id FROM suborders
+-- route select: 0,1
+-- sql: SELECT subusers.id, suborders.id, subposts.id FROM subusers JOIN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) suborders(id) ON suborders.id = subusers.id JOIN subposts ON subposts.account_id = subusers.id ORDER BY 1, 2, 3
+SELECT "subusers"."id", "suborders"."id", "subposts"."id" FROM "subusers"
+INNER JOIN "suborders" ON "suborders"."id" = "subusers"."id"
+INNER JOIN "subposts" ON "subposts"."account_id" = "subusers"."id"
+ORDER BY 1, 2, 3;
+
+-- case
 -- what: .. WHERE id <= $1 AND id IN (SELECT .. FROM suborders o JOIN subusers u ON .. WHERE o.id >= $2)
 -- route select: 0,1
 -- sql: SELECT u.id FROM subusers u
