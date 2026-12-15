@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+#
+# Install Linux dependencies for the Ubuntu builder
+# used for all binaries in the workspace.
+#
+# Ubuntu is used as the base image for all Docker images
+# we distribute.
+#
 set -euo pipefail
 
 # aws-lc-sys needs CMake and Clang. pg-internals also builds PostgreSQL.

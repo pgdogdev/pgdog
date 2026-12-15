@@ -52,7 +52,7 @@ jobs:
 
       - name: Build .deb
         if: matrix.deb
-        run: bash .github/scripts/release/package-deb.sh
+        run: bash .github/scripts/release/package-deb.sh pgdog
 
       - name: Upload to release
         env:
