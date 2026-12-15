@@ -13,7 +13,7 @@ use crate::{
 
 /// Pool configuration.
 #[serde_as]
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, JsonSchema)]
 pub struct PoolConfig {
     /// Minimum connections that should be in the pool.
     pub min: usize,
@@ -125,6 +125,11 @@ pub struct PoolConfig {
     pub resharding_only: bool,
     /// LB weight.
     pub lb_weight: u8,
+    /// Labels.
+    pub labels: Vec<String>,
+    /// Labels are required for this host to be included in the load balancer
+    /// target list.
+    pub label_required: bool,
     /// Query cancellation timeout.
     #[serde_as(as = "DurationMilliSeconds")]
     pub cancel_timeout: Duration,
@@ -232,6 +237,8 @@ impl PoolConfig {
             role_detection: database.is_role_auto(),
             resharding_only: database.resharding_only,
             lb_weight: database.lb_weight,
+            labels: database.labels.clone(),
+            label_required: database.label_required,
             ..Default::default()
         }
     }
@@ -297,6 +304,8 @@ impl Default for PoolConfig {
             role_detection: false,
             resharding_only: false,
             lb_weight: 255,
+            labels: vec![],
+            label_required: false,
             cancel_timeout: Duration::from_secs(5),
         }
     }
@@ -346,7 +355,7 @@ mod test {
     #[test]
     fn settings_render_durations_as_milliseconds() {
         let config = PoolConfig::default();
-        let value = serde_json::to_value(config).unwrap();
+        let value = serde_json::to_value(&config).unwrap();
 
         assert_eq!(value["checkout_timeout"], 5000);
         assert_eq!(value["cancel_timeout"], 5000);
@@ -413,6 +422,17 @@ mod test {
             &User::default(),
         );
         assert!(!config.role_detection);
+    }
+
+    #[test]
+    fn labels_come_from_database() {
+        let mut database = database(Role::Replica);
+        database.labels = vec!["analytics".into()];
+        database.label_required = true;
+
+        let config = resolve(&General::default(), &database, &User::default());
+        assert_eq!(&*config.labels, ["analytics"]);
+        assert!(config.label_required);
     }
 
     #[test]

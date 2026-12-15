@@ -1420,9 +1420,9 @@ fn target(spec: &Spec) -> Target {
     let mut config = create_test_pool_config("127.0.0.1", 5432);
     config.address.configured_role = spec.role;
     if let Some(label) = spec.label {
-        config.address.labels = vec![label.into()];
+        config.config.labels = vec![label.into()];
     }
-    config.address.label_required = spec.label_required;
+    config.config.label_required = spec.label_required;
     config.config.resharding_only = spec.resharding_only;
 
     let target = Target::new(Pool::new(&config), spec.role);
