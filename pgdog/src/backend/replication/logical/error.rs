@@ -293,11 +293,6 @@ pub(crate) enum Error {
     #[error("only some replication slots \"{0}_<shard>\" exist; create all of them or none")]
     ReshardingSlotsPartial(String),
 
-    #[error(
-        "resharding {key} stopped at stage {stage} and cannot resume; abort it with WITH (abort) and start again"
-    )]
-    ReshardingNotResumable { key: String, stage: String },
-
     #[error("no unfinished resharding {0}")]
     NoResharding(String),
 

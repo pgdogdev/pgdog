@@ -165,7 +165,6 @@ impl ReplicationSlot<Permanent> {
             return Err(Error::ReplicationSlotWalLost(self.name.clone()));
         }
         self.inner.update_lsn(&mut server).await?;
-        self.mark_existing();
 
         info!(
             "using existing replication slot \"{}\" at lsn {} [{}]",
@@ -178,13 +177,16 @@ impl ReplicationSlot<Permanent> {
     }
 
     pub(crate) async fn reuse_or_create(&self) -> Result<(), Error> {
-        match self.verify_exists().await {
-            Err(Error::MissingReplicationSlot(_)) => {
-                self.mark_owned();
-                self.create().await
-            }
-            result => result,
+        let found = match self.verify_exists().await {
+            Ok(()) => true,
+            Err(Error::MissingReplicationSlot(_)) => false,
+            Err(err) => return Err(err),
+        };
+        self.set_existing(found);
+        if !found {
+            self.create_permanent().await?;
         }
+        Ok(())
     }
 
     async fn create_permanent(&self) -> Result<(), Error> {
@@ -429,19 +431,14 @@ impl ReplicationSlotInner {
         self.remove_on_drop.store(false, Ordering::Release);
     }
 
-    /// Whether cleanup must keep the slot: it was on the backend before the
-    /// run, so the run does not own it.
+    /// Whether cleanup must keep the slot: the run neither created nor
+    /// claimed it.
     pub(crate) fn existing(&self) -> bool {
         self.existing.load(Ordering::Acquire)
     }
 
-    pub(crate) fn mark_existing(&self) {
-        self.existing.store(true, Ordering::Release);
-    }
-
-    /// This run creates the slot, so cleanup may drop it.
-    pub(crate) fn mark_owned(&self) {
-        self.existing.store(false, Ordering::Release);
+    pub(crate) fn set_existing(&self, existing: bool) {
+        self.existing.store(existing, Ordering::Release);
     }
 
     fn status_key(&self) -> String {
