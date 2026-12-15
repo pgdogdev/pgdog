@@ -61,6 +61,10 @@ pub struct Column {
     pub is_primary_key: bool,
     #[serde(default)]
     pub is_generated: bool,
+    // The schema of the column's type in pg_type (e.g., "pg_catalog" for timestamptz).
+    pub udt_schema: String,
+    // The name of the column's type in pg_type (e.g., "timestamptz" where `data_type` is "timestamp with time zone").
+    pub udt_name: String,
     pub foreign_keys: Vec<ForeignKey>,
 }
 
