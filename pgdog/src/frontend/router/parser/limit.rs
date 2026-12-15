@@ -228,6 +228,23 @@ mod test {
     }
 
     #[test]
+    fn null_and_negative_parameters() {
+        // NULL is no limit and no offset (ExecLimit in nodeLimit.c).
+        let null = Bind::new_params("", &[Parameter::new_null(), Parameter::new_null()]);
+        assert_eq!(
+            limit("SELECT 1 LIMIT $1 OFFSET $2", Some(&null)).unwrap(),
+            Limit::default()
+        );
+
+        // Postgres rejects a negative value on every shard; PgDog doesn't page.
+        let negative = Bind::new_params("", &[Parameter::new(b"-1"), Parameter::new(b"-2")]);
+        assert_eq!(
+            limit("SELECT 1 LIMIT $1 OFFSET $2", Some(&negative)).unwrap(),
+            Limit::default()
+        );
+    }
+
+    #[test]
     fn rejects_values_pgdog_cannot_compute() {
         for sql in [
             "SELECT 1 LIMIT (SELECT 1)",

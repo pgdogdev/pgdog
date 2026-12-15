@@ -86,6 +86,65 @@ async fn limit_across_shards() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
+async fn null_and_negative_bound_limit_across_shards() -> Result<(), Box<dyn std::error::Error>> {
+    let sharded = connections_sqlx().await.get(1).cloned().unwrap();
+    reset_table(
+        &sharded,
+        "limit_null_test",
+        "(value INTEGER, customer_id BIGINT)",
+    )
+    .await?;
+    seed(
+        &sharded,
+        0,
+        "INSERT INTO limit_null_test(value) VALUES (1), (2), (3), (4), (5)",
+    )
+    .await?;
+    seed(
+        &sharded,
+        1,
+        "INSERT INTO limit_null_test(value) VALUES (6), (7), (8), (9), (10)",
+    )
+    .await?;
+
+    // One connection: an error must not close it.
+    let mut conn = sharded.acquire().await?;
+    let sql = "SELECT value FROM limit_null_test ORDER BY value LIMIT $1 OFFSET $2";
+
+    // NULL is no limit and no offset, as in Postgres.
+    for (limit, offset, expected) in [
+        (None, Some(7_i64), vec![8, 9, 10]),
+        (Some(3_i64), None, vec![1, 2, 3]),
+        (None, None, (1..=10).collect()),
+    ] {
+        let values: Vec<i32> = sqlx::query_scalar(sql)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&mut *conn)
+            .await?;
+        assert_eq!(values, expected, "LIMIT {limit:?} OFFSET {offset:?}");
+    }
+
+    // Postgres rejects a negative LIMIT on every shard.
+    let err = sqlx::query(sql)
+        .bind(-1_i64)
+        .bind(0_i64)
+        .fetch_all(&mut *conn)
+        .await
+        .expect_err("negative LIMIT");
+    assert!(
+        err.to_string().contains("LIMIT must not be negative"),
+        "{err}"
+    );
+    // The other shard's response to the failed query can reach the next
+    // query on this connection, so it isn't reused.
+    conn.close().await?;
+
+    cleanup(&sharded, "limit_null_test").await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn bound_limit_on_groups_of_the_sharding_key() -> Result<(), Box<dyn std::error::Error>> {
     let sharded = connections_sqlx().await.get(1).cloned().unwrap();
 
