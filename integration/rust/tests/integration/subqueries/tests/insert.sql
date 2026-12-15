@@ -293,6 +293,8 @@ INSERT INTO subposts (id, account_id, reblog_of_id) SELECT id + 100, $1::bigint,
 -- verify: SELECT * FROM subposts ORDER BY id
 
 INSERT INTO subposts (id, account_id, reblog_of_id, text) SELECT id + 1000, $1::bigint, $2::bigint, $3::text FROM subposts WHERE id IN ($4, $5, $6, $7, $8, $9, $10)
+
+-- case
 -- what: INSERT INTO <st1> SELECT $1, .. FROM <st2> (with uncast bind parameters)
 --       This is the statement that Mastodon sends for boosts (Status::SafeReblogInsert)
 --       Postgres is able to infer the type of each parameter based on the associated column that the parameter 'goes into', e.g., $3 is a timestamptz as it fills the shipped_at column which is of the tiemstamptz type.
