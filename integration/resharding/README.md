@@ -7,7 +7,7 @@ The tests reshard `source` (2 shards, ports 15432 and 15433) into `destination`
 
 ```sh
 cargo build
-bash integration/resharding/resumable.sh
+bash integration/resharding/resume.sh
 ```
 
 Each script starts new containers and removes them when it ends.

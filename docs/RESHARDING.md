@@ -115,6 +115,10 @@ Each pool limits concurrent copies to `dest.resharding_parallel_copies()`.
 Each `TableDataSyncTask` uses a separate snapshot on its selected source replica.
 The copy task collects each table's result before it returns.
 
+> **Prepared transactions:** every table copy commits with 2PC on all destination shards, together with a marker row in `pgdog.resharding_copy`.
+> Each destination shard needs `max_prepared_transactions` of at least the number of parallel copies.
+> The Postgres default of 0 refuses the copy. See [RESUMABLE_RESHARDING.md](./RESUMABLE_RESHARDING.md), Stage 3.
+
 > **Replica isolation:** replicas tagged `resharding_only = true` in `pgdog.toml` accept copy work but not normal application traffic.
 > Each worker pool limits concurrent copies to protect the source replicas and destination shards.
 
@@ -136,7 +140,8 @@ Each task performs this sequence against its assigned source replica:
 5. Streams each row through `copy_sub.copy_data(row)` — the `CopySubscriber` runs the same
    `ContextBuilder` → `Context::apply()` sharding pipeline used for live queries, and forwards
    each row to the correct destination shard(s).
-6. `copy_sub.copy_done()` — sends `CopyDone` to each destination shard, flushes, disconnects.
+6. `copy_sub.copy_done()` — sends `CopyDone` to each destination shard, inserts the part marker,
+   runs `PREPARE TRANSACTION` on every destination shard, then `COMMIT PREPARED`.
 7. `slot.start_replication()` + drain loop — replays any WAL accumulated since slot creation,
    then sends a status update confirming the slot position. The slot is `TEMPORARY` and is
    automatically dropped when the replication connection closes.

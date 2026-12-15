@@ -285,7 +285,7 @@ async fn test_failed_copy_cancels_siblings_and_rolls_back() {
         create_table(&shard, &poisoned).await;
         shard
             .execute(unsafe_sql!(
-                "INSERT INTO {TEST_SCHEMA}.{poisoned} (id, val) VALUES (1, 'poison')"
+                "ALTER TABLE {TEST_SCHEMA}.{poisoned} ADD CONSTRAINT poison CHECK (val <> 'v1000')"
             ))
             .await
             .unwrap();
@@ -320,8 +320,8 @@ async fn test_failed_copy_cancels_siblings_and_rolls_back() {
         matches!(progress, TaskProgress::Error { .. }),
         "unexpected progress for the poisoned table: {progress}"
     );
-    assert_eq!(shard_row_count("shard_0", &poisoned).await, 1);
-    assert_eq!(shard_row_count("shard_1", &poisoned).await, 1);
+    assert_eq!(shard_row_count("shard_0", &poisoned).await, 0);
+    assert_eq!(shard_row_count("shard_1", &poisoned).await, 0);
 
     let mut cancelled = 0;
     for (i, row) in rows.iter().enumerate().take(TABLE_COUNT - 1) {

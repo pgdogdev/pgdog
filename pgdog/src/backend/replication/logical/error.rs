@@ -4,11 +4,7 @@ use std::num::ParseIntError;
 use derive_more::{Display, Error};
 
 use crate::util::sync::worker_pool;
-use crate::{
-    backend::replication::publisher::PublicationTable,
-    frontend::client::query_engine::{TwoPcPhase, two_pc::TwoPcTransaction},
-    net::ErrorResponse,
-};
+use crate::{backend::replication::publisher::PublicationTable, net::ErrorResponse};
 
 use super::run::snapshot::ConfigMismatch;
 
@@ -285,16 +281,6 @@ pub(crate) enum Error {
         op: &'static str,
     },
 
-    #[error(
-        "2pc {phase} failed for {transaction} and the 2pc manager did not finish it in time: {source}"
-    )]
-    TwoPcCleanupPending {
-        transaction: TwoPcTransaction,
-        phase: TwoPcPhase,
-        #[source]
-        source: Box<Error>,
-    },
-
     #[error("resharding {key} is owned by another session ({owner}); stop it with STOP_TASK first")]
     ReshardingLocked { key: String, owner: String },
 
@@ -312,13 +298,40 @@ pub(crate) enum Error {
     )]
     ReshardingNotResumable { key: String, stage: String },
 
-    #[error(
-        "resharding {0} copied tables, and a copy cannot resume yet; abort it with WITH (abort) and start again"
-    )]
-    ReshardingCopyNotResumable(String),
-
     #[error("no unfinished resharding {0}")]
     NoResharding(String),
+
+    #[error(
+        "destination shard {shard} has max_prepared_transactions = {max}; the table copy needs at least {required}"
+    )]
+    TooFewPreparedTransactions {
+        shard: usize,
+        max: i64,
+        required: usize,
+    },
+
+    #[error(
+        "copied table {table} is lost on destination shards {shards:?}; abort the resharding with WITH (abort) and start again"
+    )]
+    CopiedTableLost { table: String, shards: Vec<usize> },
+
+    #[error(
+        "copied tables were renamed on the source: {}; rename them back to resume",
+        tables.join(", ")
+    )]
+    CopiedTablesRenamed { tables: Vec<String> },
+
+    #[error(
+        "replication cannot start: tables joined the publication after the copy started and have no copy: {}; resume to copy them",
+        tables.join(", ")
+    )]
+    ReplicationWithoutCopy { tables: Vec<String> },
+
+    #[error(
+        "destination tables have rows that this resharding did not copy: {}; truncate them on the destination, then resume or restart the resharding",
+        tables.join(", ")
+    )]
+    DestinationTablesNotEmpty { tables: Vec<String> },
 
     #[error(transparent)]
     RecordMismatch(#[from] RecordMismatch),

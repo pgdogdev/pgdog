@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,13 +7,13 @@ use crate::api::task::TaskContext;
 use crate::backend::Cluster;
 use crate::backend::pool::Address;
 use crate::backend::replication::data_sync::{
-    CopyProgress, DataSync, estimate_table, validate_destination_has_rows,
-    validate_replica_identity,
+    CopyProgress, DataSync, estimate_table, validate_replica_identity,
 };
 use crate::backend::replication::logical::Error;
 use crate::backend::replication::logical::resharding_state::ReshardingState;
 use crate::backend::replication::logical::run::Stage;
-use crate::backend::replication::publisher::{Table, resolve_resharding_replicas};
+use crate::backend::replication::logical::run::copy::{CopyMarkerKey, CopyMarkers, CopyState};
+use crate::backend::replication::publisher::{ShardTables, Table, resolve_resharding_replicas};
 use crate::tasks;
 use crate::util::safe_sleep;
 use crate::util::stats::average_rate;
@@ -22,8 +21,8 @@ use crate::util::sync::WorkerPool;
 use futures::prelude::stream::{FuturesUnordered, StreamExt};
 use pgdog_config::CopyFormat;
 use pgdog_stats::{
-    CopyDataDefinition, CopyDataStage, CopyDataStatus, TableCopyDefinition, TableCopyStage,
-    TableCopyStatus, TaskDefinition,
+    CopyDataDefinition, CopyDataStage, CopyDataStatus, ReshardingId, TableCopyDefinition,
+    TableCopyStage, TableCopyStatus, TaskDefinition,
 };
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
@@ -71,19 +70,22 @@ impl Task for CopyDataTask {
 
         ctx.set_status(CopyDataStage::ValidatingTables.into());
         validate_replica_identity(&state.tables())?;
+        let mut copy = CopyState::load(state).await?;
+        let run = state.record()?.id;
 
         ctx.set_status(CopyDataStage::CreatingSlots.into());
-        state.create_slots(&cancel).await?;
+        if !state.has_slots() {
+            state.create_slots(&cancel).await?;
+        }
         state.set_stage(Stage::CopyTables).await?;
 
-        let mut tables = state.tables();
         ctx.set_status(CopyDataStatus {
             stage: CopyDataStage::CopyingTables,
             tables_per_shard: Some(
                 source
                     .shards()
                     .iter()
-                    .map(|shard| tables.get(&shard.number()).map_or(0, |t| t.len() as u64))
+                    .map(|shard| copy.pending_count(shard.number()) as u64)
                     .collect(),
             ),
         });
@@ -91,10 +93,11 @@ impl Task for CopyDataTask {
         let handles = TableTaskHandles::new();
 
         for shard in source.shards().iter() {
-            let shard_tables = tables.remove(&shard.number()).unwrap_or_default();
+            let shard_tables = copy.take_pending(shard.number());
+            let copied = copy.done_count(shard.number());
 
             info!(
-                "table sync starting for {} tables, shard={}",
+                "table sync starting for {} tables, {copied} already copied, shard={}",
                 shard_tables.len(),
                 shard.number()
             );
@@ -124,6 +127,7 @@ impl Task for CopyDataTask {
                             .dest(dest)
                             .format(format)
                             .source_shard(shard_number)
+                            .run(run)
                             .build();
 
                         let table = ctx.run(table_sync_task).await?;
@@ -134,9 +138,8 @@ impl Task for CopyDataTask {
             }
         }
 
-        let result = Self::drain_handles(&ctx, handles).await?;
-
-        state.set_tables(result);
+        let copied = Self::drain_handles(&ctx, handles).await?;
+        state.set_tables(copy.into_tables(copied));
 
         Ok(())
     }
@@ -146,9 +149,9 @@ impl CopyDataTask {
     async fn drain_handles(
         ctx: &TaskContext<CopyDataTask>,
         mut handles: TableTaskHandles,
-    ) -> Result<HashMap<usize, Vec<Table>>, Error> {
+    ) -> Result<ShardTables, Error> {
         let mut result = Ok(());
-        let mut result_map: HashMap<usize, Vec<Table>> = HashMap::new();
+        let mut result_map = ShardTables::new();
 
         while let Some(res) = handles.next().await {
             if let Ok(Ok((shard, table))) = res {
@@ -173,6 +176,7 @@ pub(crate) struct TableDataSyncTask {
     pub(crate) dest: Cluster,
     pub(crate) format: CopyFormat,
     pub(crate) source_shard: usize,
+    run: ReshardingId,
 }
 
 impl Task for TableDataSyncTask {
@@ -198,6 +202,8 @@ impl Task for TableDataSyncTask {
             dest: &self.dest,
             format: self.format,
             task_id: ctx.id(),
+            run: self.run,
+            source_shard: self.source_shard,
         };
         let cancel = ctx.cancellation_token();
         let mut last_error = None;
@@ -214,75 +220,20 @@ impl Task for TableDataSyncTask {
             };
             ctx.set_status(status.clone());
 
-            let Some(addr) = cancel.run_until_cancelled(self.pool.acquire()).await else {
-                return Err(Error::DataSyncAborted);
+            let committed = if attempt > 0 {
+                self.committed_table().await
+            } else {
+                Ok(None)
             };
-            let addr = addr?;
-
-            status.stage = TableCopyStage::Estimation;
-            ctx.set_status(status.clone());
-
-            let estimate = estimate_table(&self.table, &addr)
-                .await
-                .inspect_err(|error| {
-                    warn!(
-                        "could not estimate size of \"{}\".\"{}\": {error}",
-                        self.table.table.schema, self.table.table.name
-                    )
-                })
-                .ok();
-            status.estimated_rows = estimate.and_then(|e| e.rows);
-            status.estimated_bytes = estimate.map(|e| e.bytes);
-            status.stage = TableCopyStage::InProgress { rows: 0, bytes: 0 };
-            ctx.set_status(status.clone());
-
-            let mut reported = CopyProgress::default();
-            let mut logged = CopyProgress::default();
-            let copy_started = Instant::now();
-            let mut last_report = Instant::now();
-            let mut last_log = Instant::now();
-            let result = Box::pin(sync.copy_table(&self.table, &addr, &cancel, |copied| {
-                reported = copied;
-                if last_report.elapsed() >= STATUS_REPORT_INTERVAL {
-                    status.stage = TableCopyStage::InProgress {
-                        rows: copied.rows,
-                        bytes: copied.bytes,
-                    };
-                    status.rows_per_sec = average_rate(copied.rows, copy_started);
-                    status.bytes_per_sec = average_rate(copied.bytes, copy_started);
-                    ctx.set_status(status.clone());
-                    last_report = Instant::now();
-                }
-                if last_log.elapsed() >= LOG_REPORT_INTERVAL {
-                    let window = last_log.elapsed().as_secs_f64();
-                    info!(
-                        "synced {:.3} MB for table \"{}\".\"{}\" [{:.3} MB/sec]",
-                        copied.bytes as f64 / 1024.0 / 1024.0,
-                        self.table.table.schema,
-                        self.table.table.name,
-                        (copied.bytes - logged.bytes) as f64 / window / 1024.0 / 1024.0,
-                    );
-                    logged = copied;
-                    last_log = Instant::now();
-                }
-            }))
-            .await;
-            drop(addr);
-            status.stage = TableCopyStage::InProgress {
-                rows: reported.rows,
-                bytes: reported.bytes,
+            let result = match committed {
+                Ok(Some(table)) => return Ok(table),
+                Ok(None) => self.copy_attempt(&ctx, &sync, &mut status).await,
+                Err(err) => Err(err),
             };
-            status.rows_per_sec = average_rate(reported.rows, copy_started);
-            status.bytes_per_sec = average_rate(reported.bytes, copy_started);
-            ctx.set_status(status.clone());
 
             match result {
                 Ok(table) => return Ok(table),
-                Err(err) if !err.is_retryable() || attempt >= max_retries => {
-                    // Terminal failure: warn if rows remain so the operator can truncate.
-                    let _ = validate_destination_has_rows(&self.table, &self.dest).await;
-                    return Err(err);
-                }
+                Err(err) if !err.is_retryable() || attempt >= max_retries => return Err(err),
                 Err(err) => {
                     let backoff = base_delay * 2u32.pow(attempt.min(5) as u32);
                     attempt += 1;
@@ -310,14 +261,100 @@ impl Task for TableDataSyncTask {
                     {
                         return Err(Error::DataSyncAborted);
                     }
-
-                    // FUTURE: without 2pc truncate before retry to handle the COPY-committed-but-dropped
-                    // race (rows remain → PK violations). Or force 2pc
-                    if validate_destination_has_rows(&self.table, &self.dest).await {
-                        return Err(err);
-                    }
                 }
             }
         }
+    }
+}
+
+impl TableDataSyncTask {
+    async fn committed_table(&self) -> Result<Option<Table>, Error> {
+        let key = CopyMarkerKey::new(&self.table, self.source_shard);
+        let lsn = CopyMarkers::new(&self.dest, self.run)
+            .await?
+            .committed_lsn(&key)
+            .await?;
+        Ok(lsn.map(|lsn| {
+            info!(
+                "data sync for \"{}\".\"{}\" was already committed at lsn {lsn}",
+                self.table.table.schema, self.table.table.name
+            );
+            Table {
+                lsn,
+                ..self.table.clone()
+            }
+        }))
+    }
+
+    async fn copy_attempt(
+        &self,
+        ctx: &TaskContext<Self>,
+        sync: &DataSync<'_>,
+        status: &mut TableCopyStatus,
+    ) -> Result<Table, Error> {
+        let cancel = ctx.cancellation_token();
+        let Some(addr) = cancel.run_until_cancelled(self.pool.acquire()).await else {
+            return Err(Error::DataSyncAborted);
+        };
+        let addr = addr?;
+
+        status.stage = TableCopyStage::Estimation;
+        ctx.set_status(status.clone());
+
+        let estimate = estimate_table(&self.table, &addr)
+            .await
+            .inspect_err(|error| {
+                warn!(
+                    "could not estimate size of \"{}\".\"{}\": {error}",
+                    self.table.table.schema, self.table.table.name
+                )
+            })
+            .ok();
+        status.estimated_rows = estimate.and_then(|e| e.rows);
+        status.estimated_bytes = estimate.map(|e| e.bytes);
+        status.stage = TableCopyStage::InProgress { rows: 0, bytes: 0 };
+        ctx.set_status(status.clone());
+
+        let mut reported = CopyProgress::default();
+        let mut logged = CopyProgress::default();
+        let copy_started = Instant::now();
+        let mut last_report = Instant::now();
+        let mut last_log = Instant::now();
+        let result = Box::pin(sync.copy_table(&self.table, &addr, &cancel, |copied| {
+            reported = copied;
+            if last_report.elapsed() >= STATUS_REPORT_INTERVAL {
+                status.stage = TableCopyStage::InProgress {
+                    rows: copied.rows,
+                    bytes: copied.bytes,
+                };
+                status.rows_per_sec = average_rate(copied.rows, copy_started);
+                status.bytes_per_sec = average_rate(copied.bytes, copy_started);
+                ctx.set_status(status.clone());
+                last_report = Instant::now();
+            }
+            if last_log.elapsed() >= LOG_REPORT_INTERVAL {
+                let window = last_log.elapsed().as_secs_f64();
+                info!(
+                    "synced {:.3} MB for table \"{}\".\"{}\" [{:.3} MB/sec]",
+                    copied.bytes as f64 / 1024.0 / 1024.0,
+                    self.table.table.schema,
+                    self.table.table.name,
+                    (copied.bytes - logged.bytes) as f64 / window / 1024.0 / 1024.0,
+                );
+                logged = copied;
+                last_log = Instant::now();
+            }
+        }))
+        .await;
+        drop(addr);
+        status.stage = TableCopyStage::InProgress {
+            rows: reported.rows,
+            bytes: reported.bytes,
+        };
+        status.rows_per_sec = average_rate(reported.rows, copy_started);
+        status.bytes_per_sec = average_rate(reported.bytes, copy_started);
+        ctx.set_status(status.clone());
+
+        result
     }
 }

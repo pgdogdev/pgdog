@@ -19,7 +19,7 @@ use regex::Regex;
 use tracing::{info, trace, warn};
 
 use super::SchemaSyncError;
-use crate::backend::replication::logical::run::RESHARDING_TABLE;
+use crate::backend::replication::logical::run::{RESHARDING_COPY_TABLE, RESHARDING_TABLE};
 use crate::{
     backend::{self, Cluster, pool::LbRequest, replication::publisher::PublicationTable},
     config::config,
@@ -124,6 +124,8 @@ fn build_pg_dump_command(
         .arg("--schema-only")
         .arg("--exclude-table")
         .arg(table_pattern("pgdog", RESHARDING_TABLE))
+        .arg("--exclude-table")
+        .arg(table_pattern("pgdog", RESHARDING_COPY_TABLE))
         .arg("-h")
         .arg(&addr.host)
         .arg("-p")
@@ -1167,6 +1169,27 @@ mod test {
             .and_then(|(_, value)| value);
 
         assert_eq!(sslmode, None);
+    }
+
+    #[test]
+    fn test_build_pg_dump_command_excludes_resharding_tables() {
+        let addr = backend::pool::Address::new_test();
+        let command = build_pg_dump_command("pg_dump", &addr, "secret");
+
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let excluded: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--exclude-table")
+            .map(|pair| pair[1])
+            .collect();
+
+        assert_eq!(
+            excluded,
+            [
+                OsStr::new(&table_pattern("pgdog", RESHARDING_TABLE)),
+                OsStr::new(&table_pattern("pgdog", RESHARDING_COPY_TABLE)),
+            ]
+        );
     }
 
     #[test]
