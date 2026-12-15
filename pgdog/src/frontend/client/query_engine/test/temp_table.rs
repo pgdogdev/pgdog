@@ -1,4 +1,5 @@
 use crate::{
+    config::load_test,
     expect_message,
     net::{DataRow, RowDescription},
 };
@@ -187,6 +188,7 @@ async fn test_discard_temp_commit_releases_pin() {
 
 #[tokio::test]
 async fn test_rolled_back_drop_keeps_temp_table() {
+    load_test();
     let mut client = TestClient::new(Parameters::default()).await;
 
     for query in [
