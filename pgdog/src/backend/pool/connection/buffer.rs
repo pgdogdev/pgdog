@@ -147,16 +147,12 @@ impl Buffer {
         decoder: &Decoder,
         plan: Option<&ProjectionRewritePlan>,
     ) -> Result<(), super::Error> {
-        let buffer: VecDeque<DataRow> = std::mem::take(&mut self.buffer);
-        let rows = if aggregate.is_empty() {
-            buffer
-        } else if let Some(aggregates) = Aggregates::new(&buffer, decoder, aggregate, plan) {
-            aggregates.aggregate()?
-        } else {
-            buffer
-        };
-
-        self.buffer = rows;
+        if aggregate.is_empty() {
+            return Ok(());
+        }
+        if let Some(aggregates) = Aggregates::new(decoder, aggregate, plan) {
+            self.buffer = aggregates.aggregate(std::mem::take(&mut self.buffer))?;
+        }
 
         Ok(())
     }
