@@ -234,6 +234,11 @@ data_type = "bigint"
 prefix = true
 
 [[sharded_tables]]
+database = "pgdog_sharded_subqueries"
+column = "account_id"
+data_type = "bigint"
+
+[[sharded_tables]]
 database = "pgdog_sharded"
 column = "customer_id"
 data_type = "bigint"

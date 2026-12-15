@@ -146,7 +146,7 @@ impl QueryEngine {
                     }
 
                     Err(response) => {
-                        self.error_response(context, client_request, response)
+                        self.error_response(context, client_request, *response)
                             .await?;
                         return Ok(false);
                     }

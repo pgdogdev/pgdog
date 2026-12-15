@@ -43,6 +43,10 @@ pub(crate) struct ClientRequest {
     pub(crate) last_parse: Option<Parse>,
     /// How many parameters the client wrote in the unnamed prepared statement
     pub(crate) anonymous_client_params: Option<u16>,
+    /// If statement re-wrote, represents aliases of the rows that we fetched and put in place of tables
+    /// Mostly applicable to JOINs re-writing the fetched rows into a derived table.
+    /// We don't want them treated as sharded since we have the derived table have the same name as the fetched table for the JOIN
+    pub(crate) aliases_of_fetched_rows: Vec<String>,
 }
 
 impl MemoryUsage for ClientRequest {
@@ -72,6 +76,7 @@ impl ClientRequest {
             comment_spans: CommentSpans::default(),
             last_parse: None,
             anonymous_client_params: None,
+            aliases_of_fetched_rows: Vec::new(),
         }
     }
 
@@ -264,6 +269,7 @@ impl ClientRequest {
             comment_spans: CommentSpans::default(),
             last_parse: None,
             anonymous_client_params: self.anonymous_client_params,
+            aliases_of_fetched_rows: self.aliases_of_fetched_rows.clone(),
         }
     }
 
@@ -451,6 +457,7 @@ impl From<Vec<ProtocolMessage>> for ClientRequest {
             comment_spans: CommentSpans::default(),
             last_parse: None,
             anonymous_client_params: None,
+            aliases_of_fetched_rows: Vec::new(),
         }
     }
 }

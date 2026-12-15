@@ -212,8 +212,8 @@ impl Bind {
 
     /// Format the client asked each result column to be returned in.
     pub(crate) fn result_formats(&self) -> impl ExactSizeIterator<Item = Format> + '_ {
-        self.results.chunks_exact(2).map(|code| {
-            if i16::from_be_bytes([code[0], code[1]]) == 0 {
+        self.results.as_chunks::<2>().0.iter().map(|code| {
+            if i16::from_be_bytes(*code) == 0 {
                 Format::Text
             } else {
                 Format::Binary

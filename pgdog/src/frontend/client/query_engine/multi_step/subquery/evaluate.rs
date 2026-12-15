@@ -14,10 +14,11 @@ use crate::{
     frontend::{
         client::query_engine::multi_step::{Error, SubqueryMulti},
         router::parser::rewrite::statement::{
-            insert::Subquery,
+            insert::{CteInWhere, Subquery},
             subquery::{
                 from_clause::parse_from_clause, insert_select::parse_insert_select,
-                where_clause::parse_where_clause, with_clause::parse_with_clause,
+                join_from::table_at_location, where_clause::sub_link_in_where_at_location,
+                with_clause::parse_with_clause,
             },
         },
     },
@@ -32,6 +33,16 @@ impl<'ast> SubqueryMulti<'ast> {
         subquery: &Subquery,
         entire_ast: Node<'ast>,
     ) -> Result<(Owned<SelectStmt>, Bind), Error> {
+        if let Subquery::JoinFrom(join_fetch) = subquery {
+            let table = table_at_location(entire_ast, join_fetch.location)
+                .expect("The parser took `location` from this statement");
+
+            return Ok((
+                owned(|mem| Self::new_select_from_table(mem, table, join_fetch)),
+                self.current_level_bind.clone(),
+            ));
+        }
+
         let subquery_ast: Node<'ast> = self.parse_out_relevant_query_to_send(subquery, entire_ast);
 
         // We might have to reference earlier statements and perform a re-write. E.g., if we have CTE b referencing CTE a, then we need to include the re-written CTE (w/ unnest) here
@@ -50,18 +61,19 @@ impl<'ast> SubqueryMulti<'ast> {
             Subquery::FromClause => {
                 parse_from_clause(entire_ast)
             }
-            Subquery::WhereClause => {
-                parse_where_clause(entire_ast)
+            Subquery::WhereClause { location } => {
+                sub_link_in_where_at_location(entire_ast, *location).map(|sub_link| sub_link.subselect())
             }
             Subquery::Cte(alias) => {
                 parse_with_clause(entire_ast, alias)
             }
-            Subquery::InsertSelect => {
+            Subquery::InsertSelect {..} => {
                 parse_insert_select(entire_ast)
             }
-            Subquery::WhereClauseCte(alias) => {
-                parse_where_clause(entire_ast).and_then(|subselect| parse_with_clause(subselect, alias))
+            Subquery::WhereClauseCte(cte) => {
+                sub_link_in_where_at_location(entire_ast, cte.location).and_then(|sub_link| parse_with_clause(sub_link.subselect(), &cte.alias))
             }
+            Subquery::JoinFrom(_) => unreachable!("`new_select_to_fetch_rows_of_subquery` handles JoinFrom"),
         }.expect("We already ran these methods in the parser originally. No reason they shouldn't pass here.")
     }
 
@@ -91,7 +103,7 @@ impl<'ast> SubqueryMulti<'ast> {
             //
             // However, We send the SELECT without the INSERT (to eval), so to properly
             // eval the SELECT, we copy the WITH clause to the SELECT (as SELECT .. FROM a would fail without a)
-            if matches!(subquery, Subquery::InsertSelect)
+            if matches!(subquery, Subquery::InsertSelect { .. })
                 && let Node::InsertStmt(insert) = self.top_level_statement
                 && let Some(with_clause) = insert.with_clause()
             {
@@ -109,7 +121,7 @@ impl<'ast> SubqueryMulti<'ast> {
                     .expect("Subquery 'i' must have existed to create the matching result");
 
                 match &subquery {
-                    Subquery::Cte(alias) | Subquery::WhereClauseCte(alias) => {
+                    Subquery::Cte(alias) | Subquery::WhereClauseCte(CteInWhere { alias, .. }) => {
                         let row_description = row_description
                             .as_ref()
                             .expect("RowDescription must be Some(..) in order to reach here");
@@ -122,6 +134,7 @@ impl<'ast> SubqueryMulti<'ast> {
                             Node::None,
                             rows,
                             row_description,
+                            &[],
                         );
 
                         // Need to form the alias for the CTE to be referenced within the other CTE,

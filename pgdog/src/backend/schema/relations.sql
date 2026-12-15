@@ -21,7 +21,8 @@
         pg_catalog.obj_description(c.oid, 'pg_class')              AS "description",
        c.oid::integer                                             AS "oid",
        parent_ns.nspname                                          AS "parent_table_schema",
-       parent_c.relname                                           AS "parent_table_name"
+       parent_c.relname                                           AS "parent_table_name",
+       c.relhassubclass                                           AS "has_child_tables"
 FROM   pg_catalog.pg_class c
        LEFT JOIN pg_catalog.pg_namespace n
               ON n.oid = c.relnamespace

@@ -13,6 +13,14 @@
         "user": "admin"
       }
     },
+    "cross_shard_fetch": {
+      "description": "Limits for the the amount of rows/data that PgDog fetches from the shards for cross-shard subqueries, CTEs and JOINs.",
+      "$ref": "#/$defs/CrossShardFetch",
+      "default": {
+        "size_limit": 104857600,
+        "timeout": 30000
+      }
+    },
     "databases": {
       "description": "Database settings configure which databases PgDog is managing. This is a TOML list of hosts, ports, and other settings like database roles (primary or replica).\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/databases/>",
       "type": "array",
@@ -144,6 +152,7 @@
       "description": "Load balancer settings.",
       "$ref": "#/$defs/LoadBalancer",
       "default": {
+        "label_fallback": null,
         "lsn_fallback": null,
         "lsn_wait": {
           "enabled": null,
@@ -404,6 +413,27 @@
           "const": "binary"
         }
       ]
+    },
+    "CrossShardFetch": {
+      "description": "Limits for the rows/data that PgDog fetches from the shards for cross-shard subqueries, CTEs and JOINs.\n\n**Note:** we keep these rows in memory until sending the rows to the shards as parameters within unnest funcs in the outer statement.",
+      "type": "object",
+      "properties": {
+        "size_limit": {
+          "description": "Maximum size in bytes of the rows that PgDog fetches for a singular cross-shard subquery, CTE or JOIN.\nIf the rows are larger, PgDog cancels the query on the shards and returns an error to the client.\n\n**Note:** Statements with fetched rows close to 1 GB will fail even with a limit that's higher.\n          This is because PgDog sends the fetched rows to the shards in one Bind message, and Postgres rejects Bind messages over 1 GB.\n\n_Default:_ `104857600` (100 MB)",
+          "type": "integer",
+          "format": "uint",
+          "default": 104857600,
+          "minimum": 0
+        },
+        "timeout": {
+          "description": "Maximum time in milliseconds that PgDog waits for the shards to return all rows for a singular cross-shard subquery, CTE or JOIN.\nIf the shards take longer, PgDog cancels the query on the shards and returns an error to the client.\n\n**Note:** `query_timeout` in `[general]` also applies to the whole statement; the shorter of the two timeouts will be in effect.\n\n_Default:_ `30000`",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30000,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     },
     "CutoverTimeoutAction": {
       "description": "Action to take when the cutover timeout is reached during online resharding.",
@@ -1508,10 +1538,36 @@
         }
       ]
     },
+    "LabelFallback": {
+      "description": "What to do with a read when no replica has the label from its `pgdog_label` comment.",
+      "oneOf": [
+        {
+          "description": "Fail the read (default).",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "Ignore the label and route the read like a read without a label.",
+          "type": "string",
+          "const": "any"
+        }
+      ]
+    },
     "LoadBalancer": {
       "description": "Load balancer settings.",
       "type": "object",
       "properties": {
+        "label_fallback": {
+          "description": "What to do with a read when no replica has the label from its `pgdog_label` comment.\n\n_Default:_ `error`",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LabelFallback"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "lsn_fallback": {
           "description": "What to do with a read when no replica has reached the LSN from its `pgdog_lsn` comment.\n\n_Default:_ `primary`",
           "anyOf": [

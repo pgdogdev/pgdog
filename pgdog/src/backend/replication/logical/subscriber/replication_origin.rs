@@ -372,7 +372,7 @@ mod test {
             session: &mut Server,
             end_lsn: u64,
             statement: Option<&str>,
-        ) -> Result<Lsn, ErrorResponse> {
+        ) -> Result<Lsn, Box<ErrorResponse>> {
             let commit = Commit {
                 flags: 0,
                 commit_lsn: end_lsn - 8,
@@ -396,13 +396,17 @@ mod test {
         async fn send(
             server: &mut Server,
             messages: Vec<ProtocolMessage>,
-        ) -> Result<(), ErrorResponse> {
+        ) -> Result<(), Box<ErrorResponse>> {
             server.send(&messages.into()).await.unwrap();
             let mut error = None;
             loop {
                 let message = server.read().await.unwrap();
                 match message.code() {
-                    'E' => error = Some(ErrorResponse::from_bytes(message.to_bytes()).unwrap()),
+                    'E' => {
+                        error = Some(Box::new(
+                            ErrorResponse::from_bytes(message.to_bytes()).unwrap(),
+                        ))
+                    }
                     'Z' => return error.map_or(Ok(()), Err),
                     _ => (),
                 }

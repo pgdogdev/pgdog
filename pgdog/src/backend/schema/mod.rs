@@ -226,6 +226,21 @@ impl Schema {
         None
     }
 
+    pub(crate) fn is_ordinary_table_without_parent_or_child_tables(
+        &self,
+        table: Table<'_>,
+        user: &str,
+        search_path: Option<&ParameterValue>,
+    ) -> bool {
+        let Some(relation) = self.table(table, user, search_path) else {
+            return false;
+        };
+
+        relation.type_ == "table"
+            && relation.parent_table_name.is_none()
+            && !relation.has_child_tables
+    }
+
     fn resolve_search_path<'a>(
         &'a self,
         user: &'a str,
