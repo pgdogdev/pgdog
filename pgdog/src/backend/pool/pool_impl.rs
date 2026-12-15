@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures::future::try_join_all;
 use once_cell::sync::{Lazy, OnceCell};
-use parking_lot::{Mutex, RawMutex, RwLock, lock_api::MutexGuard};
+use parking_lot::{Mutex, RwLock};
 use pgdog_config::Role;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -19,7 +19,7 @@ use crate::net::{
     messages::{BackendPid, FrontendPid},
 };
 
-use super::inner::CheckInResult;
+use super::inner::{CheckInResult, Locked};
 use super::{
     Address, CancelGuard, Comms, Config, Error, Guard, Healtcheck, Inner, Monitor, Oids,
     PoolConfig, Request, State, Stats, Waiting,
@@ -77,7 +77,7 @@ impl Pool {
             inner: Arc::new(InnerSync {
                 comms: Comms::new(),
                 addr: config.address.clone(),
-                inner: Mutex::new(Inner::new(config.config.clone(), id)),
+                inner: Mutex::new(Inner::new()),
                 id,
                 config: config.config.clone(),
                 health: TargetHealth::new(),
@@ -470,8 +470,8 @@ impl Pool {
     }
 
     /// Pool exclusive lock.
-    pub(super) fn lock(&self) -> MutexGuard<'_, RawMutex, Inner> {
-        self.inner.inner.lock()
+    pub(super) fn lock(&self) -> Locked<'_> {
+        Locked::new(self.inner.inner.lock(), &self.inner.config, self.inner.id)
     }
 
     /// Mark or unmark a checked-out backend as pinned to its client.
