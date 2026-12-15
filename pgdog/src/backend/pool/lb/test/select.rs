@@ -493,7 +493,6 @@ const CASES: &[Case] = &[
         name: "no target labeled",
         request: WITH_LABEL,
         targets: &[R1, R2, P],
-        // TODO: this should be configurable, what to do
         expected: BySplit::all(error(Error::NoReplicaWithLabel)),
     },
     Case {
@@ -513,6 +512,43 @@ const CASES: &[Case] = &[
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1, R2],
         expected: BySplit::all(error(Error::NoReplicaWithLabel)),
+    },
+    // label_fallback = "any".
+    Case {
+        name: "no target labeled, fallback any",
+        request: WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
+        targets: &[R1, R2, P],
+        expected: BySplit {
+            include_primary: candidates(&["r1", "r2", "p"]),
+            include_primary_if_replica_lag: candidates(&["r1", "r2"]),
+            include_primary_if_replica_banned: candidates(&["r1", "r2"]),
+            exclude_primary: candidates(&["r1", "r2"]),
+            prefer_primary: candidates(&["r1", "r2"]),
+        },
+    },
+    Case {
+        name: "no target labeled, fallback any",
+        request: READ_ONLY_WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
+        targets: &[R1, R2, P],
+        expected: BySplit::all(candidates(&["r1", "r2"])),
+    },
+    Case {
+        name: "label-required replica with other label, fallback any",
+        request: READ_ONLY_WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
+        targets: &[R1.other_label().label_required(), R2, P],
+        expected: BySplit::all(candidates(&["r1", "r2"])),
+    },
+    Case {
+        name: "one replica labeled, fallback any",
+        request: WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
+        targets: &[R1.labeled(), R2, P],
+        expected: BySplit::all(candidates(&["r1"])),
+    },
+    Case {
+        name: "no target labeled, no primary, fallback any",
+        request: READ_ONLY_WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
+        targets: &[R1, R2],
+        expected: BySplit::all(candidates(&["r1", "r2"])),
     },
     Case {
         name: "one replica labeled",
@@ -1213,7 +1249,12 @@ const LSN_WAIT_DISABLED: LsnWait = LsnWait {
 
 const LSN_FALLBACK_ERROR: LoadBalancerConfig = LoadBalancerConfig {
     lsn_fallback: Some(LsnFallback::Error),
-    lsn_wait: LSN_WAIT_DISABLED,
+    ..READ.config
+};
+
+const LABEL_FALLBACK_ANY: LoadBalancerConfig = LoadBalancerConfig {
+    label_fallback: Some(LabelFallback::Any),
+    ..READ.config
 };
 
 #[derive(Clone, Copy)]
@@ -1236,6 +1277,7 @@ const READ: Request = Request {
     label: false,
     config: LoadBalancerConfig {
         lsn_fallback: None,
+        label_fallback: None,
         lsn_wait: LSN_WAIT_DISABLED,
     },
 };
@@ -1412,7 +1454,7 @@ async fn test_select_cases() {
             };
 
             let actual = match lb.select(&request).await {
-                Ok(selected) => Outcome::Candidates(names(&lb, case.targets, &selected)),
+                Ok(selected) => Outcome::Candidates(names(&lb, case.targets, &selected.candidates)),
                 Err(err) => Outcome::Error(err),
             };
             let expected = expected.outcome();

@@ -79,10 +79,10 @@ impl Buffer {
         if aggregate.is_empty() {
             return Ok(());
         }
-        let Some(aggregates) = Aggregates::new(&self.buffer, decoder, aggregate, plan) else {
+        let Some(aggregates) = Aggregates::new(decoder, aggregate, plan) else {
             return Ok(());
         };
-        let rows = aggregates.aggregate()?;
+        let rows = aggregates.aggregate(std::mem::take(&mut self.buffer))?;
         let merged = match first {
             Some((count, order_by)) => {
                 first_rows(rows, count, &RowOrder::new(order_by, decoder), decoder)?

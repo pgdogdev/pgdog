@@ -48,7 +48,7 @@ use crate::{
         round_robin,
         sharding::{
             ContextBuilder, LookupTable, PendingLookup, ResolvedLookups, SchemaSharder,
-            ShardedTable, Tables, lookup,
+            ShardedTable, ShardingFunction, Tables, lookup,
         },
     },
     net::{messages::Format, parameter::ParameterValue},
@@ -69,11 +69,13 @@ struct SearchContext<'a> {
     tables: Vec<Table<'a>>,
     /// Column equalities that can carry a key from one side of a join to the other.
     joined_columns: Vec<(Column<'a>, Column<'a>)>,
+    /// Refer to [`ClientRequest::aliases_of_fetched_rows`]
+    column_names_of_fetched_rows: Vec<&'a str>,
 }
 
 impl<'a> SearchContext<'a> {
     /// Build context from a FROM clause, extracting table aliases.
-    fn from_from_clause(nodes: &'a list::NodeList) -> Self {
+    fn from_from_clause(nodes: &'a list::NodeList, aliases_of_fetched_rows: &[String]) -> Self {
         let table = nodes
             .into_iter()
             .exactly_one()
@@ -85,7 +87,7 @@ impl<'a> SearchContext<'a> {
             ..Default::default()
         };
         for node in nodes {
-            ctx.extract_table_from_node(node);
+            ctx.extract_table_from_node(node, aliases_of_fetched_rows);
             ctx.extract_joined_columns(node);
         }
         ctx
@@ -160,7 +162,7 @@ impl<'a> SearchContext<'a> {
         });
     }
 
-    fn extract_table_from_node(&mut self, node: Node<'a>) {
+    fn extract_table_from_node(&mut self, node: Node<'a>, aliases_of_fetched_rows: &[String]) {
         match node {
             Node::RangeVar(rv) => {
                 let table = Table::from(rv);
@@ -172,8 +174,8 @@ impl<'a> SearchContext<'a> {
             }
 
             Node::JoinExpr(join) => {
-                self.extract_table_from_node(join.larg());
-                self.extract_table_from_node(join.rarg());
+                self.extract_table_from_node(join.larg(), aliases_of_fetched_rows);
+                self.extract_table_from_node(join.rarg(), aliases_of_fetched_rows);
             }
 
             Node::RangeSubselect(subselect) if let Some(alias) = subselect.alias() => {
@@ -188,6 +190,13 @@ impl<'a> SearchContext<'a> {
                         alias: None,
                     },
                 );
+                if aliases_of_fetched_rows
+                    .iter()
+                    .any(|alias_of_fetched_rows| alias_of_fetched_rows == aliasname)
+                {
+                    self.column_names_of_fetched_rows
+                        .extend(alias.colnames().into_iter().filter_map(Node::as_str));
+                }
             }
 
             _ => {}
@@ -260,6 +269,7 @@ impl<'a> SearchResult<'a> {
 
 /// Context for looking up table columns from the database schema.
 /// Used for INSERT statements without explicit column lists.
+#[derive(Clone, Copy)]
 pub(crate) struct SchemaLookupContext<'a> {
     /// The loaded database schema.
     pub(crate) db_schema: &'a Schema,
@@ -293,6 +303,9 @@ pub(crate) struct StatementParser<'a, 'b> {
 
     // If a rewrite runs the INSERT instead of this route (e.g., the subquery rewrite evaluates the SELECT first), we don't need the shards of the rows.
     insert_rewritten: bool,
+
+    /// `ClientRequest::aliases_of_fetched_rows`
+    aliases_of_fetched_rows: &'b [String],
 }
 
 impl<'a, 'b: 'a> StatementParser<'a, 'b> {
@@ -314,11 +327,20 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             resolved_lookups: None,
             ignore_subqueries: false,
             insert_rewritten: false,
+            aliases_of_fetched_rows: &[],
         }
     }
 
     pub(crate) fn with_insert_rewritten(mut self, insert_rewritten: bool) -> Self {
         self.insert_rewritten = insert_rewritten;
+        self
+    }
+
+    pub(crate) fn with_aliases_of_fetched_rows(
+        mut self,
+        aliases_of_fetched_rows: &'b [String],
+    ) -> Self {
+        self.aliases_of_fetched_rows = aliases_of_fetched_rows;
         self
     }
 
@@ -646,6 +668,105 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
         }
     }
 
+    /// Returns true if the ON clause of `join` compares the sharding keys of both tables with `=` and both tables have the same `ShardingFunction`
+    /// E.g., we return true for .. FROM users x JOIN orders y ON x.id = y.user_id (users sharded by id, orders sharded by user_id)
+    /// The rows of x and y that the JOIN joins fundamentally align to the same shard, so we send the statement as-is
+    ///
+    /// If we return false, we fetch y from all shards first and rewrite the statement
+    /// E.g., we return false for ON x.status = y.status, since users and orders with the same status can be on different shards
+    pub(crate) fn is_joined_on_sharding_keys(
+        &self,
+        join: &'a nodes::JoinExpr,
+        right_side_name: &str,
+    ) -> bool {
+        let Node::SelectStmt(select) = self.stmt else {
+            return false;
+        };
+
+        // Aliases with column names rename the columns in order
+        // E.g., if users has the columns (id, status), then in .. FROM users x(status, id) JOIN orders y ON x.id = y.user_id, x.id is the column status of users
+        // `SearchContext::resolve_column` doesn't read those names, so we'd treat x.id as the sharding key id
+        // Therefore, we return false
+        if let Node::RangeVar(first_table) = join.larg()
+            && first_table
+                .alias()
+                .is_some_and(|alias| !alias.colnames().is_empty())
+        {
+            return false;
+        }
+
+        let ctx = SearchContext::from_from_clause(
+            select.from_clause(),
+            /* FROM clause has no fetched rows */ &[],
+        );
+
+        for (a, b) in Self::columns_equal_in_on_clause(join.quals()) {
+            // The column belonging to y (the table after JOIN) can be on either side of `=` (e.g., x.id = y.user_id or y.user_id = x.id)
+            for (right_side_column, other_column) in [(a, b), (b, a)] {
+                // We skip y.user_id = y.user_id (both columns belong to y) and y.user_id = id (we don't look up which table id belongs to)
+                if right_side_column.table != Some(right_side_name)
+                    || other_column
+                        .table
+                        .is_none_or(|table| table == right_side_name)
+                {
+                    continue;
+                }
+
+                let right_side_key = self.get_sharded_table(ctx.resolve_column(right_side_column));
+                let other_key = self.get_sharded_table(ctx.resolve_column(other_column));
+
+                if let (Some(right_side_key), Some(other_key)) = (right_side_key, other_key)
+                    && ShardingFunction::of(right_side_key)
+                        .is_some_and(|function| Some(function) == ShardingFunction::of(other_key))
+                {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Returns the pairs of columns that `on_clause` compares with `=`
+    /// E.g., for ON x.id = y.user_id AND x.status = y.status, we return (x.id, y.user_id) and (x.status, y.status)
+    ///
+    /// `is_joined_on_sharding_keys` uses these pairs to decide whether the rows that the JOIN joins fundamentally align to the same shard
+    /// If we have AND, all rows that the JOIN joins have x.id = y.user_id
+    /// However, ON x.id = y.user_id OR x.status = y.status also joins a row of x with id 1 to a row of y with user_id 2 if both rows have the same status
+    /// Those two rows can be on different shards, so we only return pairs from AND (not from OR)
+    fn columns_equal_in_on_clause(on_clause: Node<'a>) -> Vec<(Column<'a>, Column<'a>)> {
+        use nodes::{A_Expr_Kind, BoolExprType};
+
+        match on_clause {
+            Node::BoolExpr(expr) if expr.boolop == BoolExprType::AND_EXPR => expr
+                .args()
+                .into_iter()
+                .flat_map(Self::columns_equal_in_on_clause)
+                .collect(),
+
+            Node::A_Expr(expr) if expr.kind == A_Expr_Kind::AEXPR_OP => {
+                let operator = expr
+                    .name()
+                    .into_iter()
+                    .exactly_one()
+                    .ok()
+                    .and_then(Node::as_str);
+
+                match (
+                    operator,
+                    Column::try_from(expr.lexpr()),
+                    Column::try_from(expr.rexpr()),
+                ) {
+                    (Some("="), Ok(left), Ok(right)) => vec![(left, right)],
+                    // We return no pairs for other operators (e.g., x.id > y.user_id) and for comparisons with something other than columns (e.g., x.id = 5 or x.id = y.user_id + 1)
+                    _ => vec![],
+                }
+            }
+
+            _ => vec![],
+        }
+    }
+
     /// Find sharded table config for a column.
     /// Named configs (with explicit table names) match specific table+column.
     /// Column-only configs match any table with that column name.
@@ -813,7 +934,9 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
 
     fn search_stmt(&mut self, stmt: Node<'a>) -> ControlFlow<Result<Shard, Error>> {
         let mut ctx = match stmt {
-            Node::SelectStmt(s) => SearchContext::from_from_clause(s.from_clause()),
+            Node::SelectStmt(s) => {
+                SearchContext::from_from_clause(s.from_clause(), self.aliases_of_fetched_rows)
+            }
             Node::UpdateStmt(s) => self.context_from_relation(s.relation()),
             Node::DeleteStmt(s) => self.context_from_relation(s.relation()),
             Node::InsertStmt(s) => {
@@ -967,6 +1090,11 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
                 }
             }
 
+            Node::BoolExpr(expr) if expr.boolop == BoolExprType::OR_EXPR => {
+                self.search_or_clause_for_single_shard_with_all_info(node)?;
+                Recurse::no()
+            }
+
             Node::BoolExpr(expr) => {
                 // Only AND expressions can determine a shard.
                 // OR expressions could route to multiple shards.
@@ -980,6 +1108,170 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             Some(r) => ControlFlow::Break(r),
             None => ControlFlow::Continue(()),
         }
+    }
+
+    fn search_or_clause_for_single_shard_with_all_info(
+        &mut self,
+        or_expr: Node<'a>,
+    ) -> ControlFlow<Result<Shard, Error>> {
+        let is_read_only_select: bool = !self.mutates()
+            && matches!(self.stmt, Node::SelectStmt(select) if select.into_clause().is_none());
+
+        if self.ignore_subqueries || !is_read_only_select {
+            return ControlFlow::Continue(());
+        }
+
+        let Some(schema_lookup) = self.schema_lookup else {
+            return ControlFlow::Continue(());
+        };
+
+        let subqueries_in_or_clause: Vec<Node<'_>> = {
+            let mut subqueries_in_or_clause = Vec::new();
+            walk::walk_manual::<()>(or_expr, |node| match node {
+                Node::SelectStmt(_) => {
+                    subqueries_in_or_clause.push(node);
+                    Recurse::no()
+                }
+                _ => Recurse::yes(),
+            });
+            subqueries_in_or_clause
+        };
+
+        if subqueries_in_or_clause.is_empty() {
+            return ControlFlow::Continue(());
+        }
+
+        let subqueries_that_select_from_sharded_tables: Vec<Node<'_>> = {
+            let mut subqueries_that_select_from_sharded_tables: Vec<Node<'_>> = Vec::new();
+            let mut amount_of_sharded_tables_in_subqueries: usize = 0;
+
+            for subquery in subqueries_in_or_clause {
+                let Some(amount_of_sharded_tables_in_subquery) =
+                    Self::count_sharded_tables_if_the_rest_are_omnisharded(
+                        self.schema,
+                        schema_lookup,
+                        &self.tables_in_select_and_nested_selects(subquery),
+                    )
+                else {
+                    return ControlFlow::Continue(());
+                };
+
+                if amount_of_sharded_tables_in_subquery == 0 {
+                    continue;
+                }
+
+                let do_subqueries_only_select_omni_tables: bool =
+                    Self::count_sharded_tables_if_the_rest_are_omnisharded(
+                        self.schema,
+                        schema_lookup,
+                        &self.tables_in_nested_selects_only(subquery),
+                    ) == Some(0);
+
+                if !do_subqueries_only_select_omni_tables {
+                    return ControlFlow::Continue(());
+                }
+
+                amount_of_sharded_tables_in_subqueries += amount_of_sharded_tables_in_subquery;
+                subqueries_that_select_from_sharded_tables.push(subquery);
+            }
+
+            let is_every_sharded_table_selected_in_subqueries: bool =
+                Self::count_sharded_tables_if_the_rest_are_omnisharded(
+                    self.schema,
+                    schema_lookup,
+                    self.tables(),
+                ) == Some(amount_of_sharded_tables_in_subqueries);
+
+            if !is_every_sharded_table_selected_in_subqueries {
+                return ControlFlow::Continue(());
+            }
+
+            subqueries_that_select_from_sharded_tables
+        };
+
+        let explain_entries_before_subquery_searches: Option<usize> =
+            self.explain.as_ref().map(Vec::len);
+
+        let shard_corresponding_to_each_subquery: Vec<Option<usize>> =
+            subqueries_that_select_from_sharded_tables
+                .into_iter()
+                .map(|subquery| match self.search_stmt(subquery) {
+                    ControlFlow::Break(Ok(Shard::Direct(shard))) => Some(shard),
+                    ControlFlow::Break(Ok(Shard::All | Shard::Multi(_)) | Err(_))
+                    | ControlFlow::Continue(()) => None,
+                })
+                .collect::<Vec<_>>();
+
+        let shard_shared_by_all_subqueries: Option<usize> = shard_corresponding_to_each_subquery
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|shards| shards.into_iter().all_equal_value().ok());
+
+        match shard_shared_by_all_subqueries {
+            Some(shard) => ControlFlow::Break(Ok(Shard::Direct(shard))),
+            None => {
+                if let (Some(explain), Some(explain_entries_before_subquery_searches)) = (
+                    self.explain.as_mut(),
+                    explain_entries_before_subquery_searches,
+                ) {
+                    explain.truncate(explain_entries_before_subquery_searches);
+                }
+
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    fn tables_in_select_and_nested_selects(&self, node: Node<'a>) -> Vec<Table<'a>> {
+        let mut walk = Walk::default();
+        self.walk_stmt(node, &mut walk);
+        walk.tables
+    }
+
+    fn tables_in_nested_selects_only(&self, select: Node<'a>) -> Vec<Table<'a>> {
+        let Node::SelectStmt(outer_select) = select else {
+            return Vec::new();
+        };
+        let mut tables = Vec::new();
+        walk::walk_manual::<()>(select, |node| match node {
+            Node::SelectStmt(nested_select) if !ptr::eq(nested_select, outer_select) => {
+                tables.extend(self.tables_in_select_and_nested_selects(node));
+                Recurse::no()
+            }
+            _ => Recurse::yes(),
+        });
+        tables
+    }
+
+    fn count_sharded_tables_if_the_rest_are_omnisharded(
+        schema: &ShardingSchema,
+        schema_lookup: SchemaLookupContext<'_>,
+        tables: &[Table<'_>],
+    ) -> Option<usize> {
+        let SchemaLookupContext {
+            db_schema,
+            user,
+            search_path,
+        } = schema_lookup;
+
+        tables.iter().try_fold(0, |count_of_sharded_tables, table| {
+            let is_sharded = schema
+                .tables
+                .is_table_sharded(*table, db_schema, user, search_path);
+
+            let is_omnisharded = schema.tables.omnishards().contains_key(table.name)
+                || db_schema.is_ordinary_table_without_parent_or_child_tables(
+                    *table,
+                    user,
+                    search_path,
+                );
+
+            if !is_sharded && !is_omnisharded {
+                return None;
+            }
+
+            Some(count_of_sharded_tables + usize::from(is_sharded))
+        })
     }
 
     /// Use a WHERE value on an omnisharded table to constrain a joined
@@ -1091,6 +1383,26 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
 
             Node::ColumnRef(c) => {
                 let mut column = Column::try_from(c).break_err()?;
+
+                // Don't route by the columns belonging to fetched rows (`StatementParser::aliases_of_fetched_rows`)
+                //
+                // TODO: We shouldn't route by the columns belonging to the derived tables that clients write either, unless those columns are sharding keys corresponding to the body of something inside
+                // We skip the fetched rows here because we can't tell those two cases apart yet
+                let belongs_to_fetched_rows = match column.table {
+                    Some(table) => {
+                        self.aliases_of_fetched_rows
+                            .iter()
+                            .any(|alias| alias == table)
+                            && !ctx.tables.iter().any(|table_in_from| {
+                                table_in_from.alias.unwrap_or(table_in_from.name) == table
+                            })
+                    }
+                    None => ctx.column_names_of_fetched_rows.contains(&column.name),
+                };
+
+                if belongs_to_fetched_rows {
+                    return ControlFlow::Continue(None);
+                }
 
                 // If column has no table, qualify with context table
                 if column.table().is_none()
@@ -1429,6 +1741,80 @@ mod test {
             ),
             ..Default::default()
         }
+    }
+
+    /// Returns what `is_joined_on_sharding_keys` returns for the first JOIN in `stmt`, where y is the table after JOIN
+    /// E.g., we return true for SELECT * FROM sharded x JOIN sharded y ON x.id = y.id, since x.id and y.id are both sharding keys
+    fn joined_on_sharding_keys(stmt: &str) -> bool {
+        let schema = test_schema();
+        let raw = pg_raw_parse::parse(stmt).unwrap();
+        let stmt = raw.stmts().next().unwrap();
+        let Node::SelectStmt(select) = stmt else {
+            panic!("not a SELECT: {stmt:?}");
+        };
+        let Some(Node::JoinExpr(join)) = select.from_clause().into_iter().next() else {
+            panic!("no JOIN");
+        };
+        StatementParser::new(stmt, None, &schema).is_joined_on_sharding_keys(join, "y")
+    }
+
+    // This tests that we send JOINs on x.id = y.id to the shards as-is (without fetching y)
+    // x and y are both the table `sharded` (sharded by id), so the rows that the JOIN joins on x.id = y.id fundamentally align to the same shard
+    #[test]
+    fn test_join_on_the_sharding_keys() {
+        assert!(joined_on_sharding_keys(
+            "SELECT * FROM sharded x JOIN sharded y ON x.id = y.id"
+        ));
+
+        // y.id = x.id has the column belonging to the table after JOIN first, as Rails writes ON clauses (e.g., .. JOIN users ON users.account_id = accounts.id)
+        assert!(joined_on_sharding_keys(
+            "SELECT * FROM sharded x JOIN sharded y ON y.id = x.id"
+        ));
+
+        // Other conditions in AND (x.value = y.value) only remove rows from the JOIN, so x.id = y.id is still true for all rows that the JOIN joins
+        assert!(joined_on_sharding_keys(
+            "SELECT * FROM sharded x JOIN sharded y ON x.id = y.id AND x.value = y.value"
+        ));
+    }
+
+    // This tests that we fetch y if the JOIN can also join rows of x and y that are on different shards, or if we can't tell which columns the ON clause compares
+    #[test]
+    fn test_join_not_only_on_the_sharding_keys() {
+        // If we have OR in the ON clause, the JOIN also joins rows with the same x.value and y.value but different ids (e.g., x.id = 1 and y.id = 2), which can be on different shards
+        assert!(!joined_on_sharding_keys(
+            "SELECT * FROM sharded x JOIN sharded y ON x.id = y.id OR x.value = y.value"
+        ));
+
+        // ON (x.id = y.id) IS NOT TRUE joins the rows where x.id and y.id differ (e.g., x.id = 1 and y.id = 2)
+        assert!(!joined_on_sharding_keys(
+            "SELECT * FROM sharded x JOIN sharded y ON (x.id = y.id) IS NOT TRUE"
+        ));
+
+        // x.id = y.id + 1 and x.id > y.id join rows with different ids (e.g., x.id = 2 and y.id = 1)
+        assert!(!joined_on_sharding_keys(
+            "SELECT * FROM sharded x JOIN sharded y ON x.id = y.id + 1"
+        ));
+        assert!(!joined_on_sharding_keys(
+            "SELECT * FROM sharded x JOIN sharded y ON x.id > y.id"
+        ));
+
+        // y.id = y.id compares y with itself, so the JOIN joins all rows of x with all rows of y where y.id isn't NULL (e.g., a row of x on Shard A with a row of y on Shard B)
+        assert!(!joined_on_sharding_keys(
+            "SELECT * FROM sharded x JOIN sharded y ON y.id = y.id"
+        ));
+
+        // We don't look up whether id (without a table name) belongs to x or y
+        // If id belongs to x, x.id = id joins all rows of x with all rows of y (as for y.id = y.id above)
+        assert!(!joined_on_sharding_keys(
+            "SELECT * FROM sharded x JOIN sharded y ON x.id = id"
+        ));
+
+        // x(value, id) renames the first two columns of the table `sharded` to value and id
+        // So x.id is the second column of `sharded`, which doesn't have to be the sharding key id
+        // If x.id isn't the sharding key, x.id = y.id can join rows of x and y on different shards
+        assert!(!joined_on_sharding_keys(
+            "SELECT * FROM sharded x(value, id) JOIN sharded y ON x.id = y.id"
+        ));
     }
 
     fn run_test(stmt: &str, bind: Option<&Bind>) -> Result<Option<Shard>, Error> {
@@ -3222,6 +3608,196 @@ mod test {
         assert!(
             !result,
             "DELETE from omnisharded table should not be sharded"
+        );
+    }
+
+    /// Returns the shard for `stmt` where `aliases_of_fetched_rows` are the aliases that came with the request (`ClientRequest::aliases_of_fetched_rows`)
+    fn run_test_with_fetched_rows(stmt: &str, aliases_of_fetched_rows: &[&str]) -> Option<Shard> {
+        let schema = test_schema();
+        let aliases_of_fetched_rows = aliases_of_fetched_rows
+            .iter()
+            .map(|alias| alias.to_string())
+            .collect::<Vec<_>>();
+        let raw = pg_raw_parse::parse(stmt).unwrap();
+        let stmt = raw.stmts().next().unwrap();
+        StatementParser::new(stmt, None, &schema)
+            .with_aliases_of_fetched_rows(&aliases_of_fetched_rows)
+            .shard()
+            .unwrap()
+    }
+
+    /// The fetched rows in the form that we write into statements for JOINs
+    const FETCHED_ROWS: &str =
+        "(SELECT u.c1, u.c2 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text) u(c1, c2))";
+
+    // First, for cross-shard JOINs, we fetch the rows of the table (coming after JOIN) from all shards
+    // We then put those rows in place of that table under an alias with the same exact name (or alias) as that table
+    // This aims to test that we don't route by the columns belonging to those fetched rows
+    #[test]
+    fn test_columns_belonging_to_fetched_rows_dont_route() {
+        // The fetched rows have the same name of the table `sharded`, which shading key is 'id'
+        let named_like_a_sharded_table = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS sharded(id, value) ON x.value = sharded.value WHERE sharded.id = 5"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&named_like_a_sharded_table, &["sharded"]),
+            None
+        );
+
+        // The column 'sharded_id' is a sharding key for all tables in the db (no explicit table specified for it)
+        let column_without_a_table_in_the_config = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS y(sharded_id, value) ON x.value = y.value WHERE y.sharded_id = 5"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&column_without_a_table_in_the_config, &["y"]),
+            None
+        );
+
+        // 'sharded_id' in the WHERE clause doesn't have an explicit alias for 'y'
+        let column_without_a_table = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS y(sharded_id, value) ON x.value = y.value WHERE sharded_id = 5"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&column_without_a_table, &["y"]),
+            None
+        );
+
+        // Inside the subquery, sharded.id refers to the fetched rows `sharded` in the statement around the subquery
+        let reference_from_a_subquery = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS sharded(id, value) ON x.value = sharded.value WHERE EXISTS (SELECT 1 FROM third t WHERE t.value = x.value AND sharded.id = 5)"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&reference_from_a_subquery, &["sharded"]),
+            None
+        );
+    }
+
+    // This tests that we correctly route by columns that *DON'T* belong to fetched rows
+    // E.g., the columns belonging to the first table in the JOIN
+    #[test]
+    fn test_fetched_rows_dont_change_how_other_columns_route() {
+        // If they write the same derived table, we route by sharded.id = 5 (the request has no aliases of fetched rows)
+        let derived_table_of_a_client = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS sharded(id, value) ON x.value = sharded.value WHERE sharded.id = 5"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&derived_table_of_a_client, &[]),
+            run_test("SELECT * FROM sharded WHERE sharded.id = 5", None).unwrap()
+        );
+
+        // We route by x.id = 5 (x is the sharded table) not by y.sharded_id = 6 (the derived table)
+        let key_of_the_first_table = format!(
+            "SELECT * FROM sharded x JOIN {FETCHED_ROWS} AS y(sharded_id, value) ON x.value = y.value WHERE y.sharded_id = 6 AND x.id = 5"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&key_of_the_first_table, &["y"]),
+            run_test("SELECT * FROM sharded x WHERE x.id = 5", None).unwrap()
+        );
+        assert_ne!(
+            run_test_with_fetched_rows(&key_of_the_first_table, &[]),
+            run_test_with_fetched_rows(&key_of_the_first_table, &["y"])
+        );
+
+        // We route by sharded.id = 5 (inside the subquery, the name "sharded" refers to the table `sharded` (not to the fetched rows))
+        let table_with_the_same_name_in_a_subquery = format!(
+            "SELECT * FROM other x JOIN {FETCHED_ROWS} AS sharded(id, value) ON x.value = sharded.value WHERE x.id IN (SELECT id FROM sharded WHERE sharded.id = 5)"
+        );
+        assert_eq!(
+            run_test_with_fetched_rows(&table_with_the_same_name_in_a_subquery, &["sharded"]),
+            run_test("SELECT * FROM sharded WHERE sharded.id = 5", None).unwrap()
+        );
+    }
+
+    /// Example query:
+    ///   SELECT id FROM teams
+    ///   WHERE id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7)
+    ///      OR id IN (SELECT team_id FROM invites WHERE invitee_tenant = 1 AND invitee_id = 7)
+    /// tables:
+    /// - teams and invites are omnisharded (no tenant_id column)
+    /// - members is sharded by tenant_id, which is NOT explicitly only on the members table (database-wide sharded on col tenant_id)
+    ///
+    /// We look for tenant_id in the loaded schema to find the sharded tables.
+    /// We know that the shard corresponding to tenant 1 has all qualifying members rows required for this query plus all rows of teams and invites (as they're omnisharded).
+    /// Therefore, we expect the query to go to the shard corresponding to tenant 1 only as it has everything needed for the query.
+    #[test]
+    fn test_or_with_both_sharded_and_omnisharded_subqueries_found_by_column_go_to_single_shard() {
+        let sharding_schema = ShardingSchema {
+            shards: 3,
+            tables: ShardedTables::new(
+                vec![ShardedTable {
+                    column: "tenant_id".into(),
+                    ..Default::default()
+                }],
+                vec![],
+                false,
+                SystemCatalogsBehavior::default(),
+            ),
+            ..Default::default()
+        };
+
+        let table = |name: &str, column_names: &[&str]| -> ((String, String), Relation) {
+            let columns = column_names
+                .iter()
+                // (adds position idx to each)
+                .zip(1..)
+                .map(|(column_name, ordinal_position)| {
+                    (
+                        column_name.to_string(),
+                        SchemaColumn {
+                            table_name: name.into(),
+                            column_name: column_name.to_string(),
+                            ordinal_position,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                })
+                .collect();
+            (
+                ("public".into(), name.into()),
+                Relation::test_table("public", name, columns),
+            )
+        };
+
+        let db_schema = Schema::from_parts(
+            vec!["public".into()],
+            HashMap::from([
+                table("teams", &["id", "name"]),
+                table(
+                    "invites",
+                    &["id", "team_id", "invitee_tenant", "invitee_id"],
+                ),
+                table("members", &["tenant_id", "id", "team_id", "user_id"]),
+            ]),
+        );
+
+        let shard = |stmt: &str| {
+            let raw = pg_raw_parse::parse(stmt).unwrap();
+            let stmt = raw.stmts().next().unwrap();
+            StatementParser::new(stmt, None, &sharding_schema)
+                .with_schema_lookup(SchemaLookupContext {
+                    db_schema: &db_schema,
+                    user: "test",
+                    search_path: None,
+                })
+                .shard()
+                .unwrap()
+        };
+
+        let shard_corresponding_to_tenant_1 = shard("SELECT * FROM members WHERE tenant_id = 1");
+        assert!(matches!(
+            shard_corresponding_to_tenant_1,
+            Some(Shard::Direct(_))
+        ));
+
+        assert_eq!(
+            shard(
+                "SELECT id FROM teams
+                 WHERE id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7)
+                    OR id IN (SELECT team_id FROM invites WHERE invitee_tenant = 1 AND invitee_id = 7)
+                 ORDER BY id"
+            ),
+            shard_corresponding_to_tenant_1
         );
     }
 }

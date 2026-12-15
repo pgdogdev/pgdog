@@ -9,8 +9,10 @@ use pg_raw_parse::{
 use pgdog_postgres_types::{Array, DataType, Format};
 
 use crate::{
-    frontend::client::query_engine::multi_step::SubqueryMulti,
-    frontend::router::parser::rewrite::statement::insert::is_constant,
+    frontend::{
+        client::query_engine::multi_step::SubqueryMulti,
+        router::parser::rewrite::statement::insert::is_constant,
+    },
     net::{Bind, DataRow, RowDescription, bind::Parameter},
 };
 
@@ -45,6 +47,7 @@ impl<'a> SubqueryMulti<'a> {
                         range_subselect.subquery(),
                         data_rows,
                         row_description,
+                        &[],
                     );
 
                     range_subselect
@@ -103,12 +106,25 @@ impl<'a> SubqueryMulti<'a> {
         statement
     }
 
+    /// Creates a SELECT query that has unnest function calls with bind parameters,
+    /// which contain the `DataRow`s that we fetched when executing the subquery,
+    /// which allows us to inline the `DataRow`s in the top-level query completely
+    /// in Bind parameters. Of course, this comes with conformance with the Postgres
+    /// limit of 1GB for a given Bind message. There are methods to get around this, though
+    /// (e.g., being more strict in a WHERE clause, JOINing differently, etc). Writing the values
+    /// directly into some subquery is much more expensive (i.e., VALUES (row1 contents),
+    /// (row2 contents), (..), ..), so this is a much better solution all-around.
+    ///
+    /// Parameters:
+    /// - `generated_ids`: Primary key values that we generated (one list per primary key column, one id per row)
+    ///   We add the lists as the last unnest(..) arguments (to match the primary key columns that we add to the end of the INSERT column list)
     pub(crate) fn new_select_with_unnest<'mem>(
         old_bind: &mut Bind,
         mem: MemoryToken<'mem>,
         original_ast: Node<'_>,
         data_rows: &[DataRow],
         row_description: &RowDescription,
+        generated_ids: &[Vec<i64>],
     ) -> Unique<'mem, &'mem SelectStmt> {
         let original_targets = match original_ast {
             Node::SelectStmt(original_select)
@@ -269,6 +285,32 @@ impl<'a> SubqueryMulti<'a> {
             ));
         }
 
+        for ids in generated_ids {
+            let unnest_column_name = format!("c{}", param_refs.len() + 1);
+            select_targets.push(
+                mem.make_res_target(
+                    None,
+                    mem.empty(),
+                    mem.make_column_ref(mem.make_list(&[
+                        mem.make_string(Some("u")).uncast(),
+                        mem.make_string(Some(unnest_column_name.as_str())).uncast(),
+                    ]))
+                    .uncast(),
+                ),
+            );
+
+            unnest_column_names.push(mem.make_string(Some(unnest_column_name.as_str())).uncast());
+
+            let ids: Vec<[u8; 8]> = ids.iter().map(|id| id.to_be_bytes()).collect();
+            param_refs.push(push_unnest_argument(
+                mem,
+                old_bind,
+                INT8_OID,
+                "_int8",
+                ids.iter().map(|id| Some(id.as_slice())),
+            ));
+        }
+
         // If the subquery only returns constants, we don't have any columns to send, however unnest() needs at least one argument
         // E.g., to count at most 40 rows (.limit(40).count), Rails sends SELECT COUNT(*) FROM (SELECT 1 AS one FROM users WHERE .. LIMIT 40) subquery_for_count, where the subquery returns the constant 1 for each row that it matches (up to 40)
         //
@@ -364,6 +406,7 @@ impl<'a> SubqueryMulti<'a> {
 }
 
 const INT4_OID: i32 = 23;
+const INT8_OID: i32 = 20;
 
 /// Adds the values `elements` to `bind` as an array parameter, and returns the number of that parameter
 /// E.g., for bigint values 1, 2 and 3 (`element_oid` 20), we add the array {1,2,3} as $2, and return 2

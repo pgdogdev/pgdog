@@ -208,8 +208,8 @@ async fn test_multiple_replica_banning() {
     let replicas = setup_test_replicas();
 
     // Ban both replicas
-    for i in 0..2 {
-        let ban = &replicas.targets[i].ban;
+    for target in replicas.targets.iter().take(2) {
+        let ban = &target.ban;
         ban.ban(Error::ServerError, Duration::from_millis(100));
 
         assert!(ban.banned());
@@ -523,6 +523,7 @@ async fn test_lsn_wait() {
         .select(&request)
         .await
         .expect("replica caught up")
+        .candidates
         .iter()
         .map(|target| target.pool.id())
         .collect();

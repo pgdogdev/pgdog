@@ -78,10 +78,36 @@
         }
       ]
     },
+    "LabelFallback": {
+      "description": "What to do with a read when no replica has the label from its `pgdog_label` comment.",
+      "oneOf": [
+        {
+          "description": "Fail the read (default).",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "Ignore the label and route the read like a read without a label.",
+          "type": "string",
+          "const": "any"
+        }
+      ]
+    },
     "LoadBalancer": {
       "description": "Load balancer settings.",
       "type": "object",
       "properties": {
+        "label_fallback": {
+          "description": "What to do with a read when no replica has the label from its `pgdog_label` comment.\n\n_Default:_ `error`",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LabelFallback"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "lsn_fallback": {
           "description": "What to do with a read when no replica has reached the LSN from its `pgdog_lsn` comment.\n\n_Default:_ `primary`",
           "anyOf": [
@@ -311,6 +337,7 @@
           "description": "Load balancer settings for this user. Keys set here win over `[load_balancer]`.",
           "$ref": "#/$defs/LoadBalancer",
           "default": {
+            "label_fallback": null,
             "lsn_fallback": null,
             "lsn_wait": {
               "enabled": null,

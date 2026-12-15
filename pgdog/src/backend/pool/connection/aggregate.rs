@@ -299,7 +299,6 @@ struct GroupState<'a> {
 
 #[derive(Debug)]
 pub(super) struct Aggregates<'a> {
-    rows: &'a VecDeque<DataRow>,
     mappings: HashMap<Grouping, GroupState<'a>>,
     decoder: &'a Decoder,
     aggregate: &'a Aggregate,
@@ -309,7 +308,6 @@ pub(super) struct Aggregates<'a> {
 
 impl<'a> Aggregates<'a> {
     pub(super) fn new(
-        rows: &'a VecDeque<DataRow>,
         decoder: &'a Decoder,
         aggregate: &'a Aggregate,
         plan: Option<&ProjectionRewritePlan>,
@@ -374,7 +372,6 @@ impl<'a> Aggregates<'a> {
         // error in order to catch bugs
         if helpers_present {
             Some(Self {
-                rows,
                 decoder,
                 mappings: HashMap::new(),
                 aggregate,
@@ -386,10 +383,11 @@ impl<'a> Aggregates<'a> {
         }
     }
 
-    /// Merge the shards' rows into their groups. Each group's row is built
-    /// when the returned iterator reaches it.
+    /// Merge the shards' rows into their groups, freeing each row once it's
+    /// merged. Each group's row is built when the returned iterator reaches it.
     pub(super) fn aggregate(
         mut self,
+        rows: VecDeque<DataRow>,
     ) -> Result<impl Iterator<Item = Result<DataRow, Error>> + 'a, Error> {
         // Determine which columns don't belong to GROUP BY or an aggregate function.
         let num_cols = self.decoder.row_description().fields.len();
@@ -405,8 +403,8 @@ impl<'a> Aggregates<'a> {
         let passthrough_indices: Vec<usize> =
             (0..num_cols).filter(|idx| !covered_indices[*idx]).collect();
 
-        for row in self.rows {
-            let grouping = Grouping::new(row, self.aggregate.group_by(), self.decoder);
+        for row in rows {
+            let grouping = Grouping::new(&row, self.aggregate.group_by(), self.decoder);
             let entry = match self.mappings.entry(grouping) {
                 Entry::Occupied(o) => o.into_mut(),
                 Entry::Vacant(v) => {
@@ -432,7 +430,7 @@ impl<'a> Aggregates<'a> {
             };
 
             for aggregate in &mut entry.accumulators {
-                aggregate.accumulate(row, self.decoder)?;
+                aggregate.accumulate(&row, self.decoder)?;
             }
         }
 
@@ -597,8 +595,11 @@ mod test {
     }
 
     /// Every merged row, in no particular order.
-    fn merge(aggregates: Option<Aggregates<'_>>) -> Result<VecDeque<DataRow>, Error> {
-        aggregates.expect("aggregates").aggregate()?.collect()
+    fn merge(
+        aggregates: Option<Aggregates<'_>>,
+        rows: VecDeque<DataRow>,
+    ) -> Result<VecDeque<DataRow>, Error> {
+        aggregates.expect("aggregates").aggregate(rows)?.collect()
     }
 
     fn parse(stmt: &str) -> Aggregate {
@@ -628,7 +629,7 @@ mod test {
         shard1.add("3");
         rows.push_back(shard1);
 
-        let mut result = merge(Aggregates::new(&rows, &decoder, &aggregate, None)).unwrap();
+        let mut result = merge(Aggregates::new(&decoder, &aggregate, None), rows).unwrap();
 
         assert_eq!(result.len(), 1);
         let row = result.pop_front().unwrap();
@@ -655,7 +656,7 @@ mod test {
             .collect::<VecDeque<_>>();
 
         // Shards may share values of any other column, so the counts can't be added.
-        let unplanned = merge(Aggregates::new(&rows, &decoder, &aggregate, None));
+        let unplanned = merge(Aggregates::new(&decoder, &aggregate, None), rows.clone());
         assert!(matches!(
             unplanned,
             Err(Error::UnsupportedAggregation { .. })
@@ -665,7 +666,7 @@ mod test {
             disjoint_distinct: Positions::from_iter([1]),
             ..Default::default()
         };
-        let merged = merge(Aggregates::new(&rows, &decoder, &aggregate, Some(&plan))).unwrap();
+        let merged = merge(Aggregates::new(&decoder, &aggregate, Some(&plan)), rows).unwrap();
         let mut counts = merged
             .iter()
             .map(|row| {
@@ -718,14 +719,17 @@ mod test {
         };
 
         // Shards may share values of any other column, so they can't be merged.
-        let unplanned = merge(Aggregates::new(&rows, &decoder, &aggregate, Some(&plan)));
+        let unplanned = merge(
+            Aggregates::new(&decoder, &aggregate, Some(&plan)),
+            rows.clone(),
+        );
         assert!(matches!(
             unplanned,
             Err(Error::UnsupportedAggregation { .. })
         ));
 
         plan.disjoint_distinct = Positions::from_iter([0, 1]);
-        let mut merged = merge(Aggregates::new(&rows, &decoder, &aggregate, Some(&plan))).unwrap();
+        let mut merged = merge(Aggregates::new(&decoder, &aggregate, Some(&plan)), rows).unwrap();
 
         assert_eq!(merged.len(), 1);
         let row = merged.pop_front().unwrap();
@@ -771,7 +775,11 @@ mod test {
         .map(|row| DataRow::from_columns(vec![row.0, row.1, row.2]))
         .collect::<VecDeque<_>>();
 
-        let merged = merge(Aggregates::new(&rows, &decoder, &aggregate, Some(&plan))).unwrap();
+        let merged = merge(
+            Aggregates::new(&decoder, &aggregate, Some(&plan)),
+            rows.clone(),
+        )
+        .unwrap();
         let mut counts = merged
             .iter()
             .map(|row| {
@@ -793,7 +801,7 @@ mod test {
             integer_field("count"),
             values,
         ]));
-        let unsupported = merge(Aggregates::new(&rows, &decoder, &aggregate, Some(&plan)));
+        let unsupported = merge(Aggregates::new(&decoder, &aggregate, Some(&plan)), rows);
         assert!(matches!(
             unsupported,
             Err(Error::UnsupportedAggregation { .. })
@@ -842,7 +850,7 @@ mod test {
                 );
                 rows.push_back(row);
             }
-            let mut result = merge(Aggregates::new(&rows, &decoder, &aggregate, None))
+            let mut result = merge(Aggregates::new(&decoder, &aggregate, None), rows)
                 .expect("merge partial counts");
             let row = result.pop_front().expect("count result");
             assert_eq!(
@@ -873,7 +881,7 @@ mod test {
                 .into_iter()
                 .map(|value| DataRow::from_columns(vec![value, value]))
                 .collect::<VecDeque<_>>();
-            let mut result = merge(Aggregates::new(&rows, &decoder, &aggregate, None)).unwrap();
+            let mut result = merge(Aggregates::new(&decoder, &aggregate, None), rows).unwrap();
 
             assert_eq!(result.len(), 1);
             let row = result.pop_front().unwrap();
@@ -928,7 +936,7 @@ mod test {
                 .into_iter()
                 .map(|value| DataRow::from_columns(vec![value.clone(), value]))
                 .collect::<VecDeque<_>>();
-            let mut result = merge(Aggregates::new(&rows, &decoder, &aggregate, None)).unwrap();
+            let mut result = merge(Aggregates::new(&decoder, &aggregate, None), rows).unwrap();
 
             assert_eq!(result.len(), 1);
             let row = result.pop_front().unwrap();
@@ -961,7 +969,7 @@ mod test {
                 .into_iter()
                 .map(|(key, count)| DataRow::from_columns(vec![key, count]))
                 .collect::<VecDeque<_>>();
-            let result = merge(Aggregates::new(&rows, &decoder, &aggregate, None)).unwrap();
+            let result = merge(Aggregates::new(&decoder, &aggregate, None), rows).unwrap();
 
             let mut groups = result
                 .iter()
@@ -993,7 +1001,7 @@ mod test {
         shard2.add(20.0_f64).add(4_i64);
         rows.push_back(shard2);
 
-        let mut result = merge(Aggregates::new(&rows, &decoder, &aggregate, None)).unwrap();
+        let mut result = merge(Aggregates::new(&decoder, &aggregate, None), rows).unwrap();
 
         assert_eq!(result.len(), 2);
         let mut groups: Vec<(f64, i64)> = result
@@ -1030,7 +1038,7 @@ mod test {
         shard2.add(Bytes::from_static(b"{{5,6},{7,8}}")).add(1_i64);
         rows.push_back(shard2);
 
-        let mut result = merge(Aggregates::new(&rows, &decoder, &aggregate, None)).unwrap();
+        let mut result = merge(Aggregates::new(&decoder, &aggregate, None), rows).unwrap();
 
         let mut groups: Vec<(String, i64)> = result
             .drain(..)
@@ -1069,7 +1077,7 @@ mod test {
         shard1.add(input.clone()).add(1_i64);
         rows.push_back(shard1);
 
-        let mut result = merge(Aggregates::new(&rows, &decoder, &aggregate, None)).unwrap();
+        let mut result = merge(Aggregates::new(&decoder, &aggregate, None), rows).unwrap();
 
         assert_eq!(result.len(), 1);
         let row = result.pop_front().unwrap();
@@ -1097,7 +1105,7 @@ mod test {
         .into_iter()
         .map(|(category, region)| DataRow::from_columns(vec![category, region]))
         .collect::<VecDeque<_>>();
-        let result = merge(Aggregates::new(&rows, &decoder, &aggregate, None)).unwrap();
+        let result = merge(Aggregates::new(&decoder, &aggregate, None), rows).unwrap();
 
         let mut groups = result
             .iter()
@@ -1129,7 +1137,7 @@ mod test {
         let rows = (0..2)
             .map(|_| DataRow::from_columns(vec![key]))
             .collect::<VecDeque<_>>();
-        let result = merge(Aggregates::new(&rows, &decoder, &aggregate, None)).unwrap();
+        let result = merge(Aggregates::new(&decoder, &aggregate, None), rows).unwrap();
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].column(0), Some(Bytes::from(key)));

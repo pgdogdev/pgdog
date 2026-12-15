@@ -22,6 +22,12 @@ impl QueryParser {
             context.router_context.bind,
             context.sharding_schema,
         )
+        .with_aliases_of_fetched_rows(context.router_context.aliases_of_fetched_rows)
+        .with_schema_lookup(SchemaLookupContext {
+            db_schema: context.router_context.schema,
+            user: context.router_context.cluster.user(),
+            search_path: context.router_context.parameter_hints.search_path,
+        })
         .with_explain(self.recorder_mut().is_some());
 
         if parser.is_cross_shard() {

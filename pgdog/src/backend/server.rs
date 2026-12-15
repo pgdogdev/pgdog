@@ -1,6 +1,6 @@
 //! PostgreSQL server connection.
 
-use std::{borrow::Cow, ops::Deref, sync::Arc, time::Duration};
+use std::{borrow::Cow, ops::Deref, slice, sync::Arc, time::Duration};
 
 use bytes::{BufMut, BytesMut};
 use pgdog_config::Tcp;
@@ -372,8 +372,11 @@ impl Server {
                         }
                         Authentication::Md5(salt) => {
                             auth_type = AuthType::Md5;
-                            let client =
-                                md5::Client::new_salt(user, &[auth_secret.to_string()], &salt)?;
+                            let client = md5::Client::new_salt(
+                                user,
+                                slice::from_ref(&auth_secret.password),
+                                &salt,
+                            )?;
                             stream.send_flush(&client.response()?).await?;
                         }
                     }

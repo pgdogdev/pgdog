@@ -5,8 +5,7 @@ use pgdog_config::RewriteMode;
 use pgdog_postgres_types::{Array, DataType, Datum};
 use smallvec::SmallVec;
 
-use crate::frontend::router::parser::{Cache, Shard, Table};
-use crate::frontend::router::sharding::Tables;
+use crate::frontend::router::parser::{Cache, Column, Shard, Table};
 use crate::frontend::{ClientRequest, PreparedStatements};
 use crate::net::{
     Bind, Parse, ProtocolMessage, Query,
@@ -21,11 +20,14 @@ pub(crate) enum Subquery {
     FromClause,
 
     /// SELECT / UPDATE / DELETE with a subquery in a WHERE clause.
-    WhereClause,
+    /// It's possible that the WHERE clause can have multiple subqueries, e.g.,
+    /// WHERE id IN (SELECT user_id FROM orders) AND state IN (SELECT state FROM states),
+    /// `location` (derived from `SubLink::location`) here is used to figure out which `SubLink` we're to refer to for this specific WHERE clause
+    WhereClause { location: i32 },
 
     /// Select subquery within an INSERT statement with a SELECT FROM
     /// e.g., INSERT INTO .. SELECT FROM generate_series(..)
-    InsertSelect,
+    InsertSelect { pk_cols_to_inject: Vec<String> },
 
     /// CTE present in query
     /// e.g., <EXAMPLE>
@@ -33,7 +35,39 @@ pub(crate) enum Subquery {
     Cte(String),
 
     /// CTE present in WHERE clause
-    WhereClauseCte(String),
+    WhereClauseCte(CteInWhere),
+
+    /// SELECT with JOIN(s) of two sharded tables where we fetch the rows of the table after JOIN from all shards first
+    /// e.g., in SELECT .. FROM users x JOIN orders y ON x.status = y.status, we fetch orders y, then send the statement to all shards with the fetched rows in place of orders y
+    JoinFrom(JoinFetch),
+}
+
+/// Refers to a CTE inside some subquery in some WHERE clause,
+/// e.g., if we consider the example
+///
+/// WHERE id IN (WITH c AS (SELECT id FROM users) SELECT id FROM c)
+///
+/// `alias` here would be 'c'
+#[derive(Debug, Clone)]
+pub(crate) struct CteInWhere {
+    /// `SubLink::location` of the subquery that contains the CTE (it's possible that the WHERE clause can have multiple subqueries)
+    pub(crate) location: i32,
+    pub(crate) alias: String,
+}
+
+/// The table after JOIN that we fetch from all shards first
+/// E.g., for SELECT * FROM users x JOIN orders y ON x.status = y.status, we fetch orders y with SELECT * FROM orders y
+#[derive(Debug, Clone)]
+pub(crate) struct JoinFetch {
+    /// The position where the table starts in the SQL of the statement, e.g., 27 for orders in the example above
+    /// We find orders y in the AST with this position to build SELECT * FROM orders y and to put the fetched rows in place of orders y
+    pub(crate) location: i32,
+    /// The alias of the table (y in the example above), or the name of the table if the table doesn't have an alias
+    /// When we rewrite the statement, we use this name as the alias of the fetched rows
+    pub(crate) name: String,
+    /// Columns that the statement references from the table, e.g., [status] for SELECT x.id FROM users x JOIN orders y ON x.status = y.status
+    /// We only fetch these columns (unless None, in which case, we fetch all columns)
+    pub(crate) columns: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -806,20 +840,10 @@ impl StatementRewrite<'_> {
             return Ok(());
         }
 
-        let tables = Tables::new(self.schema);
         if let Node::SelectStmt(select) = insert.select_stmt()
             && let Some((unnest_range_function, unnest_call)) = find_unnest_call(select)
             && let Some(relation) = insert.relation()
-            && tables
-                .sharded(Table::from(relation))
-                .is_some_and(|sharded_table| sharded_table.insert_sends_key_column(insert))
-
-            // Without a column list, the router reads the columns from the schema, so we only split if the schema has the table (otherwise, the router can't find the keys, and the rows would go to random shards).
-            && (!insert.cols().is_empty()
-                || self
-                    .db_schema
-                    .table(Table::from(relation), self.user, self.search_path)
-                    .is_some())
+            && self.target_columns_include_sharded_column(insert, Table::from(relation))
             && let Some(unnest_insert) =
                 plan_unnest_insert(insert, select, unnest_range_function, unnest_call)?
         {
@@ -862,6 +886,45 @@ impl StatementRewrite<'_> {
         plan.insert_split = Some(InsertSplitPlan::Values(values_splits));
 
         Ok(())
+    }
+
+    fn target_columns_include_sharded_column(
+        &self,
+        insert: &nodes::InsertStmt,
+        table: Table<'_>,
+    ) -> bool {
+        let target_columns: Vec<&str> = {
+            let target_columns_in_the_column_list: Vec<&str> = insert
+                .cols()
+                .into_iter()
+                .filter_map(|column| match column {
+                    Node::ResTarget(target) => target.name(),
+                    _ => None,
+                })
+                .collect();
+
+            if !target_columns_in_the_column_list.is_empty() {
+                target_columns_in_the_column_list
+            } else {
+                self.db_schema
+                    .table(table, self.user, self.search_path)
+                    .map(|relation| relation.column_names().collect())
+                    .unwrap_or_default()
+            }
+        };
+
+        let sharded_column = target_columns.into_iter().find(|column_name| {
+            self.schema
+                .tables()
+                .sharding_key(Column {
+                    name: column_name,
+                    table: Some(table.name),
+                    schema: table.schema,
+                })
+                .is_some()
+        });
+
+        sharded_column.is_some()
     }
 
     /// Build a VALUES list from the tuples of the original statement.
