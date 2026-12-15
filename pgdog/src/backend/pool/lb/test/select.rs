@@ -1,3 +1,5 @@
+use std::panic::Location;
+
 use super::*;
 
 use ReadWriteSplit::*;
@@ -7,105 +9,105 @@ const R2: Spec = Spec::new("r2", Role::Replica);
 const R3: Spec = Spec::new("r3", Role::Replica);
 const P: Spec = Spec::new("p", Role::Primary);
 
-const CASES: &[Case] = &[
+const CASES: &[LocatedCase] = &[
     // Topology and bans.
-    Case {
+    case(Case {
         name: "no targets",
         request: READ,
         targets: &[],
         expected: BySplit::all(error(Error::AllReplicasDown)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "no targets",
         request: READ_ONLY,
         targets: &[],
         expected: BySplit::all(error(Error::AllReplicasDown)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "primary only",
         request: READ,
         targets: &[P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "primary only",
         request: READ_ONLY,
         targets: &[P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "primary only, banned",
         request: READ,
         targets: &[P.banned()],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "primary only, banned",
         request: READ_ONLY,
         targets: &[P.banned()],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica, no primary",
         request: READ,
         targets: &[R1],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica, no primary",
         request: READ_ONLY,
         targets: &[R1],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica banned, no primary",
         request: READ,
         targets: &[R1.banned()],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica banned, no primary",
         request: READ_ONLY,
         targets: &[R1.banned()],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, no primary",
         request: READ,
         targets: &[R1, R2],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, no primary",
         request: READ_ONLY,
         targets: &[R1, R2],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, one banned, no primary",
         request: READ,
         targets: &[R1.banned(), R2],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, one banned, no primary",
         request: READ_ONLY,
         targets: &[R1.banned(), R2],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, both banned, no primary",
         request: READ,
         targets: &[R1.banned(), R2.banned()],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, both banned, no primary",
         request: READ_ONLY,
         targets: &[R1.banned(), R2.banned()],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary",
         request: READ,
         targets: &[R1, P],
@@ -117,14 +119,14 @@ const CASES: &[Case] = &[
             // TODO: this is strange, but this is handled in the get_internal's caller
             prefer_primary: candidates(&["r1"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary",
         request: READ_ONLY,
         targets: &[R1, P],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica banned and primary",
         request: READ,
         targets: &[R1.banned(), P],
@@ -135,8 +137,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica banned and primary",
         request: READ_ONLY,
         targets: &[R1.banned(), P],
@@ -147,8 +149,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary banned",
         request: READ,
         targets: &[R1, P.banned()],
@@ -159,14 +161,14 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary banned",
         request: READ_ONLY,
         targets: &[R1, P.banned()],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary, both banned",
         request: READ,
         targets: &[R1.banned(), P.banned()],
@@ -177,8 +179,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary, both banned",
         request: READ_ONLY,
         targets: &[R1.banned(), P.banned()],
@@ -189,8 +191,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary",
         request: READ,
         targets: &[R1, R2, P],
@@ -201,16 +203,16 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1", "r2"]),
             prefer_primary: candidates(&["r1", "r2"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary",
         request: READ_ONLY,
         targets: &[R1, R2, P],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
+    }),
     // TODO: IncludePrimaryIfReplicaBanned adds the primary next to a working replica.
     // This probably should be configurable
-    Case {
+    case(Case {
         name: "two replicas and primary, one replica banned",
         request: READ,
         targets: &[R1.banned(), R2, P],
@@ -221,15 +223,15 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1", "r2"]),
             prefer_primary: candidates(&["r1", "r2"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, one replica banned",
         request: READ_ONLY,
         targets: &[R1.banned(), R2, P],
         // TODO: replica banned, but READ_ONLY causes to ignore primary actually
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both replicas banned",
         request: READ,
         targets: &[R1.banned(), R2.banned(), P],
@@ -240,8 +242,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1", "r2"]),
             prefer_primary: candidates(&["r1", "r2", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both replicas banned",
         request: READ_ONLY,
         targets: &[R1.banned(), R2.banned(), P],
@@ -253,8 +255,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1", "r2"]),
             prefer_primary: candidates(&["r1", "r2", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, primary banned",
         request: READ,
         targets: &[R1, R2, P.banned()],
@@ -265,14 +267,14 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1", "r2"]),
             prefer_primary: candidates(&["r1", "r2"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, primary banned",
         request: READ_ONLY,
         targets: &[R1, R2, P.banned()],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, everything banned",
         request: READ,
         targets: &[R1.banned(), R2.banned(), P.banned()],
@@ -283,8 +285,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1", "r2"]),
             prefer_primary: candidates(&["r1", "r2", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, everything banned",
         request: READ_ONLY,
         targets: &[R1.banned(), R2.banned(), P.banned()],
@@ -295,81 +297,93 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1", "r2"]),
             prefer_primary: candidates(&["r1", "r2", "p"]),
         },
-    },
+    }),
     // LSN.
-    Case {
+    case(Case {
+        name: "no targets",
+        request: WITH_LSN,
+        targets: &[],
+        expected: BySplit::all(error(Error::AllReplicasDown)),
+    }),
+    case(Case {
+        name: "no targets",
+        request: READ_ONLY_WITH_LSN.with_config(LSN_FALLBACK_ERROR),
+        targets: &[],
+        expected: BySplit::all(error(Error::AllReplicasDown)),
+    }),
+    case(Case {
         name: "primary only",
         request: WITH_LSN,
         targets: &[P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "primary only",
         request: READ_ONLY_WITH_LSN,
         targets: &[P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica behind, no primary",
         request: WITH_LSN,
         targets: &[R1.behind_lsn()],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica behind, no primary",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.behind_lsn()],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, one behind, no primary",
         request: WITH_LSN,
         targets: &[R1.behind_lsn(), R2],
         expected: BySplit::all(candidates(&["r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, one behind, no primary",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.behind_lsn(), R2],
         expected: BySplit::all(candidates(&["r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, both behind, no primary",
         request: WITH_LSN,
         targets: &[R1.behind_lsn(), R2.behind_lsn()],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, both behind, no primary",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.behind_lsn(), R2.behind_lsn()],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica behind and primary",
         request: WITH_LSN,
         targets: &[R1.behind_lsn(), P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica behind and primary",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.behind_lsn(), P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica behind and primary banned",
         request: WITH_LSN,
         targets: &[R1.behind_lsn(), P.banned()],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica behind and primary banned",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.behind_lsn(), P.banned()],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, one behind",
         request: WITH_LSN,
         targets: &[R1.behind_lsn(), R2, P],
@@ -381,41 +395,41 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r2"]),
             prefer_primary: candidates(&["r2"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, one behind",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.behind_lsn(), R2, P],
         // TODO: should include primary in some cases, right?
         expected: BySplit::all(candidates(&["r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both behind",
         request: WITH_LSN,
         targets: &[R1.behind_lsn(), R2.behind_lsn(), P],
         // TODO: ExcludePrimary reads from the primary when every replica is behind the LSN.
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both behind",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.behind_lsn(), R2.behind_lsn(), P],
         // TODO: ExcludePrimary reads from the primary when every replica is behind the LSN.
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both behind, primary banned",
         request: WITH_LSN,
         targets: &[R1.behind_lsn(), R2.behind_lsn(), P.banned()],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both behind, primary banned",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.behind_lsn(), R2.behind_lsn(), P.banned()],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, one banned, one behind",
         request: WITH_LSN,
         targets: &[R1.banned(), R2.behind_lsn(), P],
@@ -426,8 +440,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, one banned, one behind",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.banned(), R2.behind_lsn(), P],
@@ -438,8 +452,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, one banned and behind, one caught up",
         request: WITH_LSN,
         targets: &[R1.banned().behind_lsn(), R2, P],
@@ -451,26 +465,26 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r2"]),
             prefer_primary: candidates(&["r2"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, one banned and behind, one caught up",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.banned().behind_lsn(), R2, P],
         expected: BySplit::all(candidates(&["r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both banned and behind",
         request: WITH_LSN,
         targets: &[R1.banned().behind_lsn(), R2.banned().behind_lsn(), P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both banned and behind",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.banned().behind_lsn(), R2.banned().behind_lsn(), P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "three replicas and primary: banned, behind, caught up",
         request: WITH_LSN,
         targets: &[R1.banned(), R2.behind_lsn(), R3, P],
@@ -481,40 +495,40 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1", "r3"]),
             prefer_primary: candidates(&["r1", "r3"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "three replicas and primary: banned, behind, caught up",
         request: READ_ONLY_WITH_LSN,
         targets: &[R1.banned(), R2.behind_lsn(), R3, P],
         expected: BySplit::all(candidates(&["r1", "r3"])),
-    },
+    }),
     // Labels.
-    Case {
+    case(Case {
         name: "no target labeled",
         request: WITH_LABEL,
         targets: &[R1, R2, P],
         expected: BySplit::all(error(Error::NoReplicaWithLabel)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "no target labeled",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1, R2, P],
         expected: BySplit::all(error(Error::NoReplicaWithLabel)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "no target labeled, no primary",
         request: WITH_LABEL,
         targets: &[R1, R2],
         expected: BySplit::all(error(Error::NoReplicaWithLabel)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "no target labeled, no primary",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1, R2],
         expected: BySplit::all(error(Error::NoReplicaWithLabel)),
-    },
+    }),
     // label_fallback = "any".
-    Case {
+    case(Case {
         name: "no target labeled, fallback any",
         request: WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
         targets: &[R1, R2, P],
@@ -525,69 +539,69 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1", "r2"]),
             prefer_primary: candidates(&["r1", "r2"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "no target labeled, fallback any",
         request: READ_ONLY_WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
         targets: &[R1, R2, P],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "label-required replica with other label, fallback any",
         request: READ_ONLY_WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
         targets: &[R1.other_label().label_required(), R2, P],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica labeled, fallback any",
         request: WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
         targets: &[R1.labeled(), R2, P],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "no target labeled, no primary, fallback any",
         request: READ_ONLY_WITH_LABEL.with_config(LABEL_FALLBACK_ANY),
         targets: &[R1, R2],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica labeled",
         request: WITH_LABEL,
         targets: &[R1.labeled(), R2, P],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica labeled",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1.labeled(), R2, P],
         expected: BySplit::all(candidates(&["r1"])),
-    },
+    }),
     // TODO: Label requests use banned replicas, manual bans included.
-    Case {
+    case(Case {
         name: "one replica labeled, banned",
         request: WITH_LABEL,
         targets: &[R1.labeled().banned(), R2, P],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica labeled, banned",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1.labeled().banned(), R2, P],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas labeled, one banned",
         request: WITH_LABEL,
         targets: &[R1.labeled().banned(), R2.labeled(), P],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas labeled, one banned",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1.labeled().banned(), R2.labeled(), P],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary labeled",
         request: WITH_LABEL,
         targets: &[R1.labeled(), R2, P.labeled()],
@@ -599,16 +613,16 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary labeled",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1.labeled(), R2, P.labeled()],
         expected: BySplit::all(candidates(&["r1"])),
-    },
+    }),
     // TODO: The banned replica stays a candidate next to a healthy labeled primary.
     // select doesn't check bans
-    Case {
+    case(Case {
         name: "one replica and primary labeled, replica banned",
         request: WITH_LABEL,
         targets: &[R1.labeled().banned(), R2, P.labeled()],
@@ -619,8 +633,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary labeled, replica banned",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1.labeled().banned(), R2, P.labeled()],
@@ -631,8 +645,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary labeled, primary banned",
         request: WITH_LABEL,
         targets: &[R1.labeled(), R2, P.labeled().banned()],
@@ -643,101 +657,101 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica and primary labeled, primary banned",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1.labeled(), R2, P.labeled().banned()],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "only primary labeled",
         request: WITH_LABEL,
         targets: &[R1, R2, P.labeled()],
         // TODO: ExcludePrimary reads from the primary when only the primary has the label.
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "only primary labeled",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1, R2, P.labeled()],
         expected: BySplit::all(candidates(&["p"])),
-    },
+    }),
     // TODO: A banned primary serves label requests when it is the only labeled target.
-    Case {
+    case(Case {
         name: "only primary labeled, banned",
         request: WITH_LABEL,
         targets: &[R1, R2, P.labeled().banned()],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "only primary labeled, banned",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1, R2, P.labeled().banned()],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "primary only, labeled",
         request: WITH_LABEL,
         targets: &[P.labeled()],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "primary only, labeled",
         request: READ_ONLY_WITH_LABEL,
         targets: &[P.labeled()],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica labeled, no primary",
         request: WITH_LABEL,
         targets: &[R1.labeled(), R2],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "one replica labeled, no primary",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1.labeled(), R2],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "label-required replica",
         request: WITH_LABEL,
         targets: &[R1.label_required(), R2, P],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "label-required replica",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1.label_required(), R2, P],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "label-required replica with other label",
         request: WITH_LABEL,
         targets: &[R1.other_label().label_required(), R2, P],
         expected: BySplit::all(error(Error::NoReplicaWithLabel)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "label-required replica with other label",
         request: READ_ONLY_WITH_LABEL,
         targets: &[R1.other_label().label_required(), R2, P],
         expected: BySplit::all(error(Error::NoReplicaWithLabel)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "label-required replica with other label, matching replica",
         request: WITH_LABEL,
         targets: &[R1.other_label().label_required(), R2.labeled(), P],
         expected: BySplit::all(candidates(&["r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "replica with other label, matching replica",
         request: WITH_LABEL,
         targets: &[R1.other_label(), R2.labeled(), P],
         expected: BySplit::all(candidates(&["r2"])),
-    },
+    }),
     // Label requirements and resharding.
-    Case {
+    case(Case {
         name: "label-required replica, request without label",
         request: READ,
         targets: &[R1.label_required(), R2, P],
@@ -748,14 +762,14 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r2"]),
             prefer_primary: candidates(&["r2"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "label-required replica, request without label",
         request: READ_ONLY,
         targets: &[R1.label_required(), R2, P],
         expected: BySplit::all(candidates(&["r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "label-required replica with other label, request without label",
         request: READ,
         targets: &[R1.other_label().label_required(), R2, P],
@@ -766,33 +780,33 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r2"]),
             prefer_primary: candidates(&["r2"]),
         },
-    },
+    }),
     // TODO: ExcludePrimary reads from the primary when every replica is label-required.
-    Case {
+    case(Case {
         name: "all replicas label-required, request without label",
         request: READ,
         targets: &[R1.label_required(), R2.label_required(), P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "all replicas label-required, request without label",
         request: READ_ONLY,
         targets: &[R1.label_required(), R2.label_required(), P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "all replicas label-required, no primary, request without label",
         request: READ,
         targets: &[R1.label_required(), R2.label_required()],
         expected: BySplit::all(error(Error::AllReplicasDown)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "all replicas label-required, no primary, request without label",
         request: READ_ONLY,
         targets: &[R1.label_required(), R2.label_required()],
         expected: BySplit::all(error(Error::AllReplicasDown)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled replica, request without label",
         request: READ,
         targets: &[R1.labeled(), R2, P],
@@ -803,14 +817,14 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1", "r2"]),
             prefer_primary: candidates(&["r1", "r2"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled replica, request without label",
         request: READ_ONLY,
         targets: &[R1.labeled(), R2, P],
         expected: BySplit::all(candidates(&["r1", "r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "resharding-only replica",
         request: READ,
         targets: &[R1.resharding_only(), R2, P],
@@ -821,39 +835,39 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r2"]),
             prefer_primary: candidates(&["r2"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "resharding-only replica",
         request: READ_ONLY,
         targets: &[R1.resharding_only(), R2, P],
         expected: BySplit::all(candidates(&["r2"])),
-    },
+    }),
     // TODO: ExcludePrimary reads from the primary when every replica is resharding-only.
-    Case {
+    case(Case {
         name: "all replicas resharding-only",
         request: READ,
         targets: &[R1.resharding_only(), R2.resharding_only(), P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "all replicas resharding-only",
         request: READ_ONLY,
         targets: &[R1.resharding_only(), R2.resharding_only(), P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "all replicas resharding-only, no primary",
         request: READ,
         targets: &[R1.resharding_only(), R2.resharding_only()],
         expected: BySplit::all(error(Error::AllReplicasDown)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "all replicas resharding-only, no primary",
         request: READ_ONLY,
         targets: &[R1.resharding_only(), R2.resharding_only()],
         expected: BySplit::all(error(Error::AllReplicasDown)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "resharding-only replica, other replica banned",
         request: READ,
         targets: &[R1.resharding_only(), R2.banned(), P],
@@ -864,8 +878,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r2"]),
             prefer_primary: candidates(&["r2", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "resharding-only replica, other replica banned",
         request: READ_ONLY,
         targets: &[R1.resharding_only(), R2.banned(), P],
@@ -876,57 +890,57 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r2"]),
             prefer_primary: candidates(&["r2", "p"]),
         },
-    },
+    }),
     // Bans, LSN and labels together.
-    Case {
+    case(Case {
         name: "labeled: r1 banned, r2 behind",
         request: WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().banned(), R2.labeled().behind_lsn(), R3, P],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 banned, r2 behind",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().banned(), R2.labeled().behind_lsn(), R3, P],
         expected: BySplit::all(candidates(&["r1"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 banned and behind, r2 caught up",
         request: WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().banned().behind_lsn(), R2.labeled(), R3, P],
         expected: BySplit::all(candidates(&["r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 banned and behind, r2 caught up",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().banned().behind_lsn(), R2.labeled(), R3, P],
         expected: BySplit::all(candidates(&["r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 banned and behind, nothing else labeled",
         request: WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().banned().behind_lsn(), R2, P],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 banned and behind, nothing else labeled",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().banned().behind_lsn(), R2, P],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 behind, nothing else labeled",
         request: WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().behind_lsn(), R2, P],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 behind, nothing else labeled",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().behind_lsn(), R2, P],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 banned, r2 behind, primary",
         request: WITH_LSN_AND_LABEL,
         targets: &[
@@ -941,8 +955,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 banned, r2 behind, primary",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[
@@ -957,8 +971,8 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 and r2 behind, primary banned",
         request: WITH_LSN_AND_LABEL,
         targets: &[
@@ -967,8 +981,8 @@ const CASES: &[Case] = &[
             P.labeled().banned(),
         ],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 and r2 behind, primary banned",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[
@@ -977,8 +991,8 @@ const CASES: &[Case] = &[
             P.labeled().banned(),
         ],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 and r2 behind, primary",
         request: WITH_LSN_AND_LABEL,
         targets: &[
@@ -987,8 +1001,8 @@ const CASES: &[Case] = &[
             P.labeled(),
         ],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 and r2 behind, primary",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[
@@ -997,8 +1011,8 @@ const CASES: &[Case] = &[
             P.labeled(),
         ],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 banned, r2 behind, r3 caught up",
         request: WITH_LSN_AND_LABEL,
         targets: &[
@@ -1008,8 +1022,8 @@ const CASES: &[Case] = &[
             P,
         ],
         expected: BySplit::all(candidates(&["r1", "r3"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 banned, r2 behind, r3 caught up",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[
@@ -1019,20 +1033,20 @@ const CASES: &[Case] = &[
             P,
         ],
         expected: BySplit::all(candidates(&["r1", "r3"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 behind, r2 banned, no primary",
         request: WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().behind_lsn(), R2.labeled().banned()],
         expected: BySplit::all(candidates(&["r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 behind, r2 banned, no primary",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[R1.labeled().behind_lsn(), R2.labeled().banned()],
         expected: BySplit::all(candidates(&["r2"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: all replicas banned and behind, primary",
         request: WITH_LSN_AND_LABEL,
         targets: &[
@@ -1041,8 +1055,8 @@ const CASES: &[Case] = &[
             P.labeled(),
         ],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: all replicas banned and behind, primary",
         request: READ_ONLY_WITH_LSN_AND_LABEL,
         targets: &[
@@ -1051,27 +1065,27 @@ const CASES: &[Case] = &[
             P.labeled(),
         ],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "replica and primary, both behind",
         request: WITH_LSN,
         targets: &[R1.behind_lsn(), P.behind_lsn()],
         expected: BySplit::all(candidates(&["p"])),
-    },
+    }),
     // lsn_fallback = "error".
-    Case {
+    case(Case {
         name: "primary only",
         request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
         targets: &[P],
         expected: BySplit::all(candidates(&["p"])),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas, both behind, no primary",
         request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
         targets: &[R1.behind_lsn(), R2.behind_lsn()],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, one behind",
         request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
         targets: &[R1.behind_lsn(), R2, P],
@@ -1082,50 +1096,50 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r2"]),
             prefer_primary: candidates(&["r2"]),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both behind",
         request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
         targets: &[R1.behind_lsn(), R2.behind_lsn(), P],
         expected: BySplit {
             include_primary: candidates(&["p"]),
-            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_lag: candidates(&["p"]),
             include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
             exclude_primary: error(Error::NoReplicaAtLsn),
             prefer_primary: error(Error::NoReplicaAtLsn),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both behind",
         request: READ_ONLY_WITH_LSN.with_config(LSN_FALLBACK_ERROR),
         targets: &[R1.behind_lsn(), R2.behind_lsn(), P],
         expected: BySplit {
-            include_primary: error(Error::NoReplicaAtLsn),
-            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary: candidates(&["p"]),
+            include_primary_if_replica_lag: candidates(&["p"]),
             include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
             exclude_primary: error(Error::NoReplicaAtLsn),
             prefer_primary: error(Error::NoReplicaAtLsn),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "two replicas and primary, both banned and behind",
         request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
         targets: &[R1.banned().behind_lsn(), R2.banned().behind_lsn(), P],
         expected: BySplit {
             include_primary: candidates(&["p"]),
-            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_lag: candidates(&["p"]),
             include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
             exclude_primary: error(Error::NoReplicaAtLsn),
             prefer_primary: error(Error::NoReplicaAtLsn),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: r1 behind, nothing else labeled",
         request: WITH_LSN_AND_LABEL.with_config(LSN_FALLBACK_ERROR),
         targets: &[R1.labeled().behind_lsn(), R2, P],
         expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: both replicas behind, labeled primary",
         request: WITH_LSN_AND_LABEL.with_config(LSN_FALLBACK_ERROR),
         targets: &[
@@ -1135,13 +1149,13 @@ const CASES: &[Case] = &[
         ],
         expected: BySplit {
             include_primary: candidates(&["p"]),
-            include_primary_if_replica_lag: error(Error::NoReplicaAtLsn),
+            include_primary_if_replica_lag: candidates(&["p"]),
             include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
             exclude_primary: error(Error::NoReplicaAtLsn),
             prefer_primary: error(Error::NoReplicaAtLsn),
         },
-    },
-    Case {
+    }),
+    case(Case {
         name: "labeled: both replicas behind, labeled primary",
         request: READ_ONLY_WITH_LSN_AND_LABEL.with_config(LSN_FALLBACK_ERROR),
         targets: &[
@@ -1149,9 +1163,15 @@ const CASES: &[Case] = &[
             R2.labeled().behind_lsn(),
             P.labeled(),
         ],
-        expected: BySplit::all(error(Error::NoReplicaAtLsn)),
-    },
-    Case {
+        expected: BySplit {
+            include_primary: candidates(&["p"]),
+            include_primary_if_replica_lag: candidates(&["p"]),
+            include_primary_if_replica_banned: error(Error::NoReplicaAtLsn),
+            exclude_primary: error(Error::NoReplicaAtLsn),
+            prefer_primary: error(Error::NoReplicaAtLsn),
+        },
+    }),
+    case(Case {
         name: "two replicas and primary, one banned at lsn, one behind",
         request: WITH_LSN.with_config(LSN_FALLBACK_ERROR),
         targets: &[R1.banned(), R2.behind_lsn(), P],
@@ -1162,7 +1182,7 @@ const CASES: &[Case] = &[
             exclude_primary: candidates(&["r1"]),
             prefer_primary: candidates(&["r1", "p"]),
         },
-    },
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -1383,6 +1403,19 @@ struct Case {
     expected: BySplit,
 }
 
+struct LocatedCase {
+    case: Case,
+    location: &'static Location<'static>,
+}
+
+#[track_caller]
+const fn case(case: Case) -> LocatedCase {
+    LocatedCase {
+        case,
+        location: Location::caller(),
+    }
+}
+
 fn target(spec: &Spec) -> Target {
     let mut config = create_test_pool_config("127.0.0.1", 5432);
     config.address.configured_role = spec.role;
@@ -1428,10 +1461,11 @@ fn sorted(mut names: Vec<&'static str>) -> Vec<&'static str> {
 
 #[tokio::test]
 async fn test_select_cases() {
-    let mut failures = vec![];
+    let mut failures = 0;
 
-    for case in CASES {
+    for LocatedCase { case, location } in CASES {
         let mut route = Route::read(ShardWithPriority::default());
+
         if case.request.lsn {
             route.lsn = Some(REQUEST_LSN);
         }
@@ -1460,20 +1494,14 @@ async fn test_select_cases() {
             let expected = expected.outcome();
 
             if actual != expected {
-                failures.push(format!(
-                    "{} (read_only = {}, lsn = {}, label = {}, {:?}), {}: expected {:?}, got {:?}",
-                    case.name,
-                    case.request.read_only,
-                    case.request.lsn,
-                    case.request.label,
-                    case.request.config,
-                    rw_split,
-                    expected,
-                    actual
-                ));
+                failures += 1;
+                eprintln!(
+                    "{location}: {}, {rw_split}: expected {expected:?}, got {actual:?}",
+                    case.name
+                );
             }
         }
     }
 
-    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    assert_eq!(failures, 0, "select cases failed");
 }

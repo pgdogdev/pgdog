@@ -439,8 +439,8 @@ async fn test_lsn_filtering() {
 async fn test_lsn_fallback_error() {
     for (rw_split, read_only, primary_serves) in [
         (ReadWriteSplit::ExcludePrimary, false, false),
-        (ReadWriteSplit::IncludePrimary, true, false),
         // The primary takes normal reads in this mode, so it is not a fallback.
+        (ReadWriteSplit::IncludePrimary, true, true),
         (ReadWriteSplit::IncludePrimary, false, true),
     ] {
         let primary = Pool::new(&create_test_pool_config("127.0.0.1", 5432));
@@ -541,6 +541,113 @@ async fn test_lsn_wait() {
     });
     assert!(matches!(result, Err(Error::Offline)), "{result:?}");
     assert!(started.elapsed() < wait_timeout);
+}
+
+const LSN_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
+
+fn lsn_wait_config(lsn_fallback: LsnFallback) -> LoadBalancerConfig {
+    LoadBalancerConfig {
+        lsn_fallback: Some(lsn_fallback),
+        lsn_wait: LsnWait {
+            enabled: Some(true),
+            timeout: Some(LSN_WAIT_TIMEOUT.as_millis() as u64),
+            interval: None,
+        },
+        ..Default::default()
+    }
+}
+
+fn lsn_route() -> Route {
+    let mut route = Route::read(ShardWithPriority::default());
+    route.lsn = Some(200);
+    route
+}
+
+fn selected_indexes(lb: &LoadBalancer, state: LbRequestState<'_>) -> Vec<usize> {
+    state
+        .candidates
+        .iter()
+        .map(|selected| {
+            lb.targets
+                .iter()
+                .position(|target| std::ptr::eq(target, *selected))
+                .expect("selected target belongs to the load balancer")
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_lsn_wait_skipped_without_replicas() {
+    let lb = test_lb()
+        .primary(Pool::new(&create_test_pool_config("127.0.0.1", 5432)))
+        .configs(&[])
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .config(lsn_wait_config(LsnFallback::Error))
+        .build();
+    let route = lsn_route();
+    let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+
+    let started = Instant::now();
+    let state = lb.select(&request).await.expect("primary");
+    assert_eq!(selected_indexes(&lb, state), [0]);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_lsn_wait_skipped_when_replica_reached_lsn() {
+    let lb = test_lb()
+        .primary(Pool::new(&create_test_pool_config("127.0.0.1", 5432)))
+        .configs(&replica_pool_configs(2))
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .config(lsn_wait_config(LsnFallback::Error))
+        .build();
+    set_lsn_stats(&lb.targets[0], true, 100);
+    set_lsn_stats(&lb.targets[1], true, 200);
+    let route = lsn_route();
+    let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+
+    let started = Instant::now();
+    let state = lb.select(&request).await.expect("caught-up replica");
+    assert_eq!(selected_indexes(&lb, state), [1]);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_lsn_wait_timeout_falls_back_to_primary() {
+    let lb = test_lb()
+        .primary(Pool::new(&create_test_pool_config("127.0.0.1", 5432)))
+        .configs(&replica_pool_configs(2))
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .config(lsn_wait_config(LsnFallback::Primary))
+        .build();
+    set_lsn_stats(&lb.targets[0], true, 100);
+    set_lsn_stats(&lb.targets[1], true, 100);
+    let route = lsn_route();
+    let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+
+    let started = Instant::now();
+    let state = lb.select(&request).await.expect("primary fallback");
+    assert_eq!(selected_indexes(&lb, state), [2]);
+    assert!(started.elapsed() >= LSN_WAIT_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_lsn_wait_timeout_fails_without_fallback() {
+    let lb = test_lb()
+        .primary(Pool::new(&create_test_pool_config("127.0.0.1", 5432)))
+        .configs(&replica_pool_configs(2))
+        .rw_split(ReadWriteSplit::ExcludePrimary)
+        .config(lsn_wait_config(LsnFallback::Error))
+        .build();
+    set_lsn_stats(&lb.targets[0], true, 100);
+    set_lsn_stats(&lb.targets[1], true, 100);
+    let route = lsn_route();
+    let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+
+    let started = Instant::now();
+    let result = lb.select(&request).await;
+    assert!(matches!(result, Err(Error::NoReplicaAtLsn)), "{result:?}");
+    assert!(started.elapsed() >= LSN_WAIT_TIMEOUT);
 }
 
 #[tokio::test]

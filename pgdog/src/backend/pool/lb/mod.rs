@@ -67,8 +67,8 @@ fn primary_reads(rw_split: ReadWriteSplit, read_only: bool, state: &LbRequestSta
 
     // No replica reached the LSN and the fallback is disabled:
     // only a primary that takes normal reads may serve.
-    if state.strict_lsn {
-        return rw_split == IncludePrimary && !read_only;
+    if state.force_primary {
+        return true;
     }
 
     let has_unbanned_replica = || has_unbanned_replica(candidates);
@@ -181,7 +181,7 @@ impl Target {
 #[derive(Debug, Default)]
 struct LbRequestState<'a> {
     candidates: Targets<'a>,
-    strict_lsn: bool,
+    force_primary: bool,
     label_matched: bool,
 }
 
@@ -501,6 +501,60 @@ impl LoadBalancer {
         Ok(())
     }
 
+    async fn select_by_lsn(
+        &self,
+        request: &LbRequest<'_>,
+        state: &mut LbRequestState<'_>,
+    ) -> Result<(), Error> {
+        let Some(request_lsn) = request.lsn else {
+            return Ok(());
+        };
+
+        if !has_replica(&state.candidates) {
+            // if there is no replica then the usual logic with rw_split should
+            // apply, by either using primary or failing with no replicas available
+            return Ok(());
+        }
+
+        if self.config.lsn_wait.enabled()
+            && !state
+                .candidates
+                .iter()
+                .any(|target| target.role() == Role::Replica && target.reached_lsn(request_lsn))
+        {
+            Box::pin(self.wait_lsn(&state.candidates, request_lsn)).await?;
+        }
+
+        state
+            .candidates
+            .retain(|target| target.role() == Role::Primary || target.reached_lsn(request_lsn));
+
+        if state.candidates.is_empty() {
+            return Err(Error::NoReplicaAtLsn);
+        }
+
+        // if we've filtered out some replicas
+        if !has_replica(&state.candidates) {
+            match self.config.lsn_fallback() {
+                LsnFallback::Primary => state.force_primary = true,
+                #[allow(deprecated)]
+                LsnFallback::Error
+                    if !matches!(
+                        self.rw_split,
+                        ReadWriteSplit::IncludePrimary | ReadWriteSplit::IncludePrimaryIfReplicaLag
+                    ) =>
+                {
+                    return Err(Error::NoReplicaAtLsn);
+                }
+                LsnFallback::Error => {
+                    // let the other logic decide
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Choose the read candidates for a request, before ban checks and strategy ordering.
     async fn select(&self, request: &LbRequest<'_>) -> Result<LbRequestState<'_>, Error> {
         let candidates: Targets = self
@@ -515,28 +569,8 @@ impl LoadBalancer {
         };
 
         self.select_by_label(request, &mut state)?;
+        self.select_by_lsn(request, &mut state).await?;
 
-        // Remove any replicas that are behind the requested LSN.
-        let mut behind_lsn = false;
-        if let Some(lsn) = request.lsn {
-            let replicas_before_lsn_filter = has_replica(&state.candidates);
-            if replicas_before_lsn_filter
-                && self.config.lsn_wait.enabled()
-                && !state
-                    .candidates
-                    .iter()
-                    .any(|target| target.role() == Role::Replica && target.reached_lsn(lsn))
-            {
-                Box::pin(self.wait_lsn(&state.candidates, lsn)).await?;
-            }
-
-            state
-                .candidates
-                .retain(|target| target.role() == Role::Primary || target.reached_lsn(lsn));
-            behind_lsn = replicas_before_lsn_filter && !has_replica(&state.candidates);
-        }
-
-        state.strict_lsn = behind_lsn && self.config.lsn_fallback() == LsnFallback::Error;
         let primary_reads = primary_reads(self.rw_split, request.read_only, &state);
 
         if !primary_reads {
@@ -546,11 +580,7 @@ impl LoadBalancer {
         }
 
         if state.candidates.is_empty() {
-            return Err(if behind_lsn {
-                Error::NoReplicaAtLsn
-            } else {
-                Error::AllReplicasDown
-            });
+            return Err(Error::AllReplicasDown);
         }
 
         Ok(state)

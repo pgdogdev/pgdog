@@ -12,4 +12,4 @@ Use primary for reads:
 
 **Filtered** means no replica remains after the resharding-only, label and LSN filters. Banned replicas still count, so `ExcludePrimary` returns `AllReplicasDown` when every replica is banned.
 
-**Strict LSN** (`strict_lsn = true`): the LSN filter removed every replica and `lsn_fallback` is `error`. The table does not apply. Only `IncludePrimary` with `read_only = false` uses the primary, because it reads from the primary anyway. In every other case the primary is removed, and the read fails with `NoReplicaAtLsn`.
+**LSN fallback**: the LSN filter removed every replica and a primary remains. With `lsn_fallback = "primary"` (`force_primary = true`), the primary serves and the table does not apply. With `lsn_fallback = "error"`, `IncludePrimary` and the deprecated `IncludePrimaryIfReplicaLag` use the table, because they read from the primary when replicas are unavailable or lag. Every other split fails with `NoReplicaAtLsn`. If no candidate remains after the LSN filter, the read fails with `NoReplicaAtLsn`.
