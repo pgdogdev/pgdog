@@ -115,10 +115,13 @@ async fn fetch_server_cert_der()
     }
 
     let verifier = Arc::new(AllowAllVerifier);
-    let config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
+    .with_no_client_auth();
 
     let connector = TlsConnector::from(Arc::new(config));
     let tls_stream = connector

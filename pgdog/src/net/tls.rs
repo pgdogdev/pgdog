@@ -56,6 +56,27 @@ impl Deref for TlsListener {
 static ACCEPTOR: ArcSwapOption<TlsListener> = ArcSwapOption::const_empty();
 static ACCEPTOR_BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+static CRYPTO_PROVIDER: Lazy<Arc<rustls::crypto::CryptoProvider>> =
+    Lazy::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::clone(&CRYPTO_PROVIDER)
+}
+
+fn server_config_builder()
+-> Result<rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>, Error> {
+    Ok(
+        rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()?,
+    )
+}
+
+fn client_config_builder()
+-> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, Error> {
+    Ok(ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?)
+}
+
 /// Upstream TLS client configs, keyed by the settings that produced them.
 /// Databases can override the global TLS settings, so several configs can be
 /// live at once (e.g., a different client certificate per server).
@@ -371,7 +392,7 @@ fn build_acceptor(cert: &Path, key: &Path, client_ca: Option<&Path>) -> Result<T
     let server_end_point = certificates.first().and_then(tls_server_end_point);
     let key = PrivateKeyDer::from_pem_file(key)?;
 
-    let builder = rustls::ServerConfig::builder();
+    let builder = server_config_builder()?;
     let config = match client_ca {
         Some(path) => {
             let verifier = build_client_cert_verifier(path)?;
@@ -396,7 +417,7 @@ fn build_acceptor(cert: &Path, key: &Path, client_ca: Option<&Path>) -> Result<T
 fn build_client_cert_verifier(ca_path: &Path) -> Result<Arc<dyn ClientCertVerifier>, Error> {
     let roots = load_ca_bundle(ca_path, "client CA")?;
 
-    WebPkiClientVerifier::builder(Arc::new(roots))
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crypto_provider())
         .allow_unauthenticated()
         .build()
         .map_err(|e| invalid_data(format!("failed to build client certificate verifier: {e}")))
@@ -485,22 +506,22 @@ fn build_connector(config_key: &ConnectorConfigKey) -> Result<Arc<ClientConfig>,
 
     let config = match config_key.mode {
         TlsVerifyMode::Disabled => build_client_config(
-            ClientConfig::builder().with_root_certificates(roots),
+            client_config_builder()?.with_root_certificates(roots),
             client_auth,
         )?,
         TlsVerifyMode::Prefer => {
             let verifier = AllowAllVerifier;
             build_client_config(
-                ClientConfig::builder()
+                client_config_builder()?
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(verifier)),
                 client_auth,
             )?
         }
         TlsVerifyMode::VerifyCa => {
-            let verifier = NoHostnameVerifier::new(roots.clone());
+            let verifier = NoHostnameVerifier::new(roots.clone())?;
             let mut config = build_client_config(
-                ClientConfig::builder().with_root_certificates(roots),
+                client_config_builder()?.with_root_certificates(roots),
                 client_auth,
             )?;
 
@@ -511,7 +532,7 @@ fn build_connector(config_key: &ConnectorConfigKey) -> Result<Arc<ClientConfig>,
             config
         }
         TlsVerifyMode::VerifyFull => build_client_config(
-            ClientConfig::builder().with_root_certificates(roots),
+            client_config_builder()?.with_root_certificates(roots),
             client_auth,
         )?,
     };
@@ -641,12 +662,15 @@ struct NoHostnameVerifier {
 }
 
 impl NoHostnameVerifier {
-    fn new(roots: rustls::RootCertStore) -> Self {
+    fn new(roots: rustls::RootCertStore) -> Result<Self, Error> {
         // Create a standard WebPKI verifier
-        let webpki_verifier = rustls::client::WebPkiServerVerifier::builder(roots.into())
-            .build()
-            .unwrap();
-        Self { webpki_verifier }
+        let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            roots.into(),
+            crypto_provider(),
+        )
+        .build()
+        .map_err(|e| invalid_data(format!("failed to build server certificate verifier: {e}")))?;
+        Ok(Self { webpki_verifier })
     }
 }
 
@@ -744,7 +768,9 @@ mod tests {
             );
             let roots = load_ca_bundle(&root, "test root").expect("root CA");
             let client = build_client_config(
-                ClientConfig::builder().with_root_certificates(roots),
+                client_config_builder()
+                    .expect("client config builder")
+                    .with_root_certificates(roots),
                 mutual_tls.then_some((chain.as_path(), key.as_path())),
             )
             .expect("client TLS configuration");
@@ -801,7 +827,9 @@ mod tests {
         );
         assert_invalid_certificate_error(
             build_client_config(
-                ClientConfig::builder().with_root_certificates(rustls::RootCertStore::empty()),
+                client_config_builder()
+                    .expect("client config builder")
+                    .with_root_certificates(rustls::RootCertStore::empty()),
                 Some((&empty, &key)),
             )
             .expect_err("empty client chain rejected"),
