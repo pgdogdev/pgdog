@@ -52,6 +52,14 @@ impl Case {
 
 const POOLER_CASES: &[Case] = &[Case("select_1", "SELECT 1")];
 
+const LABEL_CASES: &[Case] = &[
+    Case("select_1", "SELECT 1"),
+    Case("label_one_target", "/* pgdog_role: analytics */ SELECT 1"),
+    Case("label_two_targets", "/* pgdog_role: reporting */ SELECT 1"),
+];
+
+const MISSING_LABEL_CASES: &[Case] = &[Case("label_missing", "/* pgdog_role: unknown */ SELECT 1")];
+
 const CASES: &[Case] = &[
     Case("select_by_key", "SELECT * FROM sharded WHERE id = 1"),
     Case(
@@ -142,6 +150,8 @@ enum Scope {
 enum BenchConfig {
     Sharded,
     Pooler,
+    Labels,
+    MissingLabel,
 }
 
 impl BenchConfig {
@@ -149,6 +159,7 @@ impl BenchConfig {
         match self {
             Self::Sharded => bench_config(),
             Self::Pooler => pooler_config(),
+            Self::Labels | Self::MissingLabel => labels_config(),
         }
     }
 
@@ -156,7 +167,13 @@ impl BenchConfig {
         match self {
             Self::Sharded => CASES,
             Self::Pooler => POOLER_CASES,
+            Self::Labels => LABEL_CASES,
+            Self::MissingLabel => MISSING_LABEL_CASES,
         }
+    }
+
+    fn fails(self) -> bool {
+        matches!(self, Self::MissingLabel)
     }
 }
 
@@ -224,6 +241,20 @@ const POOLER_SIMPLE: Group = Group {
     scope: Scope::Full,
     config: BenchConfig::Pooler,
 };
+const POOLER_LABELS: Group = Group {
+    name: "pooler_labels",
+    protocol: ClientProtocol::Simple,
+    caches: Caches::Cold,
+    scope: Scope::Full,
+    config: BenchConfig::Labels,
+};
+const POOLER_MISSING_LABEL: Group = Group {
+    name: "pooler_missing_label",
+    protocol: ClientProtocol::Simple,
+    caches: Caches::Cold,
+    scope: Scope::Full,
+    config: BenchConfig::MissingLabel,
+};
 
 const GROUPS: &[Group] = &[
     SIMPLE_COLD,
@@ -234,6 +265,8 @@ const GROUPS: &[Group] = &[
     FULL_EXTENDED_CACHED,
     FULL_NAMED_CACHED,
     POOLER_SIMPLE,
+    POOLER_LABELS,
+    POOLER_MISSING_LABEL,
 ];
 
 const NAMED_STATEMENT: &str = "bench";
@@ -426,6 +459,29 @@ fn pooler_config() {
     reload_from_existing().unwrap();
 }
 
+fn labels_config() {
+    pooler_config();
+
+    let mut config = config().deref().clone();
+    config.config.general.client_connection_recovery =
+        pgdog_config::pooling::ConnectionRecovery::Recover;
+    let primary = config.config.databases[0].clone();
+    for labels in [
+        ["analytics", "reporting"],
+        ["reporting", "batch"],
+        ["batch", "backup"],
+    ] {
+        config.config.databases.push(pgdog_config::Database {
+            role: pgdog_config::Role::Replica,
+            labels: labels.map(String::from).to_vec(),
+            ..primary.clone()
+        });
+    }
+
+    set(config).unwrap();
+    reload_from_existing().unwrap();
+}
+
 fn bench(bencher: divan::Bencher, case: &Case, group: &Group) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -499,6 +555,20 @@ fn pooler_simple(bencher: divan::Bencher, case: &Case) {
     std::hint::black_box(());
 }
 
+#[divan::bench(args = LABEL_CASES, sample_count = 1000)]
+#[inline(never)]
+fn pooler_labels(bencher: divan::Bencher, case: &Case) {
+    bench(bencher, case, &POOLER_LABELS);
+    std::hint::black_box(());
+}
+
+#[divan::bench(args = MISSING_LABEL_CASES, sample_count = 1000)]
+#[inline(never)]
+fn pooler_missing_label(bencher: divan::Bencher, case: &Case) {
+    bench(bencher, case, &POOLER_MISSING_LABEL);
+    std::hint::black_box(());
+}
+
 #[test]
 #[cfg(all(feature = "bench", target_os = "linux"))]
 fn count_instructions() {
@@ -560,7 +630,7 @@ async fn test_bench_groups() {
             let mut runner = Runner::new(case, group).await;
             let mut input = runner.input();
             let ok = Box::pin(runner.request(&mut input)).await;
-            assert!(ok, "{}::{case}: error", group.name);
+            assert_eq!(ok, !group.config.fails(), "{}::{case}", group.name);
         }
     }
 }
