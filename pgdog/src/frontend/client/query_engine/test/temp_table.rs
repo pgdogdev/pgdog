@@ -1,3 +1,5 @@
+use pgdog_config::QueryParserLevel;
+
 use crate::{
     config::load_test,
     expect_message,
@@ -189,6 +191,7 @@ async fn test_discard_temp_commit_releases_pin() {
 #[tokio::test]
 async fn test_rolled_back_drop_keeps_temp_table() {
     load_test();
+    super::change_config(|general| general.query_parser = QueryParserLevel::On);
     let mut client = TestClient::new(Parameters::default()).await;
 
     for query in [

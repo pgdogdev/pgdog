@@ -1,3 +1,5 @@
+use pgdog_config::QueryParserLevel;
+
 use crate::{
     backend::databases::reload_from_existing,
     config::{config, load_test, set},
@@ -295,6 +297,8 @@ async fn test_discard_all_reapplies_startup_parameters_to_the_server() {
 #[tokio::test]
 async fn test_discard_all_drops_temp_tables() {
     load_single_connection_test_pool();
+    // Temp tables are only tracked when the query parser runs.
+    super::change_config(|general| general.query_parser = QueryParserLevel::On);
     let mut client = TestClient::new(Parameters::default()).await;
 
     run_simple(&mut client, "CREATE TEMP TABLE t_discard_all (x int)").await;
