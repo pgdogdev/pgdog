@@ -22,7 +22,7 @@ use crate::net::{
 use super::inner::{CheckInResult, Locked};
 use super::{
     Address, CancelGuard, Comms, Config, Error, Guard, Healtcheck, Inner, Monitor, Oids,
-    PoolConfig, Request, State, Stats, Waiting,
+    PoolConfig, Request, Stats, Waiting,
     lb::TargetHealth,
     lsn_monitor::{LsnMonitor, ReplicaLag},
 };
@@ -538,11 +538,6 @@ impl Pool {
         }
 
         options
-    }
-
-    /// Pool state.
-    pub(crate) fn state(&self) -> State {
-        State::get(self)
     }
 
     /// Get replica lag real quick.
