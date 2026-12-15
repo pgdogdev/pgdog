@@ -28,7 +28,6 @@ use crate::{
     },
     net::{Bind, DataRow, Format, ProtocolMessage, RowDescription},
 };
-use pgdog_postgres_types::{Array, DataType};
 
 /// Evaluates the Subquery and injects the results into the top-level statement.
 pub(crate) struct SubqueryMulti<'ast> {
