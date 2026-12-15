@@ -86,7 +86,7 @@ async fn limit_across_shards() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn limit_on_groups_of_the_sharding_key() -> Result<(), Box<dyn std::error::Error>> {
+async fn bound_limit_on_groups_of_the_sharding_key() -> Result<(), Box<dyn std::error::Error>> {
     let sharded = connections_sqlx().await.get(1).cloned().unwrap();
 
     // NOT NULL: every customer's group is complete on the shard it routes to,
@@ -107,32 +107,13 @@ async fn limit_on_groups_of_the_sharding_key() -> Result<(), Box<dyn std::error:
         }
     }
 
+    // Plain LIMIT and OFFSET are covered by the SQL regression suite, which
+    // can't bind parameters or accept any of several valid results.
     let groups = |rows: Vec<sqlx::postgres::PgRow>| {
         rows.iter()
             .map(|row| (row.get::<i64, _>(0), row.get::<i64, _>(1)))
             .collect::<Vec<_>>()
     };
-
-    for (sql, expected) in [
-        (
-            "SELECT customer_id, count(*) FROM limit_groups_test \
-             GROUP BY customer_id ORDER BY count(*) DESC LIMIT 3",
-            vec![(12, 12), (11, 11), (10, 10)],
-        ),
-        (
-            "SELECT customer_id, count(*) FROM limit_groups_test \
-             GROUP BY customer_id ORDER BY 2 DESC LIMIT 3 OFFSET 2",
-            vec![(10, 10), (9, 9), (8, 8)],
-        ),
-        (
-            "SELECT customer_id, count(*) FROM limit_groups_test \
-             GROUP BY customer_id HAVING count(*) > 4 \
-             ORDER BY customer_id LIMIT 2 OFFSET 1",
-            vec![(6, 6), (7, 7)],
-        ),
-    ] {
-        assert_eq!(groups(sharded.fetch_all(sql).await?), expected, "{sql}");
-    }
 
     let sql = "SELECT customer_id, count(*) FROM limit_groups_test \
                GROUP BY customer_id ORDER BY count(*) DESC LIMIT $1 OFFSET $2";
