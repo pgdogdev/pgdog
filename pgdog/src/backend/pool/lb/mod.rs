@@ -147,7 +147,7 @@ impl Target {
 
     fn has_label(&self, label: &str) -> bool {
         self.pool
-            .addr()
+            .config()
             .labels
             .iter()
             .any(|candidate| candidate == label)
@@ -217,12 +217,10 @@ impl LoadBalancer {
         rw_split: ReadWriteSplit,
         oids: Arc<Oids>,
     ) -> LoadBalancer {
-        let first_config = primary
+        let checkout_timeout = primary
             .as_ref()
-            .map(|pool| *pool.config())
-            .or_else(|| addrs.first().map(|addr| addr.config));
-        let checkout_timeout = first_config
-            .map(|config| config.checkout_timeout)
+            .map(|pool| pool.config().checkout_timeout)
+            .or_else(|| addrs.first().map(|addr| addr.config.checkout_timeout))
             .unwrap_or(Duration::from_millis(
                 config().config.general.checkout_timeout,
             ));
@@ -481,7 +479,7 @@ impl LoadBalancer {
         let candidates = &mut state.candidates;
 
         let Some(label) = request.label else {
-            candidates.retain(|c| !c.pool.addr().label_required);
+            candidates.retain(|c| !c.pool.config().label_required);
             return Ok(());
         };
 
