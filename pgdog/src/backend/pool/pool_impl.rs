@@ -39,7 +39,7 @@ pub(crate) struct Pool {
     inner: Arc<InnerSync>,
 }
 
-pub(crate) struct InnerSync {
+pub(super) struct InnerSync {
     pub(super) comms: Comms,
     pub(super) addr: Address,
     pub(super) inner: Mutex<Inner>,
@@ -71,7 +71,7 @@ impl Pool {
     }
 
     /// Create new connection pool.
-    pub(crate) fn with_oid_mapping(config: &PoolConfig, oids: Arc<Oids>) -> Self {
+    pub(super) fn with_oid_mapping(config: &PoolConfig, oids: Arc<Oids>) -> Self {
         let id = next_pool_id();
         Self {
             inner: Arc::new(InnerSync {
@@ -102,7 +102,7 @@ impl Pool {
         Self::new(&config)
     }
 
-    pub(crate) fn inner(&self) -> &InnerSync {
+    pub(super) fn inner(&self) -> &InnerSync {
         &self.inner
     }
 
@@ -112,12 +112,12 @@ impl Pool {
 
     /// Launch the maintenance loop, bringing the pool online.
     #[cfg(test)]
-    pub(crate) fn launch(&self) {
+    pub(super) fn launch(&self) {
         self.launch_with_lsn_wait(pgdog_config::MAX_DURATION);
     }
 
     /// Launch the maintenance loop with the specific lsn waiter.
-    pub(crate) fn launch_with_lsn_wait(&self, lsn_wait_interval: Duration) {
+    pub(super) fn launch_with_lsn_wait(&self, lsn_wait_interval: Duration) {
         let mut guard = self.lock();
         if !guard.online {
             guard.online = true;
@@ -210,7 +210,7 @@ impl Pool {
     }
 
     /// Server parameters
-    pub(crate) fn cached_params(&self) -> Option<&Parameters> {
+    pub(super) fn cached_params(&self) -> Option<&Parameters> {
         self.inner.params.get().map(Arc::as_ref)
     }
 
@@ -220,7 +220,7 @@ impl Pool {
     }
 
     /// Get server parameters, fetch them if necessary.
-    pub(crate) async fn params(&self, request: &Request) -> Result<&Arc<Parameters>, Error> {
+    pub(super) async fn params(&self, request: &Request) -> Result<&Arc<Parameters>, Error> {
         if let Some(params) = self.inner.params.get() {
             return Ok(params);
         }
@@ -305,7 +305,7 @@ impl Pool {
     }
 
     /// Send a cancellation request if the client is connected to a server.
-    pub(crate) async fn cancel(&self, id: FrontendPid) -> Result<(), super::super::Error> {
+    pub(super) async fn cancel(&self, id: FrontendPid) -> Result<(), super::super::Error> {
         // Must NOT hold the lock while doing async I/O.
         let key = self.lock().cancel_key(id).cloned();
         if let Some(key) = key {
@@ -325,7 +325,7 @@ impl Pool {
     /// to a new instance of the pool.
     ///
     /// This shuts down the pool.
-    pub(crate) fn move_conns_to(&self, destination: &Pool) -> Result<(), Error> {
+    pub(super) fn move_conns_to(&self, destination: &Pool) -> Result<(), Error> {
         // Ensure no deadlock.
         assert!(self.inner.id != destination.id());
         let now = Instant::now();
@@ -368,7 +368,7 @@ impl Pool {
     }
 
     /// The two pools refer to the same database.
-    pub(crate) fn has_compatible_address_with(&self, other: &Pool) -> bool {
+    pub(super) fn has_compatible_address_with(&self, other: &Pool) -> bool {
         self.addr().compatible(other.addr())
     }
 
@@ -387,7 +387,7 @@ impl Pool {
     }
 
     /// Send a cancellation request for all running queries.
-    pub(crate) async fn cancel_all(&self) -> Result<(), Error> {
+    pub(super) async fn cancel_all(&self) -> Result<(), Error> {
         let addr = self.addr().clone();
         // Collect into a Vec to drop the pool lock before awaiting
         let futures: Vec<_> = self
@@ -441,7 +441,7 @@ impl Pool {
     /// is swapped in immediately after) and process shutdown. The operation is the
     /// same in both cases: set `online = false`, dump idle connections, and notify
     /// any waiters so they return `Error::Offline` rather than blocking forever.
-    pub(crate) fn shutdown(&self) {
+    pub(super) fn shutdown(&self) {
         debug!(
             host = %self.addr().host,
             port = self.addr().port,
@@ -459,7 +459,7 @@ impl Pool {
 
     /// Sets the `Pool` offline (to refuse more connections)
     /// Does not dump idle connections or shutdown.
-    pub(crate) fn set_offline(self) {
+    pub(super) fn set_offline(self) {
         let mut guard = self.lock();
         guard.online = false;
     }
@@ -480,7 +480,7 @@ impl Pool {
     /// advisory lock / manual pin, so `sv_locked` reflects reality per-pool.
     /// On checkin the `Taken` entry is removed entirely, so no explicit
     /// cleanup is needed on drop.
-    pub(crate) fn set_locked(&self, backend: BackendPid, locked: bool) {
+    pub(super) fn set_locked(&self, backend: BackendPid, locked: bool) {
         self.lock().set_locked(backend, locked);
     }
 
@@ -541,12 +541,12 @@ impl Pool {
     }
 
     /// Get replica lag real quick.
-    pub(crate) fn replica_lag(&self) -> ReplicaLag {
+    pub(super) fn replica_lag(&self) -> ReplicaLag {
         self.lock().replica_lag
     }
 
     /// LSN stats
-    pub(crate) fn lsn_stats(&self) -> LsnStats {
+    pub(super) fn lsn_stats(&self) -> LsnStats {
         *self.inner().lsn_stats.read()
     }
 
@@ -562,19 +562,19 @@ impl Pool {
     }
 
     /// Receive LSN changes and make the LSN monitor check the LSN in fast pace.
-    pub(crate) fn subscribe_lsn(&self) -> watch::Receiver<u64> {
+    pub(super) fn subscribe_lsn(&self) -> watch::Receiver<u64> {
         let receiver = self.inner().lsn.subscribe();
         self.inner().lsn_wait.notify_one();
         receiver
     }
 
     /// Set pool role returning true if the role changed.
-    pub(crate) fn set_role(&self, role: Role) -> bool {
+    pub(super) fn set_role(&self, role: Role) -> bool {
         self.lock().set_role(role)
     }
 
     #[cfg(test)]
-    pub(crate) async fn get_test(&self) -> Result<Guard, Error> {
+    pub(super) async fn get_test(&self) -> Result<Guard, Error> {
         self.get(&Request::default()).await
     }
 }
