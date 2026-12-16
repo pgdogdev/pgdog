@@ -612,6 +612,23 @@ JOIN subusers u ON u.id = o.id
 ORDER BY 1;
 
 -- case
+-- what: first table is omnisharded and LEFT JOINed to two sharded tables
+-- used by: Mastodon, which loads CSV import rows together with the imports and accounts
+--          corresponding to those rows (bulk_import_rows LEFT JOIN bulk_imports LEFT JOIN accounts)
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/workers/import/row_worker.rb#L17
+-- route select: 0,1
+-- sql: SELECT o.id, o.state, o.user_id FROM suborders o
+-- route select: 0,1
+-- sql: SELECT u.username, u.id FROM subusers u
+-- route select: any
+-- sql: SELECT s.state, o.id, u.username FROM substates s LEFT JOIN (SELECT u.c1, u.c2, u.c3 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._text, $3::pg_catalog._int8) u(c1, c2, c3)) o(id, state, user_id) ON o.state = s.state LEFT JOIN (SELECT u.c1, u.c2 FROM unnest($4::pg_catalog._text, $5::pg_catalog._int8) u(c1, c2)) u(username, id) ON u.id = o.user_id WHERE s.state = 'CA' ORDER BY 2
+SELECT s.state, o.id, u.username FROM substates s
+LEFT JOIN suborders o ON o.state = s.state
+LEFT JOIN subusers u ON u.id = o.user_id
+WHERE s.state = 'CA'
+ORDER BY 2;
+
+-- case
 -- what: four tables, where only the first JOIN isn't on the sharding keys
 -- used by: Mastodon, which joins lists to list_accounts, accounts and users to find the lists that new statuses would go to
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/concerns/account/interactions.rb#L261-L265
