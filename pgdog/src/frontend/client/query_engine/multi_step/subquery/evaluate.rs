@@ -21,8 +21,10 @@ use crate::{
         router::parser::rewrite::statement::{
             insert::{CteInWhere, Subquery},
             subquery::{
-                from_clause::parse_from_clause, insert_select::parse_insert_select,
-                join_from::table_at_location, where_clause::sub_link_in_where_at_location,
+                from_clause::parse_from_clause,
+                insert_select::parse_insert_select,
+                join_from::{ConditionsLimitingFetch, table_at_location},
+                where_clause::sub_link_in_where_at_location,
                 with_clause::parse_with_clause,
             },
         },
@@ -177,7 +179,14 @@ impl<'ast> SubqueryMulti<'ast> {
                 .expect("The parser took `location` from this statement");
 
             return Ok((
-                owned(|mem| Self::new_select_from_table(mem, table, join_fetch)),
+                owned(|mem| {
+                    Self::new_select_from_table(
+                        mem,
+                        table,
+                        join_fetch,
+                        ConditionsLimitingFetch::new(entire_ast, join_fetch.location),
+                    )
+                }),
                 self.current_level_bind.clone(),
             ));
         }

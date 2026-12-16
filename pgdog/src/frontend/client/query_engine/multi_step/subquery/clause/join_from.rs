@@ -1,14 +1,21 @@
 use pg_raw_parse::{
     Node, NodeMut,
+    list::{self},
     make::{MemoryToken, Unique},
-    nodes::{A_Star, Alias, RangeSubselect, RangeVar, SelectStmt},
+    nodes::{
+        self, A_Star, Alias, BoolExpr, BoolExprType, RangeSubselect, RangeVar, SelectStmt, SubLink,
+        SubLinkType,
+    },
     transform,
 };
 
 use crate::{
     frontend::{
         client::query_engine::multi_step::SubqueryMulti,
-        router::parser::rewrite::statement::insert::JoinFetch,
+        router::parser::rewrite::statement::{
+            insert::JoinFetch,
+            subquery::join_from::{ConditionsLimitingFetch, FilteredJoinKeysOfFirstTable},
+        },
     },
     net::{Bind, DataRow, RowDescription},
 };
@@ -75,13 +82,12 @@ impl<'a> SubqueryMulti<'a> {
     /// E.g., for SELECT x.id FROM users x JOIN orders y ON x.status = y.status, we return SELECT y.status FROM orders y
     /// If `join_fetch.columns` is None, we return SELECT * FROM orders y
     ///
-    /// TODO(jkaczman): We should only fetch the rows of `table` that the statement needs
-    /// E.g., for .. JOIN orders y ON x.status = y.status WHERE y.total > 100, we only need the orders with a total over 100
-    /// Currently, we fetch all rows of `table`, which is expensive for large tables
+    /// We only fetch the rows that pass `conditions_limiting_fetch`, e.g., SELECT y.status FROM orders y WHERE y.total > 100 for .. WHERE y.total > 100
     pub(crate) fn new_select_from_table<'mem>(
         mem: MemoryToken<'mem>,
         table: &RangeVar,
         join_fetch: &JoinFetch,
+        conditions_limiting_fetch: ConditionsLimitingFetch<'_>,
     ) -> Unique<'mem, &'mem SelectStmt> {
         let target_list = match &join_fetch.columns {
             Some(columns) => {
@@ -110,9 +116,132 @@ impl<'a> SubqueryMulti<'a> {
 
         let from_clause = mem.make_list(&[mem.make_unique(table).uncast()]);
 
+        let where_clause = {
+            let mut conditions: Vec<Unique<'mem, Node<'mem>>> = conditions_limiting_fetch
+                .on_fetched_table
+                .into_iter()
+                .map(|condition| mem.make_unique(condition))
+                .collect();
+
+            if let Some(join_keys) = &conditions_limiting_fetch.join_keys_of_first_table {
+                conditions.push(
+                    join_keys
+                        .to_condition_limiting_fetch(mem, &join_fetch.name)
+                        .uncast(),
+                );
+            }
+
+            Self::combine_conditions_with_and(mem, conditions)
+        };
+
         let mut select = mem.make_node::<SelectStmt>();
         select.as_mut().set_target_list(target_list);
         select.as_mut().set_from_clause(from_clause);
+
+        if let Some(where_clause) = where_clause {
+            select.as_mut().set_where_clause(where_clause);
+        }
+
         select
+    }
+
+    /// Returns `conditions` all joined with AND, e.g., if conditions are ([x.id = 5], [x.status = 'VIP']),
+    /// we would return x.id = 5 AND x.status = 'VIP'
+    ///
+    /// If we receive a singular condition, returns that condition, and for no conditions, returns None
+    fn combine_conditions_with_and<'mem>(
+        mem: MemoryToken<'mem>,
+        mut conditions: Vec<Unique<'mem, Node<'mem>>>,
+    ) -> Option<Unique<'mem, Node<'mem>>> {
+        match conditions.len() {
+            0 => None,
+            1 => conditions.pop(),
+            _ => {
+                let mut and = mem.make_node::<BoolExpr>();
+                and.as_mut().set_boolop(BoolExprType::AND_EXPR);
+                and.as_mut().set_args(mem.make_list(&conditions));
+                Some(and.uncast())
+            }
+        }
+    }
+}
+
+impl FilteredJoinKeysOfFirstTable<'_> {
+    /// Returns an IN (SELECT ..) clause that limits the intermediae subquery fetch to the rows that the JOIN can actually use
+    /// (instead of every possible row of the table), i.e., the rows with the JOIN keys of the rows of the first table that pass the WHERE condition
+    ///
+    /// E.g., for .. FROM users x JOIN users y ON x.status = y.status WHERE x.id = $1, we return y.status IN (SELECT x.status FROM users x WHERE x.id = $1)
+    /// Without it, we'd fetch all rows of table y, although the JOIN only uses the rows from table y with the status of user $1
+    ///
+    /// PERF: the SELECT query inside IN (..) is a cross-shard subquery; this means we fetch the JOIN keys from the first table first, and then the rows of y with those keys
+    /// This was an intentional tradeoff: if there's a massive amount of data, this is quite necessary. However, if there's
+    /// a small amount of data, this will incur an extra round-trip unnecessarily so. Cross-shard queries generally
+    /// are expected to be slow, though.
+    pub(crate) fn to_condition_limiting_fetch<'mem>(
+        &self,
+        mem: MemoryToken<'mem>,
+        fetched_table_name: &str,
+    ) -> Unique<'mem, &'mem SubLink> {
+        let column_ref = |table: &str, column: &str| {
+            mem.make_column_ref(mem.make_list(&[
+                mem.make_string(Some(table)).uncast(),
+                mem.make_string(Some(column)).uncast(),
+            ]))
+            .uncast()
+        };
+
+        let select_from_first_table: Unique<'_, &SelectStmt> = {
+            let target_list: Unique<'_, &list::CastNodeList<nodes::ResTarget>> =
+                mem.make_list(&[mem.make_res_target(
+                    None,
+                    mem.empty(),
+                    column_ref(self.first_table_name, self.first_table_column),
+                )]);
+
+            let conditions: Vec<Unique<'_, Node<'_>>> = self
+                .conditions_on_first_table
+                .iter()
+                .map(|condition| mem.make_unique(*condition))
+                .collect();
+
+            let select: Unique<'_, &SelectStmt> = {
+                let mut select = mem.make_node::<SelectStmt>();
+                select.as_mut().set_target_list(target_list);
+                select
+                    .as_mut()
+                    .set_from_clause(mem.make_list(&[mem.make_unique(self.first_table).uncast()]));
+
+                // Combine all the conditions with AND and make that the new WHERE clause
+                if let Some(where_clause) =
+                    SubqueryMulti::combine_conditions_with_and(mem, conditions)
+                {
+                    select.as_mut().set_where_clause(where_clause);
+                }
+
+                select
+            };
+
+            select
+        };
+
+        let in_select: Unique<'_, &SubLink> = {
+            let mut in_select = mem.make_node::<SubLink>();
+
+            in_select
+                .as_mut()
+                .set_sub_link_type(SubLinkType::ANY_SUBLINK);
+
+            in_select
+                .as_mut()
+                .set_testexpr(column_ref(fetched_table_name, self.fetched_table_column));
+
+            in_select
+                .as_mut()
+                .set_subselect(select_from_first_table.uncast());
+
+            in_select
+        };
+
+        in_select
     }
 }
