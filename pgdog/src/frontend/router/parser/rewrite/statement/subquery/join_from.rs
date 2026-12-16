@@ -29,17 +29,57 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
             return Vec::new();
         };
 
-        // If the first table isn't sharded, then it's omni, so all rows from that first table are on all shards,
-        // therefore we send those JOINs as-is
-        //
-        // TODO(jkaczman): LEFT JOINs from tables that aren't sharded to sharded tables return extra rows
-        // E.g., for SELECT s.state, u.id FROM states s LEFT JOIN users u ON u.state = s.state, if the only user in CA is user 3 on Shard B:
-        // - Shard A: the state CA is on Shard A, but user 3 isn't, so Shard A doesn't find a user for CA and returns (CA, NULL)
-        // - Shard B: the state CA and user 3 are on Shard B, so Shard B returns (CA, 3)
-        // The client receives both rows, but Postgres only returns (CA, 3)
-        // We should fetch users from all shards first and then send the statement to one shard, since all shards would then return the same rows
+        let joins_in_from_clause: Vec<&JoinExpr> = joins.iter().map(|(join, _)| *join).collect();
+
+        let fetch_joined_table = |right_side: &JoinRightSide<'_>| {
+            Subquery::JoinFrom(JoinFetch {
+                location: right_side.table.location,
+                name: right_side.name.to_string(),
+                columns: columns_needed_from_table(
+                    self.outer_stmt,
+                    &joins_in_from_clause,
+                    right_side.name,
+                ),
+            })
+        };
+
         if !self.is_table_sharded(first_table) {
-            return Vec::new();
+            let has_left_joins = joins
+                .iter()
+                .any(|(join, _)| join.jointype == JoinType::JOIN_LEFT);
+
+            if !has_left_joins {
+                return Vec::new();
+            }
+
+            // LEFT JOINs return all rows from the first table and fill in columns for the right table (or NULL if no match)
+            //
+            // If the left table is omnisharded, and we're performing a LEFT JOIN, then for each sharded table part of the
+            // LEFT JOIN we need to fetch every single row from all shards, and then inline those rows into the top-level statement
+            // to be sent to some round-robin shard to be evaluated.
+            //
+            // Why do we need to fetch these? Why can't we run them as-is and then aggregate at the end?
+            //
+            // E.g., for SELECT s.state, u.id FROM states s LEFT JOIN users u ON u.state = s.state,
+            // if the only user in CA is user 3 on Shard B:
+            // - Shard A returns (CA, NULL)
+            // - Shard B returns (CA, 3)
+            //
+            // If we were to look at the same situation on plain Postgres, it would only return (CA, 3),
+            // meaning that, for this to return correctly, we'd have to drop the row (CA, NULL).
+            //
+            // However, we can't tell which rows to drop (the NULL isn't a giveaway):
+            // - Example: in the situation where CA has no users at all, Postgres returns (CA, NULL), so some NULL rows are correct
+            //
+            // Regular JOINs don't have this problem (JOINs only return rows that match on both tables):
+            // - for SELECT s.state, u.id FROM states s JOIN users u ON u.state = s.state, Shard A returns nothing and Shard B returns (CA, 3)
+            // In this situation, since nothing is returned from the shard that didn't match, we can simply send them as-is and aggregate any rows
+            // returned from the shards
+            return joins
+                .iter()
+                .filter(|(_, right_side)| self.is_table_sharded(right_side.table))
+                .map(|(_, right_side)| fetch_joined_table(right_side))
+                .collect();
         }
 
         let parser = StatementParser::new(self.outer_stmt, None, self.statement_rewrite.schema);
@@ -87,21 +127,9 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
             tables_to_fetch
         };
 
-        let all_joins: Vec<&JoinExpr> = joins.iter().map(|(join, _)| *join).collect();
-
         tables_to_fetch
             .into_iter()
-            .map(|right_side| {
-                Subquery::JoinFrom(JoinFetch {
-                    location: right_side.table.location,
-                    name: right_side.name.to_string(),
-                    columns: columns_needed_from_table(
-                        self.outer_stmt,
-                        &all_joins,
-                        right_side.name,
-                    ),
-                })
-            })
+            .map(fetch_joined_table)
             .collect()
     }
 
