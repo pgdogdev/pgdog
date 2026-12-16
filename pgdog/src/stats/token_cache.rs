@@ -2,7 +2,7 @@
 
 use crate::auth::{AUTH_TOKEN_CACHE, token_cache::TokenCacheStats};
 
-use super::{Measurement, Metric, OpenMetric};
+use super::{Measurement, Metric, OpenMetric, OpenMetricType};
 
 pub(crate) struct TokenCache {
     stats: TokenCacheStats,
@@ -21,25 +21,25 @@ impl TokenCache {
                 name: "token_cache_entries",
                 help: "Number of entries in the authentication token cache",
                 value: self.stats.entries,
-                metric_type: "gauge",
+                metric_type: OpenMetricType::Gauge,
             }),
             Metric::new(TokenCacheMetric {
                 name: "token_cache_evictions",
                 help: "Number of entries evicted from the authentication token cache",
                 value: self.stats.evictions,
-                metric_type: "counter",
+                metric_type: OpenMetricType::Counter,
             }),
             Metric::new(TokenCacheMetric {
                 name: "token_cache_hits",
                 help: "Number of authentication token cache hits",
                 value: self.stats.hits,
-                metric_type: "counter",
+                metric_type: OpenMetricType::Counter,
             }),
             Metric::new(TokenCacheMetric {
                 name: "token_cache_misses",
                 help: "Number of authentication token cache misses",
                 value: self.stats.misses,
-                metric_type: "counter",
+                metric_type: OpenMetricType::Counter,
             }),
         ]
     }
@@ -49,7 +49,7 @@ struct TokenCacheMetric {
     name: &'static str,
     help: &'static str,
     value: u64,
-    metric_type: &'static str,
+    metric_type: OpenMetricType,
 }
 
 impl OpenMetric for TokenCacheMetric {
@@ -57,8 +57,8 @@ impl OpenMetric for TokenCacheMetric {
         self.name.into()
     }
 
-    fn metric_type(&self) -> String {
-        self.metric_type.into()
+    fn metric_type(&self) -> OpenMetricType {
+        self.metric_type
     }
 
     fn help(&self) -> Option<String> {
