@@ -484,7 +484,7 @@ impl<'a> Locked<'a> {
     }
 
     /// Close connections that have exceeded the max age.
-    pub(crate) fn close_old(&mut self, now: Instant) -> usize {
+    pub(super) fn close_old(&mut self, now: Instant) -> usize {
         let base_max_age = self.config.max_age;
         let mut removed = 0;
 
@@ -505,7 +505,7 @@ impl<'a> Locked<'a> {
 
     /// Close connections that have been idle for too long
     /// without affecting the minimum pool size requirement.
-    pub(crate) fn close_idle(&mut self, now: Instant) -> usize {
+    pub(super) fn close_idle(&mut self, now: Instant) -> usize {
         let (mut remove, mut removed) = (self.can_remove(), 0);
         let idle_timeout = self.idle_timeout();
 
