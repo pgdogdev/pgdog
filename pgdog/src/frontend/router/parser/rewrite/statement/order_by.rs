@@ -5,7 +5,8 @@ use crate::frontend::router::parser::aggregate::AggregateFunction;
 use crate::frontend::router::parser::{Column, Function, OrderBy};
 
 use super::projection::{
-    OrderByHelper, OrderBySource, ProjectionRewritePlan, column_name, is_star, target_output_name,
+    OrderByHelper, OrderBySource, ProjectionRewritePlan, column_name, expands_star, is_star,
+    target_output_name,
 };
 
 impl OrderBySource {
@@ -145,6 +146,36 @@ pub(super) fn is_computed_sort_key(sort_key: Node) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether shards can skip the ORDER BY of groups that PgDog merges and sorts
+/// again. Each sort key stays in the SELECT list, so Postgres still checks it
+/// there, except where it raises an error in ORDER BY alone
+/// (`findTargetlistEntrySQL92` in parse_clause.c): a position outside the
+/// SELECT list, or an ambiguous output name. A `USING` operator is checked only
+/// in ORDER BY too. With `*`, PgDog can't count the SELECT list.
+pub(super) fn checked_in_select_list(select: &nodes::SelectStmt) -> bool {
+    let targets = select.target_list();
+    !expands_star(select)
+        && select.sort_clause().iter().all(|sort| {
+            sort.use_op().is_empty()
+                && match sort.node() {
+                    Node::A_Const(constant) => match constant.val() {
+                        Some(ConstValue::Integer(position)) => usize::try_from(position)
+                            .is_ok_and(|position| (1..=targets.len()).contains(&position)),
+                        _ => true,
+                    },
+                    Node::ColumnRef(column) if column.fields().len() == 1 => {
+                        let name = column_name(column);
+                        targets
+                            .iter()
+                            .filter(|target| target_output_name(target) == name)
+                            .count()
+                            <= 1
+                    }
+                    _ => true,
+                }
+        })
 }
 
 pub(super) fn contains_aggregate(sort_key: Node, schema: &Schema) -> bool {
