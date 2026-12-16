@@ -9,7 +9,7 @@ UPDATE subusers SET status = 'Not VIP' WHERE username IN (SELECT username FROM s
 -- what: .. WHERE <col> IN (<sq> WHERE <x> = $1), <x> is <col>
 -- route select: 0,1
 -- route update: 0,1
--- $1 = 'VIP'
+-- $1 = VIP
 -- verify: SELECT * FROM suborders ORDER BY id
 UPDATE suborders SET state = 'CA' WHERE id IN (SELECT id FROM subusers WHERE status = $1)
 
