@@ -378,6 +378,8 @@ fn build(
         }
         hidden_sort_aggregates.push(sort_position);
     }
+    // Checked on the client's SELECT list, before hidden columns join it.
+    let sort_checked = order_by::checked_in_select_list(select);
     let with_hidden_sort_aggregates = (!hidden_sort_aggregates.is_empty()).then(|| {
         make::owned(|mem| {
             let mut select = mem.make_unique(select);
@@ -417,6 +419,20 @@ fn build(
     // alone is sent as it is. The route holds the values PgDog pages with.
     let page_on_shards =
         rewrite_offset || (groups_on_one_shard && !matches!(select.limit_offset(), Node::None));
+    // PgDog merges groups in a hash table and sorts them again, so shards needn't
+    // sort them, unless they still page the groups. DISTINCT ON keys must lead
+    // the ORDER BY.
+    let unsorted_on_shards = (has_having
+        || aggregate
+            .as_ref()
+            .is_some_and(|aggregate| !aggregate.is_empty()))
+        && !select.sort_clause().is_empty()
+        && (has_having
+            || remove_limit
+            || (matches!(select.limit_count(), Node::None)
+                && matches!(select.limit_offset(), Node::None)))
+        && !distinct_on::is_distinct_on(select)
+        && sort_checked;
 
     let mut plan = ProjectionRewritePlan {
         disjoint_distinct: if groups_on_one_shard {
@@ -476,6 +492,10 @@ fn build(
         plan.distinct_on =
             distinct_on::rewrite_select(&mut select.as_mut(), mem, schema, merges_aggregates)?
                 .map(Box::new);
+        // After the sort keys were projected, which reads them.
+        if unsorted_on_shards {
+            select.as_mut().sort_clause_mut().replace(mem.cast_empty());
+        }
         if remove_limit {
             offset::remove_select(&mut select.as_mut(), mem);
         } else if page_on_shards && !has_having {
@@ -483,7 +503,7 @@ fn build(
         }
         Ok::<_, Error>(select)
     })?;
-    if plan.is_noop() && !page_on_shards && !remove_limit {
+    if plan.is_noop() && !page_on_shards && !remove_limit && !unsorted_on_shards {
         return Ok(None);
     }
     let sql: Arc<str> = pg_raw_parse::deparse(&*rewritten)?.as_str().into();
@@ -839,20 +859,19 @@ mod tests {
         for (sql, shard_sql, hidden) in [
             (
                 "SELECT value FROM items GROUP BY value ORDER BY count(*)",
-                "SELECT value, count(*) AS __pgdog_order_col0 FROM items GROUP BY value ORDER BY count(*)",
+                "SELECT value, count(*) AS __pgdog_order_col0 FROM items GROUP BY value",
                 1,
             ),
             (
                 "SELECT value, count(*) FROM items GROUP BY value ORDER BY count(*) DESC",
-                "SELECT value, count(*), count(*) AS __pgdog_order_col0 FROM items GROUP BY value \
-                 ORDER BY count(*) DESC",
+                "SELECT value, count(*), count(*) AS __pgdog_order_col0 FROM items GROUP BY value",
                 2,
             ),
             (
                 "SELECT region, temp FROM items GROUP BY region, temp ORDER BY avg(temp)",
                 "SELECT region, temp, avg(temp) AS __pgdog_order_col0, \
                  count(temp) AS __pgdog_count_col2, sum(temp) AS __pgdog_sum_col2 \
-                 FROM items GROUP BY region, temp ORDER BY avg(temp)",
+                 FROM items GROUP BY region, temp",
                 2,
             ),
         ] {
@@ -1017,7 +1036,7 @@ mod tests {
             (
                 "SELECT category, COUNT(*) FROM items GROUP BY category ORDER BY 2 DESC LIMIT 1",
                 false,
-                "SELECT category, count(*) FROM items GROUP BY category ORDER BY 2 DESC \
+                "SELECT category, count(*) FROM items GROUP BY category \
                  LIMIT CASE WHEN 1::bigint < 0 THEN 1::bigint END",
             ),
             (
@@ -1065,6 +1084,57 @@ mod tests {
                 shard_sql(sql, rewrite_offset).as_deref(),
                 Some(expected),
                 "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_groups_are_not_sorted_on_shards() {
+        // (query, shard query): PgDog sorts the merged groups by the projected
+        // sort keys.
+        for (sql, expected) in [
+            (
+                "SELECT category, COUNT(*) FROM items GROUP BY category ORDER BY 2 DESC",
+                "SELECT category, count(*) FROM items GROUP BY category",
+            ),
+            (
+                "SELECT category FROM items GROUP BY category ORDER BY COUNT(*) DESC LIMIT 10",
+                "SELECT category, count(*) AS __pgdog_order_col0 FROM items GROUP BY category \
+                 LIMIT CASE WHEN 10::bigint < 0 THEN 10::bigint END",
+            ),
+            (
+                "SELECT category FROM items GROUP BY category ORDER BY lower(category), category",
+                "SELECT category, lower(category) AS __pgdog_order_col0 \
+                 FROM items GROUP BY category",
+            ),
+            (
+                "SELECT category, COUNT(*) FROM items GROUP BY category \
+                 HAVING COUNT(*) > 1 ORDER BY 2",
+                "SELECT category, count(*), count(*) AS __pgdog_having_0, \
+                 category AS __pgdog_having_1 \
+                 FROM items GROUP BY category HAVING count(*) > 1 OR true",
+            ),
+        ] {
+            assert_eq!(shard_sql(sql, false).as_deref(), Some(expected), "{sql}");
+        }
+
+        // The shards still sort, to page the groups, to keep the rows DISTINCT
+        // ON returns, or to raise an error only ORDER BY raises.
+        for sql in [
+            "SELECT category FROM items GROUP BY category ORDER BY 1 LIMIT 1",
+            "SELECT DISTINCT ON (category) category, COUNT(*) FROM items \
+             GROUP BY category, region ORDER BY category, 2",
+            "SELECT category, COUNT(*) FROM items GROUP BY category ORDER BY 3",
+            "SELECT category AS c, region AS c, COUNT(*) FROM items \
+             GROUP BY category, region ORDER BY c",
+            "SELECT category, COUNT(*) FROM items GROUP BY category ORDER BY category USING <",
+        ] {
+            let shard = shard_sql(sql, false);
+            assert!(
+                shard
+                    .as_deref()
+                    .is_none_or(|shard| shard.contains("ORDER BY")),
+                "{sql}: {shard:?}"
             );
         }
     }
