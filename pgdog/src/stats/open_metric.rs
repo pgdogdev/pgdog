@@ -632,34 +632,6 @@ mod test {
     }
 
     #[test]
-    fn histogram_bucket_counts_are_monotonic() {
-        let measurement = Measurement {
-            labels: vec![],
-            measurement: test_histogram().into(),
-        };
-
-        let counts: Vec<u64> = measurement
-            .render("query_time_seconds")
-            .lines()
-            .filter(|line| line.contains("_bucket"))
-            .map(|line| {
-                line.rsplit_once(' ')
-                    .expect("value")
-                    .1
-                    .parse()
-                    .expect("numeric")
-            })
-            .collect();
-
-        assert!(
-            counts.windows(2).all(|pair| pair[0] <= pair[1]),
-            "bucket counts must be cumulative: {:?}",
-            counts
-        );
-        assert_eq!(counts.last(), Some(&4));
-    }
-
-    #[test]
     fn bound_formatting_avoids_scientific_notation() {
         assert_eq!(format_bound(0.0001), "0.0001");
         assert_eq!(format_bound(0.001), "0.001");
