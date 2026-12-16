@@ -31,42 +31,13 @@ impl OffsetPlan {
             return self.handle_prepare_execute(request);
         }
 
-        // Resolve actual values: use literal if known, otherwise read from Bind.
-        // Expressions were already computed by `LimitClause` when routing.
+        // `LimitClause` computed parameters and expressions from this
+        // request's Bind when routing, with Postgres' semantics: NULL is no
+        // limit, and a negative value is left to the shards to reject.
         let routed = *route.limit();
-        let mut limit_val = self.limit.limit;
-        let mut offset_val = self.limit.offset;
-
-        for message in request.messages.iter_mut() {
-            if let ProtocolMessage::Bind(bind) = message {
-                if limit_val.is_none() && self.limit_param > 0 {
-                    let idx = self.limit_param - 1;
-                    limit_val = Some(
-                        bind.parameter(idx)?
-                            .ok_or_else(|| Error::MissingParameter(self.limit_param as u16))?
-                            .bigint()
-                            .ok_or_else(|| Error::MissingParameter(self.limit_param as u16))?
-                            as usize,
-                    );
-                }
-                if offset_val.is_none() && self.offset_param > 0 {
-                    let idx = self.offset_param - 1;
-                    offset_val = Some(
-                        bind.parameter(idx)?
-                            .ok_or_else(|| Error::MissingParameter(self.offset_param as u16))?
-                            .bigint()
-                            .ok_or_else(|| Error::MissingParameter(self.offset_param as u16))?
-                            as usize,
-                    );
-                }
-
-                break;
-            }
-        }
-
         route.set_limit(Limit {
-            limit: limit_val.or(routed.limit),
-            offset: offset_val.or(routed.offset),
+            limit: self.limit.limit.or(routed.limit),
+            offset: self.limit.offset.or(routed.offset),
         });
 
         Ok(())
@@ -549,7 +520,13 @@ mod tests {
             "",
             &[Parameter::new(b"10"), Parameter::new(b"5")],
         ))]);
-        request.route = Some(cross_shard_route());
+        // Routing computed the parameters from the Bind.
+        let mut route = cross_shard_route();
+        route.set_limit(Limit {
+            limit: Some(10),
+            offset: Some(5),
+        });
+        request.route = Some(route);
 
         plan.apply_after_route(&mut request).unwrap();
 
@@ -605,7 +582,13 @@ mod tests {
             ProtocolMessage::Parse(Parse::named("s", "SELECT * FROM t LIMIT 10 OFFSET $1")),
             ProtocolMessage::Bind(Bind::new_params("s", &[Parameter::new(b"5")])),
         ]);
-        request.route = Some(cross_shard_route());
+        // Routing computed the OFFSET parameter from the Bind.
+        let mut route = cross_shard_route();
+        route.set_limit(Limit {
+            limit: Some(10),
+            offset: Some(5),
+        });
+        request.route = Some(route);
         plan.apply_after_route(&mut request).unwrap();
 
         if let ProtocolMessage::Bind(bind) = &request.messages[1] {
