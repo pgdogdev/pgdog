@@ -617,7 +617,7 @@ ORDER BY 1;
 --          corresponding to those rows (bulk_import_rows LEFT JOIN bulk_imports LEFT JOIN accounts)
 --          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/workers/import/row_worker.rb#L17
 -- route select: 0,1
--- sql: SELECT o.id, o.state, o.user_id FROM suborders o
+-- sql: SELECT o.id, o.state, o.user_id FROM suborders o WHERE o.state IN (SELECT s.state FROM substates s WHERE s.state = 'CA')
 -- route select: 0,1
 -- sql: SELECT u.username, u.id FROM subusers u
 -- route select: any
