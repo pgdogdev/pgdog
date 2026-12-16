@@ -603,7 +603,7 @@ mod test {
     /// `pgdog_stats::pool::Stats::check_in`. This only proves the wire is
     /// connected, so a drained server histogram can't silently go nowhere.
     #[test]
-    fn check_in_hands_the_server_histogram_to_the_pool() {
+    fn test_check_in_hands_the_server_histogram_to_the_pool() {
         let mut inner = Inner {
             online: true,
             ..Default::default()

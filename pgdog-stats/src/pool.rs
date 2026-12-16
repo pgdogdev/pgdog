@@ -341,6 +341,7 @@ pub struct State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::histogram::Bounds;
 
     fn statement_counts(value: usize) -> Counts {
         Counts {
@@ -376,12 +377,6 @@ mod tests {
         assert_eq!(average.ddl_commands, 2);
         assert_eq!(average.dml_commands, 2);
     }
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-    use crate::histogram::Bounds;
 
     /// Explicit bounds, so tests don't depend on the process-wide latch.
     fn bounds() -> Bounds {
