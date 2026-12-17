@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use super::{Error, TypeError, avg, checked_add_assign, von::cast_count};
 use crate::net::messages::Datum;
+use crate::util::RowHasher;
 use pgdog_postgres_types::{DataType, Numeric};
 
 /// What to compute from the distinct values.
@@ -23,7 +24,7 @@ pub(super) struct DistinctValues {
     pub(super) column: usize,
     pub(super) values_column: usize,
     function: Function,
-    values: HashSet<Datum>,
+    values: HashSet<Datum, RowHasher>,
     /// Type the shards return the aggregate in, which the result keeps.
     data_type: DataType,
 }
@@ -46,7 +47,7 @@ impl DistinctValues {
             column,
             values_column,
             function,
-            values: HashSet::new(),
+            values: HashSet::default(),
             data_type: DataType::Bigint,
         }
     }
@@ -104,7 +105,7 @@ impl DistinctValues {
 
 /// Sum of the values in `data_type`, the type Postgres adds them up in:
 /// wider than the values for integers, so they don't overflow.
-fn sum(values: HashSet<Datum>, data_type: DataType) -> Result<Datum, TypeError> {
+fn sum(values: HashSet<Datum, RowHasher>, data_type: DataType) -> Result<Datum, TypeError> {
     let mut sum = Datum::Null;
     let mut add = |value| checked_add_assign(&mut sum, widen(value, data_type)?);
 
