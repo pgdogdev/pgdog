@@ -12,10 +12,10 @@ publish = false
 
 [features]
 fips = ["tokio-rustls/fips"]
-bench = ["foldhash"]
+bench = []
 
 [dependencies]
-foldhash = { version = "0.2", default-features = false, optional = true  }
+foldhash = "0.2"
 bon.workspace = true
 pin-project = "1"
 tokio.workspace = true

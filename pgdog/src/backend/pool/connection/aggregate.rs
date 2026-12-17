@@ -1,9 +1,11 @@
 //! Aggregate buffer.
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasher, RandomState};
+use std::hash::BuildHasher;
 use std::mem;
+use std::sync::LazyLock;
 
+use foldhash::{SharedSeed, fast::SeedableRandomState};
 use hashbrown::{HashTable, hash_table::Entry};
 
 use crate::{
@@ -32,6 +34,13 @@ mod sum;
 mod variance;
 #[path = "aggregate/count.rs"]
 mod von;
+
+/// Group keys come from row values, which clients can choose, so the hasher
+/// is seeded from the OS random generator and the seed never leaves PgDog.
+fn group_hasher() -> SeedableRandomState {
+    static SEED: LazyLock<SharedSeed> = LazyLock::new(|| SharedSeed::from_u64(rand::random()));
+    SeedableRandomState::with_seed(rand::random(), &SEED)
+}
 
 /// GROUP BY <columns>
 #[derive(Debug)]
@@ -317,7 +326,7 @@ pub(super) struct Aggregates<'a> {
     /// Each group's key hash is computed once per row, for both the lookup
     /// and the insert.
     groups: HashTable<(Grouping, GroupState<'a>)>,
-    hasher: RandomState,
+    hasher: SeedableRandomState,
     decoder: &'a Decoder,
     aggregate: &'a Aggregate,
     helper_columns: HashMap<usize, HelperColumns>,
@@ -392,7 +401,7 @@ impl<'a> Aggregates<'a> {
             Some(Self {
                 decoder,
                 groups: HashTable::new(),
-                hasher: RandomState::new(),
+                hasher: group_hasher(),
                 aggregate,
                 helper_columns,
                 disjoint_distinct: plan.map(|plan| plan.disjoint_distinct).unwrap_or_default(),
