@@ -1,6 +1,6 @@
 [package]
 name = "pgdog"
-version = "0.1.68"
+version = "0.1.69"
 edition.workspace = true
 description = "Modern PostgreSQL proxy, pooler, load balancer and database sharder."
 authors.workspace = true
