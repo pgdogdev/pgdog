@@ -90,10 +90,10 @@ impl<'ast> SubqueryMulti<'ast> {
                 new_bind,
                 pk_cols_to_inject,
             ),
-            Subquery::WhereClauseCte(cte) => {
+            Subquery::WhereClauseCte(cte) | Subquery::WhereClauseRecursiveCte { cte, .. } => {
                 self.handle_where_clause_cte(cte, mem, stmt, row_description, data_rows, new_bind)
             }
-            Subquery::Cte(alias) => {
+            Subquery::Cte { alias } | Subquery::RecursiveCte { alias, .. } => {
                 self.handle_with_clause(alias, mem, stmt, row_description, data_rows, new_bind)
             }
             Subquery::JoinFrom(join_fetch) => {

@@ -1,14 +1,35 @@
 use pg_raw_parse::Node;
 
 use crate::frontend::router::parser::rewrite::statement::{
-    insert::Subquery, subquery::SubqueryRewrite,
+    insert::Subquery,
+    subquery::{
+        SubqueryRewrite,
+        with_clause::{cte_names, strictly_references_ctes},
+    },
 };
 
 impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     pub(crate) fn handle_subquery_in_from_clause(&self) -> Option<Subquery> {
-        parse_from_clause(self.outer_stmt)
-            .is_some()
-            .then_some(Subquery::FromClause)
+        let derived_table = parse_from_clause(self.outer_stmt)?;
+
+        let with_clause = match self.outer_stmt {
+            Node::SelectStmt(select) => select.with_clause(),
+            Node::UpdateStmt(update) => update.with_clause(),
+            _ => None,
+        };
+
+        let derived_table_strictly_references_ctes = with_clause.is_some_and(|with_clause| {
+            strictly_references_ctes(derived_table, &cte_names(with_clause))
+        });
+
+        if derived_table_strictly_references_ctes {
+            // If we get here, then we already replaced the tables in the CTEs with rows (`handle_subquery_in_with_clause` runs first).
+            // Therefore, if the derived table only references CTEs now, there are no rows left to fetch from the shards,
+            // and we don't need to re-write this.
+            return None;
+        }
+
+        Some(Subquery::FromClause)
     }
 }
 
