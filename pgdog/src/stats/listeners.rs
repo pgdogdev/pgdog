@@ -17,7 +17,7 @@ impl Listeners {
             let labels = vec![
                 Label::new("database", key.pool.database),
                 Label::new("user", key.pool.user),
-                Label::new("shard", key.pool.shard.to_string()),
+                Label::new("shard", key.pool.shard),
                 Label::new("channel", key.channel),
             ];
 

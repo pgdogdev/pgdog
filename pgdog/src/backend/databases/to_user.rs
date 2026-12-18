@@ -10,8 +10,8 @@ pub(crate) trait ToUser {
 impl ToUser for (&str, &str) {
     fn to_user(&self) -> User {
         User {
-            user: self.0.to_string(),
-            database: self.1.to_string(),
+            user: self.0.into(),
+            database: self.1.into(),
         }
     }
 }
@@ -19,8 +19,8 @@ impl ToUser for (&str, &str) {
 impl ToUser for (&str, Option<&str>) {
     fn to_user(&self) -> User {
         User {
-            user: self.0.to_string(),
-            database: self.1.map_or(self.0.to_string(), |d| d.to_string()),
+            user: self.0.into(),
+            database: self.1.unwrap_or(self.0).into(),
         }
     }
 }
@@ -28,8 +28,8 @@ impl ToUser for (&str, Option<&str>) {
 impl ToUser for &pgdog_config::User {
     fn to_user(&self) -> User {
         User {
-            user: self.name.clone(),
-            database: self.database.clone(),
+            user: self.name.as_str().into(),
+            database: self.database.as_str().into(),
         }
     }
 }
@@ -37,8 +37,8 @@ impl ToUser for &pgdog_config::User {
 impl ToUser for &PassthroughUser<'_> {
     fn to_user(&self) -> User {
         User {
-            user: self.name.to_string(),
-            database: self.database.to_string(),
+            user: self.name.into(),
+            database: self.database.into(),
         }
     }
 }

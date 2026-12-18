@@ -262,7 +262,7 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
                         .map(|label| KeyValue {
                             key: label.key.to_owned(),
                             value: AttributeValue {
-                                string_value: label.value.clone(),
+                                string_value: label.value.to_string(),
                             },
                         })
                         .collect();

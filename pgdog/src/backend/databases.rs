@@ -15,6 +15,7 @@ use pgdog_config::{
     ShardedMappingKeyRef, ShardedMappingKindDeprecated, ShardedMappingList, ShardedMappingRange,
     ShardedTableConfig,
 };
+use pgdog_util::SharedStr;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -556,8 +557,8 @@ pub(super) fn new_pool(
 
     Some((
         User {
-            user: user.name.clone(),
-            database: user.database.clone(),
+            user: user.name.as_str().into(),
+            database: user.database.as_str().into(),
         },
         Cluster::new(cluster_config),
     ))
@@ -584,7 +585,7 @@ pub(crate) fn from_config(config: &ConfigAndUsers) -> Databases {
     }
 
     // Duplicate schema owner check.
-    let mut dupl_schema_owners = HashMap::<String, usize>::new();
+    let mut dupl_schema_owners = HashMap::<SharedStr, usize>::new();
     for (user, cluster) in &mut databases {
         if cluster.schema_admin() {
             let entry = dupl_schema_owners.entry(user.database.clone()).or_insert(0);
@@ -603,7 +604,7 @@ pub(crate) fn from_config(config: &ConfigAndUsers) -> Databases {
     let mut mirrors = HashMap::new();
 
     // Helper function to get users for a database
-    let get_database_users = |db_name: &str| -> std::collections::HashSet<&String> {
+    let get_database_users = |db_name: &str| -> std::collections::HashSet<&SharedStr> {
         databases
             .iter()
             .filter(|(_, cluster)| cluster.name() == db_name)

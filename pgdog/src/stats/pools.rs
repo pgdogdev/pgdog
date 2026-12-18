@@ -127,9 +127,9 @@ impl Pools {
                         Label::new("user", user.user.clone()),
                         Label::new("database", user.database.clone()),
                         Label::new("host", pool.addr().host.clone()),
-                        Label::new("port", pool.addr().port.to_string()),
-                        Label::new("shard", shard_num.to_string()),
-                        Label::new("role", role.to_string()),
+                        Label::new("port", pool.addr().port),
+                        Label::new("shard", shard_num),
+                        Label::new("role", role),
                     ];
 
                     max_connections.push(Measurement {

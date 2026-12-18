@@ -461,7 +461,7 @@ impl ReplicationSlotInner {
             existing: self.existing(),
             lag: status.lag,
             address: pgdog_stats::Address {
-                host: self.address.host.clone(),
+                host: self.address.host.to_string(),
                 port: self.address.port,
                 database_name: self.address.database_name.clone(),
             },

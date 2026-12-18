@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::time::{Duration, Instant, SystemTime};
 
+use pgdog_util::SharedStr;
+
 use crate::backend::{Error, pool::Address};
 
 /// How early to wake up before a token expires to fetch a fresh one.
@@ -68,7 +70,7 @@ impl From<FetchedCredentials> for CachedToken {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
     user: String,
-    host: String,
+    host: SharedStr,
     port: u16,
 }
 

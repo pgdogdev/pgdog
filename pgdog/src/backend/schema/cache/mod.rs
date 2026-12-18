@@ -31,7 +31,7 @@ impl SchemaCache {
         // This is synchronized.
         let entry = self
             .cache
-            .entry((shard.identifier().database.clone(), shard.number()))
+            .entry((shard.identifier().database.to_string(), shard.number()))
             .or_default()
             .clone();
 

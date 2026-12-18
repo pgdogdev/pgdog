@@ -4,6 +4,7 @@
 //! to a broadcast channel.
 //!
 use crate::parameters::ParameterStore;
+use pgdog_util::SharedStr;
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
@@ -63,9 +64,9 @@ impl From<Request> for ProtocolMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct PoolKey {
     /// Database name, as configured in pgdog.
-    pub(crate) database: String,
+    pub(crate) database: SharedStr,
     /// User, as configured in pgdog.
-    pub(crate) user: String,
+    pub(crate) user: SharedStr,
     /// Shard number.
     pub(crate) shard: usize,
 }
@@ -80,10 +81,10 @@ impl PoolKey {
     }
 
     /// Key for one of this pool's channels.
-    fn channel(&self, channel: &str) -> ChannelKey {
+    fn channel(&self, channel: &SharedStr) -> ChannelKey {
         ChannelKey {
             pool: self.clone(),
-            channel: channel.to_owned(),
+            channel: channel.clone(),
         }
     }
 }
@@ -94,10 +95,10 @@ pub(crate) struct ChannelKey {
     /// Pool the channel belongs to.
     pub(crate) pool: PoolKey,
     /// Channel name used by `LISTEN`/`NOTIFY`.
-    pub(crate) channel: String,
+    pub(crate) channel: SharedStr,
 }
 
-type Channels = Arc<Mutex<HashMap<PoolKey, HashMap<String, Channel>>>>;
+type Channels = Arc<Mutex<HashMap<PoolKey, HashMap<SharedStr, Channel>>>>;
 
 static CHANNELS: Lazy<Channels> = Lazy::new(|| Arc::new(Mutex::new(HashMap::new())));
 
@@ -329,7 +330,7 @@ impl PubSubListener {
             };
             let listener = Listener::new(&channel);
 
-            channels.insert(channel_name.to_string(), channel);
+            channels.insert(SharedStr::from(channel_name), channel);
 
             listener
         };
@@ -384,7 +385,7 @@ impl PubSubListener {
             .map(|channels| {
                 channels
                     .keys()
-                    .map(|channel| Request::Subscribe(channel.clone()).into())
+                    .map(|channel| Request::Subscribe(channel.to_string()).into())
                     .collect::<Vec<ProtocolMessage>>()
             })
             .unwrap_or_default();

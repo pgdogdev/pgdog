@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::ptr;
-use std::sync::Arc;
 
 use super::{
     StatementParameters,
@@ -11,6 +10,7 @@ use crate::util::ResultControlFlowExt;
 use itertools::*;
 use pg_raw_parse::walk::Recurse;
 use pg_raw_parse::{Node, list, nodes, walk};
+use pgdog_util::SharedStr;
 use std::ops::ControlFlow;
 
 use super::{
@@ -807,7 +807,7 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
         if let Some(table) = sharded_table {
             // Own the extracted values so the context can borrow them
             // past the match arms below.
-            let translated: Option<Arc<str>>;
+            let translated: Option<SharedStr>;
             let param;
             let context = ContextBuilder::new(table);
             let context = match value {
@@ -897,7 +897,7 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
     /// cache miss, records a pending lookup and returns `None`; the
     /// query engine resolves it and routes the statement again, or
     /// fails it if the lookup table has no row for the value.
-    fn translate_sharding_key(&mut self, table: &ShardedTable, value: &str) -> Option<Arc<str>> {
+    fn translate_sharding_key(&mut self, table: &ShardedTable, value: &str) -> Option<SharedStr> {
         let query = table.lookup_query.as_deref()?;
 
         // Translations resolved for this statement come first: they

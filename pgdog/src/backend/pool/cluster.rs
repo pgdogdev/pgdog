@@ -353,8 +353,8 @@ impl Cluster {
         } = config;
 
         let identifier = Arc::new(DatabaseUser {
-            user: user.to_owned(),
-            database: name.to_owned(),
+            user: user.into(),
+            database: name.into(),
         });
         let canonical_oids = canonicalize_oids.then(|| schema_cache.canonical_oids(name));
 

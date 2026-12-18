@@ -3,6 +3,8 @@
 use std::ops::Deref;
 
 use crate::config::config;
+use pgdog_config::Role;
+use pgdog_util::SharedStr;
 
 /// OpenMetrics metric types.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -96,13 +98,68 @@ impl From<u128> for MeasurementType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum LabelValue {
+    SharedStr(SharedStr),
+    Number(i64),
+    Role(Role),
+}
+
+impl std::fmt::Display for LabelValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SharedStr(value) => value.fmt(f),
+            Self::Number(value) => value.fmt(f),
+            Self::Role(role) => role.fmt(f),
+        }
+    }
+}
+
+impl From<SharedStr> for LabelValue {
+    fn from(value: SharedStr) -> Self {
+        Self::SharedStr(value)
+    }
+}
+
+impl From<&str> for LabelValue {
+    fn from(value: &str) -> Self {
+        Self::SharedStr(value.into())
+    }
+}
+
+impl From<String> for LabelValue {
+    fn from(value: String) -> Self {
+        Self::SharedStr(value.into())
+    }
+}
+
+impl From<Role> for LabelValue {
+    fn from(value: Role) -> Self {
+        Self::Role(value)
+    }
+}
+
+macro_rules! impl_from_number {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl From<$ty> for LabelValue {
+                fn from(value: $ty) -> Self {
+                    Self::Number(value as i64)
+                }
+            }
+        )*
+    };
+}
+
+impl_from_number!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Label {
     pub(crate) key: &'static str,
-    pub(crate) value: String,
+    pub(crate) value: LabelValue,
 }
 
 impl Label {
-    pub(crate) fn new(key: &'static str, value: impl Into<String>) -> Self {
+    pub(crate) fn new(key: &'static str, value: impl Into<LabelValue>) -> Self {
         Self {
             key,
             value: value.into(),
@@ -236,7 +293,10 @@ mod test {
     #[test]
     fn measurement_render_formats_labels() {
         let measurement = Measurement {
-            labels: vec![Label::new("role", "primary"), Label::new("shard", "0")],
+            labels: vec![
+                Label::new("role", Role::Primary),
+                Label::new("shard", 0usize),
+            ],
             measurement: MeasurementType::Integer(42),
         };
 

@@ -50,7 +50,10 @@ impl TryFrom<Record> for TwoPcRecordIdentity {
 
         Ok(Self {
             transaction,
-            identifier: Arc::new(User { user, database }),
+            identifier: Arc::new(User {
+                user: user.into(),
+                database: database.into(),
+            }),
         })
     }
 }
