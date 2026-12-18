@@ -152,7 +152,8 @@ impl State {
             (
                 function @ (AggregateFunction::Count
                 | AggregateFunction::Sum
-                | AggregateFunction::Avg),
+                | AggregateFunction::Avg
+                | AggregateFunction::BitXor),
                 true,
             ) if let Some(values_column) = helper.distinct_values => {
                 let column = target.column();
@@ -161,6 +162,9 @@ impl State {
                         distinct::DistinctValues::count(column, values_column)
                     }
                     AggregateFunction::Sum => distinct::DistinctValues::sum(column, values_column),
+                    AggregateFunction::BitXor => {
+                        distinct::DistinctValues::bit_xor(column, values_column)
+                    }
                     _ => distinct::DistinctValues::avg(column, values_column),
                 }))
             }
@@ -168,11 +172,21 @@ impl State {
             (AggregateFunction::Min, _) => Ok(Self::Cmp(cmp::Cmp::min(target.column()))),
             // false < true, so all shards agree when the smallest answer is true
             // and any shard agrees when the largest one is. DISTINCT changes
-            // nothing for these or the bitwise aggregates.
+            // nothing for these, or for bit_and and bit_or: a value repeated
+            // across shards doesn't change the answer.
             (AggregateFunction::BoolAnd, _) => Ok(Self::Cmp(cmp::Cmp::min(target.column()))),
             (AggregateFunction::BoolOr, _) => Ok(Self::Cmp(cmp::Cmp::max(target.column()))),
             (AggregateFunction::BitAnd, _) => Ok(Self::Bit(bit::Bit::and(target.column()))),
             (AggregateFunction::BitOr, _) => Ok(Self::Bit(bit::Bit::or(target.column()))),
+            (AggregateFunction::BitXor, false) => Ok(Self::Bit(bit::Bit::xor(target.column()))),
+            // x ^ x = 0: a value on two shards would cancel out, so DISTINCT
+            // needs the shards' values, handled above.
+            (AggregateFunction::BitXor, true) => Err(Error::UnsupportedAggregation {
+                function: String::from("bit_xor"),
+                reason: String::from(
+                    "internal distinct values helper was missing (this is a bug in pgdog)",
+                ),
+            }),
             (AggregateFunction::Sum, false) => Ok(Self::Sum(sum::Sum::new(target.column()))),
             (AggregateFunction::Sum, true) => Err(Error::UnsupportedAggregation {
                 function: String::from("sum"),
@@ -836,6 +850,43 @@ mod test {
             unsupported,
             Err(Error::UnsupportedAggregation { .. })
         ));
+    }
+
+    #[test]
+    fn aggregate_bit_xor_distinct_uses_each_value_once() {
+        use crate::frontend::router::parser::rewrite::statement::aggregate::AggregateHelper;
+
+        let aggregate =
+            parse("SELECT grp, bit_xor(num), bit_xor(DISTINCT num) FROM users GROUP BY grp");
+        let mut values = integer_field("__pgdog_distinct_col2");
+        values.type_oid = 1007; // int4[]
+        let decoder = Decoder::from(RowDescription::new(&[
+            integer_field("grp"),
+            integer_field("bit_xor"),
+            integer_field("bit_xor"),
+            values,
+        ]));
+        let plan = ProjectionRewritePlan {
+            aggregate_helpers: vec![AggregateHelper {
+                target_column: 2,
+                distinct: true,
+                kind: HelperKind::DistinctValues,
+                alias: "__pgdog_distinct_col2".into(),
+            }],
+            ..Default::default()
+        };
+
+        // Shard 1 has 5, 5, 3 and shard 2 has 5, 12 in group 1.
+        let rows = [("1", "3", "6", "{3,5}"), ("1", "9", "9", "{5,12}")]
+            .into_iter()
+            .map(|row| DataRow::from_columns(vec![row.0, row.1, row.2, row.3]))
+            .collect::<VecDeque<_>>();
+
+        let merged = merge(Aggregates::new(&decoder, &aggregate, Some(&plan)), rows).unwrap();
+        let row = merged.front().unwrap();
+        // All values: 5 ^ 5 ^ 3 ^ 5 ^ 12. Distinct values: 3 ^ 5 ^ 12.
+        assert_eq!(row.get::<i32>(1, Format::Text), Some(3 ^ 9));
+        assert_eq!(row.get::<i32>(2, Format::Text), Some(3 ^ 5 ^ 12));
     }
 
     #[test]
