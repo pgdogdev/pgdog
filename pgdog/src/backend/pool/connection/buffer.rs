@@ -3,8 +3,11 @@
 
 use std::{
     cmp::Ordering,
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
+    hash::{BuildHasher, Hash, Hasher},
 };
+
+use hashbrown::{HashTable, hash_table::Entry};
 
 use crate::{
     frontend::router::parser::{
@@ -32,7 +35,6 @@ use having::HavingInputs;
 pub(super) struct Buffer {
     buffer: VecDeque<DataRow>,
     full: bool,
-    distinct: HashSet<DataRow, RowHasher>,
 }
 
 impl Buffer {
@@ -131,7 +133,7 @@ impl Buffer {
     /// Remove duplicate rows of a plain `DISTINCT`. Runs on the rows the
     /// client gets, after the helper columns are dropped.
     pub(super) fn distinct(&mut self) {
-        self.buffer.retain(|row| self.distinct.insert(row.clone()));
+        retain_first(&mut self.buffer, None);
     }
 
     /// Keep the first row of every `DISTINCT ON` key. Runs on sorted rows
@@ -152,16 +154,7 @@ impl Buffer {
             return;
         };
 
-        self.buffer.retain(|row| {
-            let mut key = DataRow::new();
-            for index in &indices {
-                if let Some(data) = row.column(*index) {
-                    key.add(data);
-                }
-            }
-
-            self.distinct.insert(key)
-        });
+        retain_first(&mut self.buffer, Some(&indices));
     }
 
     /// Take messages from buffer.
@@ -203,6 +196,49 @@ impl Buffer {
     pub(super) fn clear(&mut self) {
         self.buffer.clear();
     }
+}
+
+/// Keep the first row of every key, in order. The key is the row's `columns`,
+/// or the whole row with `None`. Like Postgres' `DISTINCT`, NULLs in a key
+/// match each other but no value.
+///
+/// Rows are moved, not copied: kept rows are moved to the front and the table
+/// holds their positions.
+fn retain_first(rows: &mut VecDeque<DataRow>, columns: Option<&[usize]>) {
+    let hasher = RowHasher::default();
+    let hash_of = |row: &DataRow| {
+        let mut state = hasher.build_hasher();
+        match columns {
+            Some(columns) => columns
+                .iter()
+                .for_each(|column| row.get_raw(*column).hash(&mut state)),
+            None => row.hash(&mut state),
+        }
+        state.finish()
+    };
+    let same = |a: &DataRow, b: &DataRow| match columns {
+        Some(columns) => columns
+            .iter()
+            .all(|column| a.get_raw(*column) == b.get_raw(*column)),
+        None => a == b,
+    };
+
+    let mut seen = HashTable::new();
+    let mut kept = 0;
+    for index in 0..rows.len() {
+        let hash = hash_of(&rows[index]);
+        let entry = seen.entry(
+            hash,
+            |kept: &usize| same(&rows[*kept], &rows[index]),
+            |kept: &usize| hash_of(&rows[*kept]),
+        );
+        if let Entry::Vacant(slot) = entry {
+            slot.insert(kept);
+            rows.swap(kept, index);
+            kept += 1;
+        }
+    }
+    rows.truncate(kept);
 }
 
 /// Order of rows by `ORDER BY` columns, resolved to column positions once.
@@ -861,5 +897,78 @@ mod test {
         buf.distinct();
 
         assert_eq!(buf.buffer.len(), 3);
+    }
+
+    #[test]
+    fn distinct_keeps_first_row_and_tells_null_from_empty() {
+        let decoder = Decoder::from(RowDescription::new(&[
+            Field::text("email"),
+            Field::bigint("id"),
+        ]));
+        let email = |row: &DataRow| {
+            row.get_raw(0)
+                .filter(|data| !data.is_null)
+                .map(|data| data.data.clone())
+        };
+        let id = |row: &DataRow| row.get::<i64>(1, Format::Text).unwrap();
+
+        // NULL and '' are different keys; NULLs match each other.
+        let mut buf = Buffer::default();
+        for (email, id) in [
+            (None, 1_i64),
+            (Some(""), 2),
+            (None, 3),
+            (Some("a@test.com"), 4),
+            (Some(""), 5),
+            (Some("a@test.com"), 6),
+        ] {
+            let mut row = DataRow::new();
+            match email {
+                Some(email) => row.add(email),
+                None => row.insert(0, "", true),
+            };
+            row.add(id);
+            buf.add(row.message()).unwrap();
+        }
+
+        let mut on_email = buf.clone();
+        on_email.distinct_on(&[DistinctColumn::Index(0)], &decoder);
+        assert_eq!(
+            on_email
+                .buffer
+                .iter()
+                .map(|row| (email(row), id(row)))
+                .collect::<Vec<_>>(),
+            [
+                (None, 1),
+                (Some(Bytes::from_static(b"")), 2),
+                (Some(Bytes::from_static(b"a@test.com")), 4),
+            ]
+        );
+
+        // Whole rows: every id differs, so nothing is removed.
+        let mut rows = buf.clone();
+        rows.distinct();
+        assert_eq!(
+            rows.buffer.iter().map(id).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6]
+        );
+
+        // A NULL and '' in otherwise equal rows stay apart.
+        let mut buf = Buffer::default();
+        for email in [None, Some(""), None, Some("")] {
+            let mut row = DataRow::new();
+            match email {
+                Some(email) => row.add(email),
+                None => row.insert(0, "", true),
+            };
+            row.add(7_i64);
+            buf.add(row.message()).unwrap();
+        }
+        buf.distinct();
+        assert_eq!(
+            buf.buffer.iter().map(email).collect::<Vec<_>>(),
+            [None, Some(Bytes::from_static(b""))]
+        );
     }
 }
