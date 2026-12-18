@@ -3,6 +3,7 @@
 use std::cmp::max;
 use std::collections::VecDeque;
 use std::fmt::Display;
+use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use crate::backend::{ConnectReason, DisconnectReason};
@@ -10,6 +11,7 @@ use crate::backend::{Server, stats::Counts as BackendCounts};
 use crate::net::messages::{BackendKeyData, BackendPid, FrontendPid};
 
 use fnv::FnvHashSet;
+use parking_lot::MutexGuard;
 use pgdog_config::Role;
 use pgdog_stats::RoleSpecificConfig;
 use tokio::time::Instant;
@@ -26,8 +28,6 @@ pub(super) struct Inner {
     taken: Taken,
     /// Backends being cancelled.
     cancelled: FnvHashSet<i32>,
-    /// Pool configuration.
-    pub(super) config: Config,
     /// Number of clients waiting for a connection.
     pub(super) waiting: VecDeque<Waiter>,
     /// Pool is online and available to clients.
@@ -52,8 +52,6 @@ pub(super) struct Inner {
     /// The pool has been changed and connections should be returned
     /// to the new pool.
     moved: Option<Pool>,
-    /// Unique pool identifier.
-    id: u64,
     /// Replica lag.
     pub(super) replica_lag: ReplicaLag,
     /// Bumped each time Vault credentials rotate. Connections stamped with
@@ -77,37 +75,15 @@ impl std::fmt::Debug for Inner {
 
 impl Inner {
     /// New inner structure.
-    pub(super) fn new(config: Config, id: u64) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            idle_connections: Default::default(),
-            taken: Taken::default(),
-            cancelled: Default::default(),
-            config,
-            waiting: VecDeque::new(),
-            online: false,
-            paused: false,
-            draining: false,
-            force_close: 0,
-            out_of_sync: 0,
-            re_synced: 0,
-            errors: 0,
-            stats: Stats::default(),
-            moved: None,
-            id,
-            replica_lag: ReplicaLag::default(),
-            credentials_generation: 0,
             role: Role::Auto,
+            ..Default::default()
         }
     }
     /// Total number of connections managed by the pool.
     pub(super) fn total(&self) -> usize {
         self.idle() + self.checked_out()
-    }
-
-    /// The pool is full and will not
-    /// create any more connections.
-    pub(super) fn full(&self) -> bool {
-        self.total() >= self.max()
     }
 
     /// Number of idle connections in the pool.
@@ -163,126 +139,6 @@ impl Inner {
     /// All cancel keys for currently checked-out server connections.
     pub(super) fn cancel_keys(&self) -> impl Iterator<Item = &BackendKeyData> {
         self.taken.cancel_keys()
-    }
-
-    /// How many connections can be removed from the pool
-    /// without affecting the minimum connection requirement.
-    pub(super) fn can_remove(&self) -> usize {
-        let total = self.total() as i64;
-        let min = self.min() as i64;
-
-        max(0, total - min) as usize
-    }
-
-    /// Minimum number of connections the pool should keep open.
-    pub(super) fn min(&self) -> usize {
-        RoleSpecificConfig {
-            value: self.config.min,
-            value_primary: self.config.min_primary,
-            value_replica: self.config.min_replica,
-        }
-        .value(self.role)
-    }
-
-    /// Maximum number of connections in the pool.
-    pub(super) fn max(&self) -> usize {
-        RoleSpecificConfig {
-            value: self.config.max,
-            value_primary: self.config.max_primary,
-            value_replica: self.config.max_replica,
-        }
-        .value(self.role)
-    }
-
-    /// Close connections that have been idle for longer than this.
-    pub(super) fn idle_timeout(&self) -> Duration {
-        RoleSpecificConfig {
-            value: self.config.idle_timeout,
-            value_primary: self.config.idle_timeout_primary,
-            value_replica: self.config.idle_timeout_replica,
-        }
-        .value(self.role)
-    }
-
-    /// The pool should create more connections now.
-    pub(super) fn should_create(&self) -> ShouldCreate {
-        let below_min = self.total() < self.min();
-        let below_max = self.total() < self.max();
-        let maintain_min = !self.draining && below_min && below_max;
-        let client_needs =
-            below_max && !self.waiting.is_empty() && self.idle_connections.is_empty();
-        let maintenance_on = self.online && !self.paused;
-
-        // Clients from banned pools won't be able to request connections
-        // unless it's a primary.
-        let reason = if client_needs {
-            ConnectReason::ClientWaiting
-        } else if maintenance_on && maintain_min {
-            ConnectReason::BelowMin
-        } else {
-            return ShouldCreate::No;
-        };
-
-        ShouldCreate::Yes {
-            reason,
-            min: self.min(),
-            max: self.max(),
-            idle: self.idle(),
-            taken: self.checked_out(),
-            waiting: self.waiting.len(),
-        }
-    }
-
-    /// Close connections that have exceeded the max age.
-    pub(crate) fn close_old(&mut self, now: Instant) -> usize {
-        let base_max_age = self.config.max_age;
-        let mut removed = 0;
-
-        self.idle_connections.retain_mut(|c| {
-            let age = c.age(now);
-            let keep = age < c.effective_max_age(base_max_age);
-            if !keep {
-                removed += 1;
-            }
-            if !keep {
-                c.disconnect_reason(DisconnectReason::Old);
-            }
-            keep
-        });
-
-        removed
-    }
-
-    /// Close connections that have been idle for too long
-    /// without affecting the minimum pool size requirement.
-    pub(crate) fn close_idle(&mut self, now: Instant) -> usize {
-        let (mut remove, mut removed) = (self.can_remove(), 0);
-        let idle_timeout = self.idle_timeout();
-
-        self.idle_connections.retain_mut(|c| {
-            let idle_for = c.idle_for(now);
-
-            let keep = if remove > 0 && idle_for >= idle_timeout {
-                remove -= 1;
-                removed += 1;
-                false
-            } else {
-                true
-            };
-
-            if !keep {
-                c.disconnect_reason(DisconnectReason::Idle);
-            }
-
-            keep
-        });
-
-        removed
-    }
-
-    /// Pool configuration options.
-    pub(super) fn config(&self) -> &Config {
-        &self.config
     }
 
     /// Take connection from the idle pool.
@@ -398,6 +254,74 @@ impl Inner {
         (idle, taken)
     }
 
+    /// Remove waiter from the queue.
+    ///
+    /// This happens if the waiter timed out, e.g. checkout timeout,
+    /// or the caller got cancelled.
+    pub(super) fn remove_waiter(&mut self, id: FrontendPid) {
+        if let Some(waiter) = self.waiting.pop_front()
+            && waiter.request.id != id
+        {
+            // Put me back.
+            self.waiting.push_front(waiter);
+
+            // Slow search, but we should be somewhere towards the front
+            // if the runtime is doing scheduling correctly.
+            for (i, waiter) in self.waiting.iter().enumerate() {
+                if waiter.request.id == id {
+                    self.waiting.remove(i);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn close_waiters(&mut self, err: Error) {
+        for waiter in self.waiting.drain(..) {
+            let _ = waiter.tx.send(Err(err));
+        }
+    }
+
+    pub(super) fn set_role(&mut self, role: Role) -> bool {
+        let changed = role != self.role;
+        self.role = role;
+
+        changed
+    }
+}
+
+#[must_use]
+pub(super) struct Locked<'a> {
+    inner: MutexGuard<'a, Inner>,
+    config: &'a Config,
+    id: u64,
+}
+
+impl Deref for Locked<'_> {
+    type Target = Inner;
+
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.inner
+    }
+}
+
+impl<'a> Locked<'a> {
+    pub(super) fn new(inner: MutexGuard<'a, Inner>, config: &'a Config, id: u64) -> Self {
+        Self { inner, config, id }
+    }
+
+    /// The pool is full and will not
+    /// create any more connections.
+    pub(super) fn full(&self) -> bool {
+        self.total() >= self.max()
+    }
+
     /// Check a connection back into the pool if it's ok to do so.
     /// Otherwise, drop the connection and close it.
     ///
@@ -491,39 +415,119 @@ impl Inner {
         Ok(result)
     }
 
-    /// Remove waiter from the queue.
-    ///
-    /// This happens if the waiter timed out, e.g. checkout timeout,
-    /// or the caller got cancelled.
-    pub(super) fn remove_waiter(&mut self, id: FrontendPid) {
-        if let Some(waiter) = self.waiting.pop_front()
-            && waiter.request.id != id
-        {
-            // Put me back.
-            self.waiting.push_front(waiter);
+    /// How many connections can be removed from the pool
+    /// without affecting the minimum connection requirement.
+    pub(super) fn can_remove(&self) -> usize {
+        let total = self.total() as i64;
+        let min = self.min() as i64;
 
-            // Slow search, but we should be somewhere towards the front
-            // if the runtime is doing scheduling correctly.
-            for (i, waiter) in self.waiting.iter().enumerate() {
-                if waiter.request.id == id {
-                    self.waiting.remove(i);
-                    break;
-                }
+        max(0, total - min) as usize
+    }
+
+    /// Minimum number of connections the pool should keep open.
+    pub(super) fn min(&self) -> usize {
+        RoleSpecificConfig {
+            value: self.config.min,
+            value_primary: self.config.min_primary,
+            value_replica: self.config.min_replica,
+        }
+        .value(self.role)
+    }
+
+    /// Maximum number of connections in the pool.
+    pub(super) fn max(&self) -> usize {
+        RoleSpecificConfig {
+            value: self.config.max,
+            value_primary: self.config.max_primary,
+            value_replica: self.config.max_replica,
+        }
+        .value(self.role)
+    }
+
+    /// Close connections that have been idle for longer than this.
+    pub(super) fn idle_timeout(&self) -> Duration {
+        RoleSpecificConfig {
+            value: self.config.idle_timeout,
+            value_primary: self.config.idle_timeout_primary,
+            value_replica: self.config.idle_timeout_replica,
+        }
+        .value(self.role)
+    }
+
+    /// The pool should create more connections now.
+    pub(super) fn should_create(&self) -> ShouldCreate {
+        let below_min = self.total() < self.min();
+        let below_max = self.total() < self.max();
+        let maintain_min = !self.draining && below_min && below_max;
+        let client_needs =
+            below_max && !self.waiting.is_empty() && self.idle_connections.is_empty();
+        let maintenance_on = self.online && !self.paused;
+
+        // Clients from banned pools won't be able to request connections
+        // unless it's a primary.
+        let reason = if client_needs {
+            ConnectReason::ClientWaiting
+        } else if maintenance_on && maintain_min {
+            ConnectReason::BelowMin
+        } else {
+            return ShouldCreate::No;
+        };
+
+        ShouldCreate::Yes {
+            reason,
+            min: self.min(),
+            max: self.max(),
+            idle: self.idle(),
+            taken: self.checked_out(),
+            waiting: self.waiting.len(),
+        }
+    }
+
+    /// Close connections that have exceeded the max age.
+    pub(super) fn close_old(&mut self, now: Instant) -> usize {
+        let base_max_age = self.config.max_age;
+        let mut removed = 0;
+
+        self.idle_connections.retain_mut(|c| {
+            let age = c.age(now);
+            let keep = age < c.effective_max_age(base_max_age);
+            if !keep {
+                removed += 1;
             }
-        }
+            if !keep {
+                c.disconnect_reason(DisconnectReason::Old);
+            }
+            keep
+        });
+
+        removed
     }
 
-    pub(super) fn close_waiters(&mut self, err: Error) {
-        for waiter in self.waiting.drain(..) {
-            let _ = waiter.tx.send(Err(err));
-        }
-    }
+    /// Close connections that have been idle for too long
+    /// without affecting the minimum pool size requirement.
+    pub(super) fn close_idle(&mut self, now: Instant) -> usize {
+        let (mut remove, mut removed) = (self.can_remove(), 0);
+        let idle_timeout = self.idle_timeout();
 
-    pub(super) fn set_role(&mut self, role: Role) -> bool {
-        let changed = role != self.role;
-        self.role = role;
+        self.idle_connections.retain_mut(|c| {
+            let idle_for = c.idle_for(now);
 
-        changed
+            let keep = if remove > 0 && idle_for >= idle_timeout {
+                remove -= 1;
+                removed += 1;
+                false
+            } else {
+                true
+            };
+
+            if !keep {
+                c.disconnect_reason(DisconnectReason::Idle);
+            }
+
+            keep
+        });
+
+        removed
     }
 }
 
@@ -584,6 +588,36 @@ mod test {
     use crate::net::messages::{BackendKeyData, BackendPid, FrontendPid};
 
     use super::*;
+    use parking_lot::Mutex;
+
+    #[derive(Default)]
+    struct TestPool {
+        inner: Mutex<Inner>,
+        config: Config,
+    }
+
+    impl TestPool {
+        fn new(inner: Inner, config: Config) -> Self {
+            Self {
+                inner: Mutex::new(inner),
+                config,
+            }
+        }
+
+        fn online(config: Config) -> Self {
+            Self::new(
+                Inner {
+                    online: true,
+                    ..Default::default()
+                },
+                config,
+            )
+        }
+
+        fn lock(&self) -> Locked<'_> {
+            Locked::new(self.inner.lock(), &self.config, 0)
+        }
+    }
 
     #[test]
     fn test_default_state() {
@@ -598,7 +632,8 @@ mod test {
 
     #[test]
     fn test_offline_pool_behavior() {
-        let mut inner = Inner::default();
+        let pool = TestPool::default();
+        let mut inner = pool.lock();
 
         let server = Box::new(Server::default());
 
@@ -617,11 +652,15 @@ mod test {
 
     #[test]
     fn test_paused_pool_behavior() {
-        let mut inner = Inner {
-            online: true,
-            paused: true,
-            ..Default::default()
-        };
+        let pool = TestPool::new(
+            Inner {
+                online: true,
+                paused: true,
+                ..Default::default()
+            },
+            Config::default(),
+        );
+        let mut inner = pool.lock();
 
         let server = Box::new(Server::default());
 
@@ -660,11 +699,8 @@ mod test {
 
     #[test]
     fn test_online_pool_accepts_connections() {
-        let mut inner = Inner {
-            online: true,
-            paused: false,
-            ..Default::default()
-        };
+        let pool = TestPool::online(Config::default());
+        let mut inner = pool.lock();
 
         let server = Box::new(Server::default());
 
@@ -683,10 +719,8 @@ mod test {
 
     #[test]
     fn test_server_error_handling() {
-        let mut inner = Inner {
-            online: true,
-            ..Default::default()
-        };
+        let pool = TestPool::online(Config::default());
+        let mut inner = pool.lock();
 
         let server = Box::new(Server::new_error());
 
@@ -707,12 +741,12 @@ mod test {
 
     #[test]
     fn test_should_create_with_waiting_clients() {
-        let mut inner = Inner {
-            online: true,
+        let pool = TestPool::online(Config {
+            max: 5,
+            min: 1,
             ..Default::default()
-        };
-        inner.config.max = 5;
-        inner.config.min = 1;
+        });
+        let mut inner = pool.lock();
 
         inner.waiting.push_back(Waiter {
             request: Request::default(),
@@ -735,12 +769,12 @@ mod test {
 
     #[test]
     fn test_should_create_below_minimum() {
-        let mut inner = Inner {
-            online: true,
+        let pool = TestPool::online(Config {
+            min: 2,
+            max: 5,
             ..Default::default()
-        };
-        inner.config.min = 2;
-        inner.config.max = 5;
+        });
+        let inner = pool.lock();
 
         assert!(inner.total() < inner.min());
         assert!(inner.total() < inner.max());
@@ -759,16 +793,22 @@ mod test {
 
     #[test]
     fn test_role_specific_min_and_idle_timeout() {
-        let mut inner = Inner {
-            role: Role::Auto,
-            ..Default::default()
-        };
-        inner.config.min = 1;
-        inner.config.min_primary = Some(2);
-        inner.config.min_replica = Some(3);
-        inner.config.idle_timeout = Duration::from_millis(10);
-        inner.config.idle_timeout_primary = Some(Duration::from_millis(20));
-        inner.config.idle_timeout_replica = Some(Duration::from_millis(30));
+        let pool = TestPool::new(
+            Inner {
+                role: Role::Auto,
+                ..Default::default()
+            },
+            Config {
+                min: 1,
+                min_primary: Some(2),
+                min_replica: Some(3),
+                idle_timeout: Duration::from_millis(10),
+                idle_timeout_primary: Some(Duration::from_millis(20)),
+                idle_timeout_replica: Some(Duration::from_millis(30)),
+                ..Default::default()
+            },
+        );
+        let mut inner = pool.lock();
 
         // Auto targets use replica settings until role detection completes.
         assert_eq!(inner.min(), 3);
@@ -785,11 +825,11 @@ mod test {
 
     #[test]
     fn test_should_not_create_at_max() {
-        let mut inner = Inner {
-            online: true,
+        let pool = TestPool::online(Config {
+            max: 3,
             ..Default::default()
-        };
-        inner.config.max = 3;
+        });
+        let mut inner = pool.lock();
 
         assert!(!inner.full());
 
@@ -808,53 +848,62 @@ mod test {
 
         assert_eq!(inner.idle(), 2);
         assert_eq!(inner.checked_out(), 1);
-        assert_eq!(inner.total(), inner.config.max);
+        assert_eq!(inner.total(), pool.config.max);
         assert!(inner.full());
         assert_eq!(inner.should_create(), ShouldCreate::No);
     }
 
     #[test]
     fn test_close_idle_respects_minimum() {
-        let mut inner = Inner::default();
-        inner.config.min = 2;
-        inner.config.max = 3;
-        inner.config.idle_timeout = Duration::from_millis(5_000);
+        let mut pool = TestPool::new(
+            Inner::default(),
+            Config {
+                min: 2,
+                max: 3,
+                idle_timeout: Duration::from_millis(5_000),
+                ..Default::default()
+            },
+        );
+        {
+            let mut inner = pool.lock();
 
-        // Add connections to max
-        inner
-            .idle_connections
-            .push_back(Box::new(Server::default()));
-        inner
-            .idle_connections
-            .push_back(Box::new(Server::default()));
-        inner
-            .idle_connections
-            .push_back(Box::new(Server::default()));
+            // Add connections to max
+            inner
+                .idle_connections
+                .push_back(Box::new(Server::default()));
+            inner
+                .idle_connections
+                .push_back(Box::new(Server::default()));
+            inner
+                .idle_connections
+                .push_back(Box::new(Server::default()));
 
-        // Close idle connections - shouldn't close any initially
-        inner.close_idle(Instant::now());
-        assert_eq!(inner.idle(), inner.config.max);
+            // Close idle connections - shouldn't close any initially
+            inner.close_idle(Instant::now());
+            assert_eq!(inner.idle(), pool.config.max);
 
-        // Close after timeout - should respect minimum
-        for _ in 0..10 {
-            inner.close_idle(Instant::now() + Duration::from_secs(6));
+            // Close after timeout - should respect minimum
+            for _ in 0..10 {
+                inner.close_idle(Instant::now() + Duration::from_secs(6));
+            }
+            assert_eq!(inner.idle(), pool.config.min);
         }
-        assert_eq!(inner.idle(), inner.config.min);
 
         // Further closing should still respect minimum
-        inner.config.min = 1;
+        pool.config.min = 1;
+        let mut inner = pool.lock();
         inner.close_idle(Instant::now() + Duration::from_secs(6));
-        assert_eq!(inner.idle(), inner.config.min);
+        assert_eq!(inner.idle(), pool.config.min);
     }
 
     #[test]
     fn test_close_old_ignores_minimum() {
-        let mut inner = Inner {
-            online: true,
+        let pool = TestPool::online(Config {
+            min: 1,
+            max_age: Duration::from_millis(60_000),
             ..Default::default()
-        };
-        inner.config.min = 1;
-        inner.config.max_age = Duration::from_millis(60_000);
+        });
+        let mut inner = pool.lock();
 
         // Add a connection
         let server = Box::new(Server::default());
@@ -900,11 +949,11 @@ mod test {
 
     #[test]
     fn test_max_age_enforcement_on_checkin() {
-        let mut inner = Inner {
-            online: true,
+        let pool = TestPool::online(Config {
+            max_age: Duration::from_millis(60_000),
             ..Default::default()
-        };
-        inner.config.max_age = Duration::from_millis(60_000);
+        });
+        let mut inner = pool.lock();
 
         let server = Box::new(Server::default());
 
@@ -963,9 +1012,15 @@ mod test {
 
     #[test]
     fn test_can_remove() {
-        let mut inner = Inner::default();
-        inner.config.min = 2;
-        inner.config.max = 5;
+        let pool = TestPool::new(
+            Inner::default(),
+            Config {
+                min: 2,
+                max: 5,
+                ..Default::default()
+            },
+        );
+        let mut inner = pool.lock();
 
         assert_eq!(inner.can_remove(), 0); // total=0, min=2
 
@@ -1106,12 +1161,12 @@ mod test {
 
     #[test]
     fn test_should_create_for_waiting_clients_even_above_minimum() {
-        let mut inner = Inner {
-            online: true,
+        let pool = TestPool::online(Config {
+            min: 1,
+            max: 5,
             ..Default::default()
-        };
-        inner.config.min = 1;
-        inner.config.max = 5;
+        });
+        let mut inner = pool.lock();
 
         // Add connections above minimum but all are checked out (no idle)
         inner.taken.take(
@@ -1150,11 +1205,14 @@ mod test {
 
     #[test]
     fn test_should_not_create_offline() {
-        let mut inner = Inner {
-            online: false,
-            ..Default::default()
-        };
-        inner.config.min = 2;
+        let pool = TestPool::new(
+            Inner::default(),
+            Config {
+                min: 2,
+                ..Default::default()
+            },
+        );
+        let inner = pool.lock();
 
         assert!(inner.total() < inner.min());
         assert_eq!(inner.should_create(), ShouldCreate::No);
@@ -1255,12 +1313,12 @@ mod test {
 
     #[test]
     fn test_same_client_checks_out_two_connections() {
-        let mut inner = Inner {
-            online: true,
+        let pool = TestPool::online(Config {
+            max: 2,
+            min: 0,
             ..Default::default()
-        };
-        inner.config.max = 2;
-        inner.config.min = 0;
+        });
+        let mut inner = pool.lock();
 
         // Add two idle connections to the pool
         let server1 = Box::new(Server::default());

@@ -97,8 +97,7 @@ impl Monitor {
         // time for the pool to spin up.
         let pool = self.pool.clone();
         let (delay, interval, replication_mode) = {
-            let lock = pool.lock();
-            let config = lock.config();
+            let config = pool.config();
             (
                 config.idle_healthcheck_delay,
                 config.idle_healthcheck_interval,
@@ -256,7 +255,7 @@ impl Monitor {
     ///
     /// Runs regularly and ensures the pool triggers health checks on idle connections.
     async fn healthchecks(pool: Pool) {
-        let mut tick = safe_interval(pool.lock().config().idle_healthcheck_interval);
+        let mut tick = safe_interval(pool.config().idle_healthcheck_interval);
         let comms = pool.comms();
 
         debug!("health checks running [{}]", pool.addr());

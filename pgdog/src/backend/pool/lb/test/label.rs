@@ -2,11 +2,11 @@ use super::*;
 
 fn labeled_replicas() -> LoadBalancer {
     let mut reporting = create_test_pool_config("127.0.0.1", 5432);
-    reporting.address.labels = vec!["reporting".into()];
+    reporting.config.labels = vec!["reporting".into()];
     let mut analytics = create_test_pool_config("localhost", 5432);
-    analytics.address.labels = vec!["reporting".into(), "analytics".into()];
+    analytics.config.labels = vec!["reporting".into(), "analytics".into()];
     let mut backup = create_test_pool_config("127.0.0.1", 5432);
-    backup.address.labels = vec!["backup".into()];
+    backup.config.labels = vec!["backup".into()];
 
     let replicas = LoadBalancer::new(
         &None,
@@ -34,8 +34,8 @@ async fn get_with_label(replicas: &LoadBalancer, label: Option<&str>) -> Result<
 async fn test_label_required() {
     let reporting = create_test_pool_config("127.0.0.1", 5432);
     let mut analytics = create_test_pool_config("localhost", 5432);
-    analytics.address.labels = vec!["analytics".into()];
-    analytics.address.label_required = true;
+    analytics.config.labels = vec!["analytics".into()];
+    analytics.config.label_required = true;
 
     let replicas = LoadBalancer::new(
         &None,
@@ -165,4 +165,34 @@ async fn test_label_fallback_any_respects_bans() {
     assert!(matches!(result, Err(Error::AllReplicasDown)), "{result:?}");
 
     replicas.shutdown();
+}
+
+#[tokio::test]
+async fn test_reload_with_label_change_moves_connections() {
+    let before = create_test_pool_config("127.0.0.1", 5432);
+    let mut relabeled = before.clone();
+    relabeled.config.labels = vec!["analytics".into()];
+    let mut required = relabeled.clone();
+    required.config.label_required = true;
+
+    for after in [relabeled, required] {
+        let old = test_lb().configs(std::slice::from_ref(&before)).launch();
+        let result = get_with_label(&old, Some("analytics")).await;
+        assert!(
+            matches!(result, Err(Error::NoReplicaWithLabel)),
+            "{result:?}"
+        );
+        let server = get_with_label(&old, None).await.unwrap().id();
+
+        let new = test_lb().configs(std::slice::from_ref(&after)).build();
+        assert_eq!(old.move_conns_to(&new).unwrap(), 1);
+        new.launch();
+
+        let conn = get_with_label(&new, Some("analytics")).await.unwrap();
+        assert_eq!(conn.id(), server);
+
+        drop(conn);
+        old.shutdown();
+        new.shutdown();
+    }
 }
