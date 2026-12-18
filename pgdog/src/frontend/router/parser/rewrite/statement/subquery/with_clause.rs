@@ -6,7 +6,11 @@ use crate::frontend::router::parser::rewrite::statement::{
     subquery::{SubqueryRewrite, where_clause::sub_links_in_where},
 };
 
-use pg_raw_parse::{Node, nodes::WithClause, walk::walk};
+use pg_raw_parse::{
+    Node,
+    nodes::{CommonTableExpr, SetOperation, WithClause},
+    walk::walk,
+};
 
 impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     pub(crate) fn handle_subquery_in_with_clause(&self) -> Option<Vec<Subquery>> {
@@ -21,11 +25,20 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
 
         let mut list_of_subqueries: Vec<Subquery> = Vec::new();
         for cte in ctes {
-            if !reads_tables(cte.ctequery(), &cte_names) {
+            if !references_tables(cte.ctequery(), &cte_names) {
                 continue;
             }
 
-            list_of_subqueries.push(Subquery::Cte(cte.ctename().unwrap().to_string()))
+            let alias = cte.ctename().unwrap().to_string();
+
+            let subquery = match CteEvaluation::of(with_clause, cte) {
+                CteEvaluation::Regular => Subquery::Cte { alias },
+                CteEvaluation::Recursive { union_all } => {
+                    Subquery::RecursiveCte { alias, union_all }
+                }
+            };
+
+            list_of_subqueries.push(subquery);
         }
 
         Some(list_of_subqueries)
@@ -50,13 +63,22 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
             let ctes_that_read_tables: Vec<Subquery> = with_clause
                 .ctes()
                 .into_iter()
-                .filter(|cte| reads_tables(cte.ctequery(), &cte_names))
-                .filter_map(|cte| cte.ctename())
-                .map(|cte_name| {
-                    Subquery::WhereClauseCte(CteInWhere {
+                .filter(|cte| references_tables(cte.ctequery(), &cte_names))
+                .map(|cte| {
+                    let cte_in_where = CteInWhere {
                         location: sub_link.location,
-                        alias: cte_name.to_string(),
-                    })
+                        alias: cte.ctename().unwrap().to_string(),
+                    };
+
+                    match CteEvaluation::of(with_clause, cte) {
+                        CteEvaluation::Regular => Subquery::WhereClauseCte(cte_in_where),
+                        CteEvaluation::Recursive { union_all } => {
+                            Subquery::WhereClauseRecursiveCte {
+                                cte: cte_in_where,
+                                union_all,
+                            }
+                        }
+                    }
                 })
                 .collect();
 
@@ -69,7 +91,71 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     }
 }
 
-fn cte_names(with_clause: &WithClause) -> Vec<&str> {
+/// How we evaluate a CTE that references tables
+enum CteEvaluation {
+    /// We send the CTE to the shards as-is (`Subquery::Cte`), e.g., t AS (SELECT id FROM posts)
+    Regular,
+    /// We send the two SELECTs of the UNION separately (`Subquery::RecursiveCte`, `SubqueryMulti::evaluate_recursive_cte`),
+    /// e.g., t(id) AS (SELECT id FROM posts WHERE id = 1 UNION ALL SELECT p.id FROM t JOIN posts p ON p.reply_to = t.id)
+    ///
+    /// TODO(jkaczman): We run all recursive CTEs that refer to tables one iteration at a time.
+    /// For some of these CTEs, the shards return the correct rows for the whole statement as-is (one round trip instead of one per iteration):
+    /// - all tables in the CTE are omnisharded
+    /// - the recursive member also joins on the sharding key (ON s.account_id = search_tree.account_id AND ..)
+    Recursive { union_all: bool },
+}
+
+impl CteEvaluation {
+    /// Returns `Recursive` if `with_clause` is WITH RECURSIVE and `cte` is a UNION or UNION ALL without ORDER BY, LIMIT or OFFSET after the UNION.
+    /// Returns `Regular` for all other CTEs.
+    fn of(with_clause: &WithClause, cte: &CommonTableExpr) -> Self {
+        let Node::SelectStmt(select) = cte.ctequery() else {
+            return Self::Regular;
+        };
+
+        let has_sort_or_limit = !select.sort_clause().is_empty()
+            || !matches!(select.limit_count(), Node::None)
+            || !matches!(select.limit_offset(), Node::None);
+
+        let is_union_of_two_selects = select.op == SetOperation::SETOP_UNION
+            && select.larg().is_some()
+            && select.rarg().is_some()
+            && !has_sort_or_limit;
+
+        if with_clause.recursive && is_union_of_two_selects {
+            Self::Recursive {
+                union_all: select.all,
+            }
+        } else {
+            Self::Regular
+        }
+    }
+}
+
+/// Returns true if `query` refers to the CTE `cte_name`, e.g., true for SELECT p.id FROM t JOIN posts p .. and the CTE t.
+/// Returns false for public.t, since the name of a CTE can't have a schema.
+pub(crate) fn references_cte(query: Node<'_>, cte_name: &str) -> bool {
+    let mut references_cte = false;
+
+    walk(query, |node| {
+        if let Node::RangeVar(range_var) = node
+            && range_var.schemaname().is_none()
+            && range_var.relname() == Some(cte_name)
+        {
+            references_cte = true;
+        }
+    });
+
+    references_cte
+}
+
+/// Returns true if `query` references CTEs and no tables, e.g., true for SELECT .. FROM t and the CTE t.
+/// Returns false for SELECT .. FROM t JOIN posts p ON .. and for SELECT 1.
+pub(super) fn strictly_references_ctes(query: Node<'_>, cte_names: &[&str]) -> bool {
+    !references_tables(query, cte_names) && cte_names.iter().any(|name| references_cte(query, name))
+}
+
+pub(crate) fn cte_names(with_clause: &WithClause) -> Vec<&str> {
     with_clause
         .ctes()
         .into_iter()
@@ -77,10 +163,18 @@ fn cte_names(with_clause: &WithClause) -> Vec<&str> {
         .collect()
 }
 
+/// Returns the names of the CTEs in the WITH clause of `stmt`, e.g., [t] for WITH t AS (..) SELECT .. FROM t JOIN posts p ON ..
+pub(crate) fn cte_names_of_statement(stmt: Node<'_>) -> Vec<&str> {
+    match stmt {
+        Node::SelectStmt(select) => select.with_clause().map(cte_names).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// Determine if the CTE references actual tables (as opposed to other CTEs).
 /// If not, then we don't need to re-write!
-fn reads_tables(cte_query: Node<'_>, cte_names: &[&str]) -> bool {
-    let mut reads_tables = false;
+pub(crate) fn references_tables(cte_query: Node<'_>, cte_names: &[&str]) -> bool {
+    let mut references_tables = false;
 
     walk(cte_query, |node| {
         if let Node::RangeVar(range_var) = node {
@@ -90,12 +184,12 @@ fn reads_tables(cte_query: Node<'_>, cte_names: &[&str]) -> bool {
                     .is_some_and(|relname| cte_names.contains(&relname));
 
             if !is_cte_reference {
-                reads_tables = true;
+                references_tables = true;
             }
         }
     });
 
-    reads_tables
+    references_tables
 }
 
 /// If `entire_ast` contains a CTE with alias `alias`, then return the corresponding

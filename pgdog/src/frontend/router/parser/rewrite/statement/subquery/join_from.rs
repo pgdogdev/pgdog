@@ -11,21 +11,52 @@ use crate::frontend::router::parser::{
     StatementParser, Table,
     rewrite::statement::{
         insert::{JoinFetch, Subquery},
-        subquery::SubqueryRewrite,
+        subquery::{
+            SubqueryRewrite,
+            with_clause::{cte_names_of_statement, strictly_references_ctes},
+        },
     },
 };
 
-/// The table after JOIN, e.g., orders y in SELECT .. FROM users x JOIN orders y ON x.status = y.status
+/// The table before the first JOIN keyword, e.g., users x in SELECT .. FROM users x JOIN orders y ON x.status = y.status
+struct FirstTable<'a> {
+    table: &'a RangeVar,
+    /// True if the first table references a CTE, e.g., t in WITH t AS (..) SELECT .. FROM t JOIN orders y ON ..
+    is_cte: bool,
+}
+
+/// The table after the JOIN keyword, e.g., orders y in SELECT .. FROM users x JOIN orders y ON x.status = y.status
 /// We call orders y the right side of the JOIN and users x the first table
 struct JoinRightSide<'a> {
     table: &'a RangeVar,
     /// The alias of the table (y in the example above), or the name of the table if the table doesn't have an alias (orders in .. JOIN orders ON orders.status = ..)
     name: &'a str,
+    /// True if the right side references a CTE, e.g., t in WITH t AS (..) SELECT .. FROM orders y JOIN t ON ..
+    is_cte: bool,
 }
 
 impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     pub(crate) fn handle_subquery_in_join_from(&self) -> Vec<Subquery> {
-        let Some((first_table, joins)) = parse_joins(self.outer_stmt) else {
+        let cte_names = cte_names_of_statement(self.outer_stmt);
+
+        let mut tables_to_fetch = self.tables_to_fetch_for_joins(self.outer_stmt, &cte_names);
+
+        if let Node::SelectStmt(select) = self.outer_stmt {
+            for lateral_select in lateral_selects(select, &cte_names) {
+                tables_to_fetch.extend(self.tables_to_fetch_for_joins(lateral_select, &cte_names));
+            }
+        }
+
+        tables_to_fetch
+    }
+
+    /// Returns the tables after the JOIN keyword in the `stmt` statement that we need to fetch from all of the shards first
+    /// (before we can send the `stmt` statement to the shards with these rows in place of the tables).
+    ///
+    /// E.g., for SELECT .. FROM users x JOIN orders y ON x.status = y.status, we return orders y.
+    /// Returns an empty list if the shards return the correct rows for `stmt` as-is, e.g., if the first table is omnisharded and `stmt` has no LEFT JOINs.
+    fn tables_to_fetch_for_joins(&self, stmt: Node<'mem>, cte_names: &[&str]) -> Vec<Subquery> {
+        let Some((first_table, joins)) = parse_joins(stmt, cte_names) else {
             return Vec::new();
         };
 
@@ -35,15 +66,11 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
             Subquery::JoinFrom(JoinFetch {
                 location: right_side.table.location,
                 name: right_side.name.to_string(),
-                columns: columns_needed_from_table(
-                    self.outer_stmt,
-                    &joins_in_from_clause,
-                    right_side.name,
-                ),
+                columns: columns_needed_from_table(stmt, &joins_in_from_clause, right_side.name),
             })
         };
 
-        if !self.is_table_sharded(first_table) {
+        if !first_table.is_cte && !self.is_table_sharded(first_table.table) {
             let has_left_joins = joins
                 .iter()
                 .any(|(join, _)| join.jointype == JoinType::JOIN_LEFT);
@@ -82,7 +109,7 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
                 .collect();
         }
 
-        let parser = StatementParser::new(self.outer_stmt, None, self.statement_rewrite.schema);
+        let parser = StatementParser::new(stmt, None, self.statement_rewrite.schema);
 
         // We traverse left to right.
         //
@@ -101,17 +128,41 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
             let mut names_of_tables_we_dont_fetch: Vec<&str> = Vec::new();
 
             // We don't read the column names in aliases such as users u(status, id), so we can't tell which columns belonging to table u are sharding keys
-            if first_table
-                .alias()
-                .is_none_or(|alias| alias.colnames().is_empty())
-                && let Some(name_of_first_table) = name_of(first_table)
+            if !first_table.is_cte
+                && first_table
+                    .table
+                    .alias()
+                    .is_none_or(|alias| alias.colnames().is_empty())
+                && let Some(name_of_first_table) = name_of(first_table.table)
             {
                 names_of_tables_we_dont_fetch.push(name_of_first_table);
             }
 
+            // If the first table is a CTE, we don't fetch the first sharded table after INNER JOIN, e.g., posts p in .. FROM t JOIN posts p ON p.id = t.reply_to.
+            // We send all rows of t to all of the shards in the bind parameters of unnest($1, ..).
+            let as_is_sharded_table_loc: Option<i32> = if first_table.is_cte {
+                joins
+                    .iter()
+                    .find(|(join, right_side)| {
+                        !right_side.is_cte
+                            && join.jointype == JoinType::JOIN_INNER
+                            && self.is_table_sharded(right_side.table)
+                    })
+                    .map(|(_, right_side)| right_side.table.location)
+            } else {
+                None
+            };
+
             let mut tables_to_fetch = Vec::new();
+
             for (join, right_side) in &joins {
+                // We already put the rows of the CTEs into the statement (`handle_subquery_in_with_clause` runs first).
+                if right_side.is_cte {
+                    continue;
+                }
+
                 if !self.is_table_sharded(right_side.table)
+                    || as_is_sharded_table_loc == Some(right_side.table.location)
                     || parser.is_joined_on_sharding_keys(
                         join,
                         right_side.name,
@@ -143,13 +194,16 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     }
 }
 
-/// Returns the first table and the JOINs (from left to right) if `outer_stmt` is SELECT .. FROM <first table> [LEFT | CROSS | NATURAL] JOIN <right side> .. [more JOINs] (without WITH or FOR UPDATE)
+/// Returns the first table and the JOINs (from left to right) if `stmt` is SELECT .. FROM <first table> [LEFT | CROSS | NATURAL] JOIN <right side> .. [more JOINs] (without FOR UPDATE)
 /// E.g., we return table users x and the JOINs with tables orders y and items z for SELECT .. FROM users x JOIN orders y ON .. JOIN items z ON ..
 /// Returns None for all other statements, e.g., SELECT .. FROM users x RIGHT JOIN orders y ON ..
+///
+/// `cte_names` are the CTEs that the tables in the FROM clause can refer to (`cte_names_of_statement`).
 fn parse_joins<'a>(
-    outer_stmt: Node<'a>,
-) -> Option<(&'a RangeVar, Vec<(&'a JoinExpr, JoinRightSide<'a>)>)> {
-    let Node::SelectStmt(select) = outer_stmt else {
+    stmt: Node<'a>,
+    cte_names: &[&str],
+) -> Option<(FirstTable<'a>, Vec<(&'a JoinExpr, JoinRightSide<'a>)>)> {
+    let Node::SelectStmt(select) = stmt else {
         return None;
     };
 
@@ -170,10 +224,15 @@ fn parse_joins<'a>(
             return None;
         }
 
-        joins.push((join, parse_right_side(join)?));
+        joins.push((join, parse_right_side(join, cte_names)?));
 
         match join.larg() {
-            Node::RangeVar(first_table) => break first_table,
+            Node::RangeVar(table) => {
+                break FirstTable {
+                    table,
+                    is_cte: is_cte(table, cte_names),
+                };
+            }
             Node::JoinExpr(join_on_the_left) => join = join_on_the_left,
             _ => return None,
         }
@@ -181,51 +240,73 @@ fn parse_joins<'a>(
 
     joins.reverse();
 
-    {
-        // If we have a WITH clause, it's possible for the table name in the FROM clause to refer
-        // to one of our CTEs (instead of a table).
-        //
-        // E.g., 'b' in
-        //   WITH b AS (..) SELECT .. JOIN b y ON ..
-        //
-        // If that was the case, we'd then fetch the table b instead of using the CTE b,
-        // so we don't rewrite JOINs with a table that has the same name of some CTE
-
-        let cte_names: Vec<&str> = match select.with_clause() {
-            Some(with) => with.ctes().iter().filter_map(|cte| cte.ctename()).collect(),
-            None => Vec::new(),
-        };
-
-        let is_cte = |table: &RangeVar| {
-            table.schemaname().is_none()
-                && table
-                    .relname()
-                    .is_some_and(|name| cte_names.contains(&name))
-        };
-
-        if is_cte(first_table) {
-            return None;
-        }
-
-        for (_, right_side) in &joins {
-            if is_cte(right_side.table) {
-                return None;
-            }
-        }
+    // TODO(jkaczman): We should handle the case where the first table isn't a CTE but some table after the JOIN keyword is a CTE.
+    if !first_table.is_cte && joins.iter().any(|(_, right_side)| right_side.is_cte) {
+        return None;
     }
 
     Some((first_table, joins))
 }
 
+/// Returns the SELECT queries inside LATERAL (..) in the FROM clause of the `select` query whose JOINs we fetch.
+///
+/// SELECT queries inside LATERAL (..) can refer to the tables that come before LATERAL in the FROM clause, e.g., to wt.id in
+///
+/// WITH wt AS (..) SELECT .. FROM wt,
+/// LATERAL (
+///     SELECT n.id FROM notifications n JOIN users u ON u.id = n.from_account_id WHERE n.id < wt.id
+/// ) earlier_notifications
+///
+/// Postgres runs the SELECT query inside LATERAL once per every single row of the CTE wt:
+/// - We can't fetch the rows of earlier_notifications first, since these rows depend on wt.id.
+/// - We can fetch the rows of the table users u first (as we do for JOINs outside LATERAL), since these rows don't depend on wt.
+///
+/// We only return the SELECT query inside LATERAL if all of the items before LATERAL in the FROM clause strictly reference CTEs (e.g., wt or (SELECT .. FROM wt) w):
+/// - We fetch the rows of the CTEs first.
+/// - We rewrite the statement with these rows in place of the CTEs, e.g., WITH wt AS (SELECT .. FROM unnest($1, ..)).
+/// - We send the rewritten statement to all of the shards.
+/// - Shard A runs the SELECT query inside LATERAL for all rows of wt that we fetched from all of the shards and rewrote into the statement (with the notifications on Shard A).
+///
+/// We also skip the SELECT queries inside LATERAL that have a WITH clause (e.g., LATERAL (WITH c AS (..) SELECT ..))
+/// since `cte_names` doesn't contain the names of these CTEs.
+fn lateral_selects<'a>(select: &'a SelectStmt, cte_names: &[&str]) -> Vec<Node<'a>> {
+    let mut lateral_selects = Vec::new();
+
+    for from_item in select.from_clause() {
+        if let Node::RangeSubselect(derived_table) = from_item
+            && derived_table.lateral
+            && let Node::SelectStmt(lateral_select) = derived_table.subquery()
+            && lateral_select.with_clause().is_none()
+        {
+            lateral_selects.push(derived_table.subquery());
+        }
+
+        if !strictly_references_ctes(from_item, cte_names) {
+            break;
+        }
+    }
+
+    lateral_selects
+}
+
+/// Returns true if `table` references a CTE, e.g., t in WITH t AS (..) SELECT .. FROM t
+fn is_cte(table: &RangeVar, cte_names: &[&str]) -> bool {
+    table.schemaname().is_none()
+        && table
+            .relname()
+            .is_some_and(|name| cte_names.contains(&name))
+}
+
 /// Returns the right side of `join` if the right side is a table, e.g., orders y in .. JOIN orders y ON ..
 /// Returns None for all other right sides, e.g., .. JOIN (SELECT ..) y ON ..
 /// We also return None for tables whose alias has column names (e.g., .. JOIN orders y(a, b) ON ..), since we don't put those column names in the alias of the fetched rows yet
-fn parse_right_side<'a>(join: &'a JoinExpr) -> Option<JoinRightSide<'a>> {
+fn parse_right_side<'a>(join: &'a JoinExpr, cte_names: &[&str]) -> Option<JoinRightSide<'a>> {
     match join.rarg() {
         Node::RangeVar(table) => match table.alias() {
             Some(alias) if alias.colnames().is_empty() => Some(JoinRightSide {
                 table,
                 name: alias.aliasname()?,
+                is_cte: is_cte(table, cte_names),
             }),
 
             // If the table doesn't have an alias, column references use the name of the table (e.g., orders.id), so we use the name of the table as the alias of the fetched rows
@@ -233,6 +314,7 @@ fn parse_right_side<'a>(join: &'a JoinExpr) -> Option<JoinRightSide<'a>> {
             None if table.schemaname().is_none() => Some(JoinRightSide {
                 table,
                 name: table.relname()?,
+                is_cte: is_cte(table, cte_names),
             }),
 
             _ => None,
@@ -352,9 +434,11 @@ pub(crate) struct FilteredJoinKeysOfFirstTable<'a> {
 impl<'a> ConditionsLimitingFetch<'a> {
     /// Returns the `ConditionsLimitingFetch` of the table at `location` in `stmt`
     pub(crate) fn new(stmt: Node<'a>, location: i32) -> Self {
+        let cte_names = cte_names_of_statement(stmt);
+
         let join_of_fetched_table = |node: Node<'a>| -> Option<(
             &'a SelectStmt,
-            &'a RangeVar,
+            FirstTable<'a>,
             &'a JoinExpr,
             JoinRightSide<'a>,
         )> {
@@ -362,7 +446,7 @@ impl<'a> ConditionsLimitingFetch<'a> {
                 return None;
             };
 
-            let (first_table, joins) = parse_joins(node)?;
+            let (first_table, joins) = parse_joins(node, &cte_names)?;
 
             let (join, fetched_table) = joins
                 .into_iter()
@@ -392,12 +476,16 @@ impl<'a> ConditionsLimitingFetch<'a> {
             })
             .collect();
 
-        let join_keys_of_first_table = FilteredJoinKeysOfFirstTable::new(
-            first_table,
-            join,
-            fetched_table.name,
-            &conditions_in_where,
-        );
+        let join_keys_of_first_table = if first_table.is_cte {
+            None
+        } else {
+            FilteredJoinKeysOfFirstTable::new(
+                first_table.table,
+                join,
+                fetched_table.name,
+                &conditions_in_where,
+            )
+        };
 
         Self {
             on_fetched_table,
@@ -502,14 +590,15 @@ mod tests {
     /// `parse_joins` doesn't read the sharding config, so tables a and b don't have to be sharded tables in these tests
     fn is_rewritten(sql: &str) -> bool {
         let raw = pg_raw_parse::parse(sql).unwrap();
-        parse_joins(raw.stmts().next().unwrap()).is_some()
+        let stmt = raw.stmts().next().unwrap();
+        parse_joins(stmt, &cte_names_of_statement(stmt)).is_some()
     }
 
     // Returns the columns belonging to y that we fetch for `sql` (None for all columns)
     fn columns_needed(sql: &str) -> Option<Vec<String>> {
         let raw = pg_raw_parse::parse(sql).unwrap();
         let stmt = raw.stmts().next().unwrap();
-        let (_, joins) = parse_joins(stmt).unwrap();
+        let (_, joins) = parse_joins(stmt, &cte_names_of_statement(stmt)).unwrap();
         let (join, right_side) = &joins[0];
         columns_needed_from_table(stmt, &[*join], right_side.name)
     }
