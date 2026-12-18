@@ -175,8 +175,8 @@ impl Parameters {
         self.update_derived();
     }
 
-    /// Copy parameters from other into self, recomputing the hash.
-    pub(super) fn extend(&mut self, other: Self) {
+    /// Merge parameters, replacing existing values with those from `other`.
+    pub(crate) fn extend(&mut self, other: Self) {
         if !other.parameters.is_empty() {
             self.parameters.extend(other.parameters);
             self.update_derived();
