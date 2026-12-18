@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use pg_raw_parse::{Node, NodeMut, deparse, make, nodes, walk};
@@ -187,7 +189,7 @@ impl UnnestInsert {
                         ProtocolMessage::Parse(Parse::new_anonymous(&self.single_row_insert_sql)),
                         ProtocolMessage::Bind(single_row_bind),
                     ],
-                    ast: Some(single_row_ast.clone()),
+                    ast: Some(Arc::clone(&single_row_ast)),
                     ..Default::default()
                 })
             })

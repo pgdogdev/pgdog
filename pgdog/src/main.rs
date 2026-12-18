@@ -3,6 +3,7 @@
 #![deny(clippy::print_stdout)]
 #![allow(clippy::enum_variant_names)]
 #![warn(clippy::large_futures)]
+#![warn(clippy::clone_on_ref_ptr)]
 
 //! pgDog, modern PostgreSQL proxy, pooler and query router.
 

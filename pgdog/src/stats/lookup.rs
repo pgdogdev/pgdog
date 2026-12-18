@@ -1,7 +1,7 @@
 //! Sharding key lookup metrics: cache effectiveness, cache size and
 //! the cost of misses, per cluster and global.
 
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 use crate::backend::databases::databases;
 
@@ -140,7 +140,7 @@ impl LookupMetrics {
                 Label::new("database", user.database.clone()),
             ];
 
-            let lookup = cluster.stats().lock().lookup.clone();
+            let lookup = Arc::clone(&cluster.stats().lock().lookup);
             hits.record(&labels, lookup.hits.load(Ordering::Relaxed));
             misses.record(&labels, lookup.misses.load(Ordering::Relaxed));
             evictions.record(&labels, lookup.evictions.load(Ordering::Relaxed));

@@ -309,7 +309,7 @@ impl Connection {
         // Parameters are cached on the pool.
         for shard in self.cluster()?.shards() {
             if let Ok(params) = shard.params(request).await {
-                return Ok(params.clone());
+                return Ok(Arc::clone(params));
             }
         }
         Err(Error::Pool(pool::Error::AllReplicasDown))

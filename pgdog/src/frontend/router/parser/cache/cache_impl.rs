@@ -323,7 +323,7 @@ impl Cache {
             .read()
             .queries
             .iter()
-            .map(|i| (i.0.clone(), i.1.clone()))
+            .map(|i| (i.0.clone(), Arc::clone(i.1)))
             .collect()
     }
 

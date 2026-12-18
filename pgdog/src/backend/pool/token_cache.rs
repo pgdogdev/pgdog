@@ -542,7 +542,7 @@ mod tests {
         cache().evict(&a);
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let calls2 = calls.clone();
+        let calls2 = Arc::clone(&calls);
 
         let token = rt.block_on(cache().get_or_fetch(&a, move |_| {
             calls2.fetch_add(1, Ordering::SeqCst);
@@ -623,7 +623,7 @@ mod tests {
         cache().evict(&a);
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let calls2 = calls.clone();
+        let calls2 = Arc::clone(&calls);
 
         let token = rt.block_on(cache().get_or_fetch(&a, move |_| {
             calls2.fetch_add(1, Ordering::SeqCst);
@@ -662,7 +662,7 @@ mod tests {
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        let calls2 = calls.clone();
+        let calls2 = Arc::clone(&calls);
         rt.block_on(cache().get_or_fetch(&a2, move |_| {
             calls2.fetch_add(1, Ordering::SeqCst);
             async { Ok(("token-a2".into(), future_expiry(3600))) }

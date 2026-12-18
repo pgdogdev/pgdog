@@ -216,7 +216,7 @@ impl Pool {
 
     /// Record the server parameters of a newly created connection
     pub(super) fn cache_params(&self, params: &Arc<Parameters>) {
-        self.inner.params.get_or_init(|| params.clone());
+        self.inner.params.get_or_init(|| Arc::clone(params));
     }
 
     /// Get server parameters, fetch them if necessary.
@@ -225,7 +225,7 @@ impl Pool {
             return Ok(params);
         }
         let conn = self.get(request).await?;
-        Ok(self.inner.params.get_or_init(|| conn.params().clone()))
+        Ok(self.inner.params.get_or_init(|| Arc::clone(conn.params())))
     }
 
     /// Perform a health check on the connection if one is needed.

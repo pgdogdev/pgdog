@@ -392,7 +392,7 @@ fn cached_projection_does_not_depend_on_first_route_order() {
     let sql = "SELECT id FROM products ORDER BY embedding <-> $1, price";
     let ast = Arc::new(Ast::parse(sql).unwrap());
     let mut first = ClientRequest::from(vec![ProtocolMessage::Query(Query::new(sql))]);
-    first.ast = Some(ast.clone());
+    first.ast = Some(Arc::clone(&ast));
     first.route = Some(Route::select(
         ShardWithPriority::new_table(Shard::All),
         vec![OrderBy::AscColumn("price".into(), Nulls::Default)],
