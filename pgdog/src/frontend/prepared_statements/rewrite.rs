@@ -79,6 +79,7 @@ mod test {
     use crate::net::messages::*;
 
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn test_rewrite() {
@@ -133,7 +134,7 @@ mod test {
     #[test]
     fn test_rewrite_close_portal_keeps_statement() {
         let mut statements = PreparedStatements::default();
-        let global = statements.global.clone();
+        let global = Arc::clone(&statements.global);
 
         let mut parse = ProtocolMessage::from(Parse::named("foo", "SELECT $1"));
         statements.maybe_rewrite(&mut parse).unwrap();

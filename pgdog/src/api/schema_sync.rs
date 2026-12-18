@@ -107,7 +107,7 @@ impl Task for SchemaSyncTask {
         else {
             return Err(SchemaSyncError::Aborted);
         };
-        let dump = dump?.clone();
+        let dump = Arc::clone(dump?);
         let state = SyncState::from(self.phase);
         let statements = dump.statements(state)?;
 
@@ -121,7 +121,7 @@ impl Task for SchemaSyncTask {
         let statements = Arc::new(statements);
 
         ctx.set_status(SchemaSyncStatus::ApplyingStatements {
-            statements: statements.clone(),
+            statements: Arc::clone(&statements),
         });
 
         let mut restores = Vec::with_capacity(schema_sync.shards());

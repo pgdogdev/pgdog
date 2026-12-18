@@ -145,7 +145,7 @@ impl Listener {
 
         Self {
             rx: channel.tx.subscribe(),
-            stats: channel.stats.clone(),
+            stats: Arc::clone(&channel.stats),
         }
     }
 
@@ -196,7 +196,7 @@ pub(crate) mod test_support {
         pub(crate) fn listener(&self) -> Listener {
             Listener::new(&Channel {
                 tx: self.tx.clone(),
-                stats: self.stats.clone(),
+                stats: Arc::clone(&self.stats),
             })
         }
 
@@ -255,10 +255,10 @@ impl PubSubListener {
         };
 
         let id = listener.id;
-        let channels = listener.channels.clone();
+        let channels = Arc::clone(&listener.channels);
         let pool_key = listener.pool_key.clone();
         let pool = listener.pool.clone();
-        let comms = listener.comms.clone();
+        let comms = Arc::clone(&listener.comms);
         tasks::spawn("pub(crate) sub", async move {
             loop {
                 select! {
@@ -277,7 +277,7 @@ impl PubSubListener {
                         rx.close(); // Drain remaining messages.
                     }
 
-                    result = Self::run(id, &pool, &pool_key, &mut rx, channels.clone()) => {
+                    result = Self::run(id, &pool, &pool_key, &mut rx, Arc::clone(&channels)) => {
                         if let Err(err) = result {
                             error!("pub/sub error: {} [{}]", err, pool.addr());
                             // Request restart of listener.
@@ -326,7 +326,7 @@ impl PubSubListener {
 
             let channel = Channel {
                 tx,
-                stats: stats.clone(),
+                stats: Arc::clone(&stats),
             };
             let listener = Listener::new(&channel);
 
@@ -642,9 +642,10 @@ mod test {
         right_shard: usize,
     ) {
         let channels: Channels = Arc::new(Mutex::new(HashMap::new()));
-        let (first, mut first_rx) = test_pub_sub_listener_on(channels.clone(), left, left_shard);
+        let (first, mut first_rx) =
+            test_pub_sub_listener_on(Arc::clone(&channels), left, left_shard);
         let (second, mut second_rx) =
-            test_pub_sub_listener_on(channels.clone(), right, right_shard);
+            test_pub_sub_listener_on(Arc::clone(&channels), right, right_shard);
 
         let _first = first.listen("events").await.expect("first listen");
         let _second = second.listen("events").await.expect("second listen");

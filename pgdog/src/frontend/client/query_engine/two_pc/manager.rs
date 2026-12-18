@@ -159,7 +159,7 @@ impl Manager {
             if phase == TwoPcPhase::Phase1 {
                 wal.add(TwoPcRecordIdentity {
                     transaction,
-                    identifier: identifier.clone(),
+                    identifier: Arc::clone(identifier),
                 })
                 .await
                 .inspect_err(|_| {
@@ -198,7 +198,7 @@ impl Manager {
                 entry.phase = phase;
             })
             .or_insert(TransactionInfo {
-                identifier: identifier.clone(),
+                identifier: Arc::clone(identifier),
                 phase,
             });
     }
@@ -213,7 +213,7 @@ impl Manager {
         self.inner.lock().transactions.insert(
             transaction,
             TransactionInfo {
-                identifier: identifier.clone(),
+                identifier: Arc::clone(identifier),
                 phase: TwoPcPhase::Phase1,
             },
         );
@@ -262,7 +262,7 @@ impl Manager {
 
     async fn monitor(manager: Self) {
         let mut interval = safe_interval(MAINTENANCE);
-        let notify = manager.notify.clone();
+        let notify = Arc::clone(&manager.notify);
 
         debug!("[2pc] monitor started");
 

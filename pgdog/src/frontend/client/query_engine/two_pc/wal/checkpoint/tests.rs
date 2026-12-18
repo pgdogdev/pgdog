@@ -243,7 +243,7 @@ async fn test_checkpoint_during_concurrent_phase_writes() {
 
     let mut clients = Vec::new();
     for client in 0..16 {
-        let tmp = tmp.clone();
+        let tmp = Arc::clone(&tmp);
         let manager = manager.clone();
         clients.push(tokio::spawn(async move {
             let transaction = TwoPcTransaction::new();
