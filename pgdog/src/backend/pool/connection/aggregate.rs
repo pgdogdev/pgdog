@@ -1,7 +1,10 @@
 //! Aggregate buffer.
 
-use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::mem;
+
+use hashbrown::{HashTable, hash_table::Entry};
 
 use crate::{
     frontend::router::parser::{
@@ -31,14 +34,20 @@ mod variance;
 mod von;
 
 /// GROUP BY <columns>
-#[derive(Hash, PartialEq, Eq, Debug)]
+#[derive(Debug)]
 struct Grouping {
     columns: Vec<(usize, Datum)>,
 }
 
 impl Grouping {
-    fn new(row: &DataRow, group_by: &[usize], decoder: &Decoder) -> Self {
-        let mut columns = vec![];
+    /// Replaces `columns` with the row's GROUP BY values, keeping its capacity.
+    fn fill(
+        columns: &mut Vec<(usize, Datum)>,
+        row: &DataRow,
+        group_by: &[usize],
+        decoder: &Decoder,
+    ) {
+        columns.clear();
         for idx in group_by {
             let value = match row.get_column(*idx, decoder) {
                 Ok(column) => column.map(|column| column.value),
@@ -56,8 +65,6 @@ impl Grouping {
                 columns.push((*idx, value));
             }
         }
-
-        Self { columns }
     }
 }
 
@@ -297,9 +304,20 @@ struct GroupState<'a> {
     passthrough: Vec<(usize, Datum)>,
 }
 
+impl GroupState<'_> {
+    fn accumulate(&mut self, row: &DataRow, decoder: &Decoder) -> Result<(), Error> {
+        self.accumulators
+            .iter_mut()
+            .try_for_each(|accumulator| accumulator.accumulate(row, decoder))
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Aggregates<'a> {
-    mappings: HashMap<Grouping, GroupState<'a>>,
+    /// Each group's key hash is computed once per row, for both the lookup
+    /// and the insert.
+    groups: HashTable<(Grouping, GroupState<'a>)>,
+    hasher: RandomState,
     decoder: &'a Decoder,
     aggregate: &'a Aggregate,
     helper_columns: HashMap<usize, HelperColumns>,
@@ -373,7 +391,8 @@ impl<'a> Aggregates<'a> {
         if helpers_present {
             Some(Self {
                 decoder,
-                mappings: HashMap::new(),
+                groups: HashTable::new(),
+                hasher: RandomState::new(),
                 aggregate,
                 helper_columns,
                 disjoint_distinct: plan.map(|plan| plan.disjoint_distinct).unwrap_or_default(),
@@ -403,11 +422,23 @@ impl<'a> Aggregates<'a> {
         let passthrough_indices: Vec<usize> =
             (0..num_cols).filter(|idx| !covered_indices[*idx]).collect();
 
+        let group_by = self.aggregate.group_by();
+        // Most rows belong to a group that already exists, so the key is built
+        // in this buffer and only kept when it starts a new group.
+        let mut key = Vec::with_capacity(group_by.len());
         for row in rows {
-            let grouping = Grouping::new(&row, self.aggregate.group_by(), self.decoder);
-            let entry = match self.mappings.entry(grouping) {
-                Entry::Occupied(o) => o.into_mut(),
-                Entry::Vacant(v) => {
+            Grouping::fill(&mut key, &row, group_by, self.decoder);
+            let hash = self.hasher.hash_one(key.as_slice());
+            let hasher = &self.hasher;
+            // One probe finds the group or the slot for a new one.
+            let entry = self.groups.entry(
+                hash,
+                |(grouping, _)| grouping.columns == key,
+                |(grouping, _)| hasher.hash_one(grouping.columns.as_slice()),
+            );
+            let state = match entry {
+                Entry::Occupied(group) => &mut group.into_mut().1,
+                Entry::Vacant(slot) => {
                     let accumulators = Accumulator::from_aggregate(
                         self.aggregate,
                         &self.helper_columns,
@@ -422,21 +453,20 @@ impl<'a> Aggregates<'a> {
                         }
                     }
 
-                    v.insert(GroupState {
+                    let columns = mem::replace(&mut key, Vec::with_capacity(group_by.len()));
+                    let group = GroupState {
                         accumulators,
                         passthrough,
-                    })
+                    };
+                    &mut slot.insert((Grouping { columns }, group)).into_mut().1
                 }
             };
-
-            for aggregate in &mut entry.accumulators {
-                aggregate.accumulate(&row, self.decoder)?;
-            }
+            state.accumulate(&row, self.decoder)?;
         }
 
         let decoder = self.decoder;
         Ok(self
-            .mappings
+            .groups
             .into_iter()
             .map(move |(grouping, state)| group_row(grouping, state, decoder)))
     }
@@ -1015,6 +1045,64 @@ mod test {
         groups.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         assert_eq!(groups[0], (10.0, 12));
         assert_eq!(groups[1], (20.0, 4));
+    }
+
+    #[test]
+    fn aggregate_group_by_finds_groups_after_new_ones_start() {
+        let aggregate = parse("SELECT city, region, COUNT(*) FROM visits GROUP BY 1, 2");
+        let rd = RowDescription::new(&[
+            Field::text("city"),
+            Field::text("region"),
+            Field::bigint("count"),
+        ]);
+        let decoder = Decoder::from(rd);
+
+        // Groups recur after other groups start, and a key holds a NULL.
+        let rows = [
+            ("Paris", Some("FR"), 5),
+            ("Lima", None, 1),
+            ("Paris", Some("FR"), 2),
+            ("Paris", Some("TX"), 4),
+            ("Lima", None, 3),
+            ("Paris", Some("FR"), 6),
+        ]
+        .into_iter()
+        .map(|(city, region, count)| {
+            let mut row = DataRow::new();
+            row.add(city);
+            match region {
+                Some(region) => row.add(region),
+                None => row.insert(1, "", true),
+            };
+            row.add(count as i64);
+            row
+        })
+        .collect();
+
+        let mut groups: Vec<(String, Option<String>, i64)> =
+            merge(Aggregates::new(&decoder, &aggregate, None), rows)
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.get::<String>(0, Format::Text).unwrap(),
+                        row.get_raw(1)
+                            .filter(|region| !region.is_null)
+                            .and_then(|_| row.get::<String>(1, Format::Text)),
+                        row.get::<i64>(2, Format::Text).unwrap(),
+                    )
+                })
+                .collect();
+        groups.sort();
+
+        assert_eq!(
+            groups,
+            [
+                ("Lima".into(), None, 4),
+                ("Paris".into(), Some("FR".into()), 13),
+                ("Paris".into(), Some("TX".into()), 4),
+            ]
+        );
     }
 
     #[test]

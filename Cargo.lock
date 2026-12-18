@@ -3030,6 +3030,7 @@ dependencies = [
  "fnv",
  "foldhash",
  "futures",
+ "hashbrown 0.16.1",
  "hegeltest",
  "hex",
  "hickory-resolver",

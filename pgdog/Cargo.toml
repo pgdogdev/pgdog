@@ -79,6 +79,7 @@ azure_identity = "1.0.0"
 azure_core = "1.0.0"
 bit-vec = "0.8"
 smallvec = "1"
+hashbrown = { version = "0.16", default-features = false }
 reqwest.workspace = true
 hex = "0.4"
 x509-parser = "0.18"
