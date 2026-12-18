@@ -145,8 +145,8 @@ impl ReshardingState {
 
     pub(crate) fn databases(&self) -> Databases {
         Databases {
-            source: self.source.identifier().database.clone(),
-            destination: self.destination.identifier().database.clone(),
+            source: self.source.identifier().database.to_string(),
+            destination: self.destination.identifier().database.to_string(),
         }
     }
 

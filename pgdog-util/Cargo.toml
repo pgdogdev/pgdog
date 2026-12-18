@@ -9,8 +9,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_ignored.workspace = true
+schemars.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

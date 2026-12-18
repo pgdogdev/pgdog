@@ -3162,6 +3162,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "chrono",
+ "pgdog-util",
  "pgdog-vector",
  "postgres-types",
  "rust_decimal",
@@ -3218,6 +3219,7 @@ dependencies = [
 name = "pgdog-util"
 version = "0.1.0"
 dependencies = [
+ "schemars 1.2.3",
  "serde",
  "serde_ignored",
  "serde_json",

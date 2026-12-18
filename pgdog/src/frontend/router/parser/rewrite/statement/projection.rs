@@ -21,6 +21,7 @@ use crate::frontend::router::parser::{
 use crate::frontend::{ClientRequest, PreparedStatements};
 use crate::net::{ProtocolMessage, RowDescription};
 use pg_raw_parse::{Node, StmtList, make, nodes};
+use pgdog_util::SharedStr;
 use smallvec::SmallVec;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -190,7 +191,7 @@ impl ProjectionRewritePlan {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PostRouteRewrite {
-    sql: Arc<str>,
+    sql: SharedStr,
     plan: Option<Arc<ProjectionRewritePlan>>,
 }
 
@@ -506,7 +507,7 @@ fn build(
     if plan.is_noop() && !page_on_shards && !remove_limit && !unsorted_on_shards {
         return Ok(None);
     }
-    let sql: Arc<str> = pg_raw_parse::deparse(&*rewritten)?.as_str().into();
+    let sql: SharedStr = pg_raw_parse::deparse(&*rewritten)?.as_str().into();
     let plan = (!plan.is_noop()).then(|| Arc::new(plan));
 
     Ok(Some(PostRouteRewrite { sql, plan }))

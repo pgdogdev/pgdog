@@ -5,30 +5,29 @@ use crate::frontend::comms::comms;
 use super::{Measurement, Metric, OpenMetric};
 
 pub(crate) struct ClientsLocked {
-    total_locked: usize,
+    measurement: Measurement,
 }
 
 impl ClientsLocked {
     pub(crate) fn load() -> Metric {
         let total_locked = comms().clients_locked_count();
-        Metric::new(Self { total_locked })
+        Metric::new(Self {
+            measurement: Measurement::new(total_locked),
+        })
     }
 }
 
 impl OpenMetric for ClientsLocked {
-    fn name(&self) -> String {
-        "clients_locked".into()
+    fn name(&self) -> &'static str {
+        "clients_locked"
     }
 
-    fn measurements(&self) -> Vec<Measurement> {
-        vec![Measurement {
-            labels: vec![],
-            measurement: self.total_locked.into(),
-        }]
+    fn measurements(&self) -> &[Measurement] {
+        std::slice::from_ref(&self.measurement)
     }
 
-    fn help(&self) -> Option<String> {
-        Some("Number of currently locked (pinned) clients.".into())
+    fn help(&self) -> Option<&'static str> {
+        Some("Number of currently locked (pinned) clients.")
     }
 }
 
@@ -43,7 +42,9 @@ mod test {
 
     #[test]
     fn test_clients_locked() {
-        let clients = ClientsLocked { total_locked: 25 };
+        let clients = ClientsLocked {
+            measurement: Measurement::new(25usize),
+        };
         let metric = Metric::new(clients);
         let metric = metric.to_string();
         let mut lines = metric.lines();

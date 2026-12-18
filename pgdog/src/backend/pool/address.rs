@@ -3,6 +3,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 
 use pgdog_config::Role;
 use pgdog_config::users::PasswordKind;
+use pgdog_util::SharedStr;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -17,7 +18,7 @@ use crate::config::{Database, ServerAuth, ServerTls, User, config};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, Eq, Hash)]
 pub(crate) struct Address {
     /// Server host.
-    pub(crate) host: String,
+    pub(crate) host: SharedStr,
     /// Server port.
     pub(crate) port: u16,
     /// PostgreSQL database name.
@@ -62,7 +63,7 @@ impl Address {
         let server_auth = user.server_auth;
 
         Address {
-            host: database.host.clone(),
+            host: database.host.as_str().into(),
             port: database.port,
             database_name: if let Some(database_name) = database.database_name.clone() {
                 database_name
@@ -179,7 +180,7 @@ impl Address {
 
         socket_addrs
             .next()
-            .ok_or_else(|| Error::DnsResolutionFailed(self.host.clone()))
+            .ok_or_else(|| Error::DnsResolutionFailed(self.host.to_string()))
     }
 
     /// A replacement for [`PartialEq`] which accounts for
@@ -253,7 +254,7 @@ impl TryFrom<Url> for Address {
 
     fn try_from(value: Url) -> Result<Self, Self::Error> {
         #[allow(clippy::unnecessary_lazy_evaluations)]
-        let host = value.host().ok_or_else(|| ())?.to_string();
+        let host = value.host().ok_or_else(|| ())?.to_string().into();
         let port = value.port().unwrap_or(5432);
         let user = value.username().to_string();
         #[allow(clippy::unnecessary_lazy_evaluations)]
