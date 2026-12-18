@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DurationMilliSeconds, serde_as};
 use std::env;
 use std::fmt;
-use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -311,13 +310,6 @@ pub struct General {
     /// <https://docs.pgdog.dev/configuration/pgdog.toml/general/#shutdown_termination_timeout>
     #[serde(default = "General::default_shutdown_termination_timeout")]
     pub shutdown_termination_timeout: Option<u64>,
-
-    /// Broadcast IP address used for multi-instance coordination (e.g., schema cache invalidation across nodes).
-    pub broadcast_address: Option<Ipv4Addr>,
-
-    /// UDP port used for multi-instance broadcast coordination.
-    #[serde(default = "General::broadcast_port")]
-    pub broadcast_port: u16,
 
     /// Path to a file where all queries are logged. Logging every query is slow; do not use in production.
     #[serde(default)]
@@ -956,8 +948,6 @@ impl Default for General {
             tls_client_ca_certificate: Self::tls_client_ca_certificate(),
             shutdown_timeout: Self::default_shutdown_timeout(),
             shutdown_termination_timeout: Self::default_shutdown_termination_timeout(),
-            broadcast_address: Self::broadcast_address(),
-            broadcast_port: Self::broadcast_port(),
             query_log: Self::query_log(),
             query_log_stdout: Self::query_log_stdout(),
             log_min_duration_parse: Self::default_log_min_duration_parse(),
@@ -1479,14 +1469,6 @@ impl General {
 
     pub fn cross_shard_disabled() -> bool {
         Self::env_bool_or_default("PGDOG_CROSS_SHARD_DISABLED", false)
-    }
-
-    pub fn broadcast_address() -> Option<Ipv4Addr> {
-        Self::env_option("PGDOG_BROADCAST_ADDRESS")
-    }
-
-    pub fn broadcast_port() -> u16 {
-        Self::env_or_default("PGDOG_BROADCAST_PORT", Self::port() + 1)
     }
 
     fn sharding_lookup_cache_size() -> usize {
@@ -2090,7 +2072,6 @@ mod tests {
 
     #[test]
     fn test_env_numeric_fields() {
-        let _guard = set_env_var("PGDOG_BROADCAST_PORT", "7432");
         let _guard = set_env_var("PGDOG_OPENMETRICS_PORT", "9090");
         let _guard = set_env_var("PGDOG_PREPARED_STATEMENTS_LIMIT", "1000");
         let _guard = set_env_var("PGDOG_PREPARED_STATEMENTS_TTL", "3600000");
@@ -2104,7 +2085,6 @@ mod tests {
         let _guard = set_env_var("PGDOG_LOG_MIN_DURATION_PARSE", "5");
         let _guard = set_env_var("PGDOG_LOG_QUERY_SAMPLE_LENGTH", "200");
 
-        assert_eq!(General::broadcast_port(), 7432);
         assert_eq!(General::openmetrics_port(), Some(9090));
         assert_eq!(General::prepared_statements_limit(), 1000);
         assert_eq!(General::default_prepared_statements_ttl(), Some(3600000));
@@ -2118,7 +2098,6 @@ mod tests {
         assert_eq!(General::default_log_min_duration_parse(), Some(5));
         assert_eq!(General::log_query_sample_length(), 200);
 
-        let _guard = remove_env_var("PGDOG_BROADCAST_PORT");
         let _guard = remove_env_var("PGDOG_OPENMETRICS_PORT");
         let _guard = remove_env_var("PGDOG_PREPARED_STATEMENTS_LIMIT");
         let _guard = remove_env_var("PGDOG_PREPARED_STATEMENTS_TTL");
@@ -2132,7 +2111,6 @@ mod tests {
         let _guard = remove_env_var("PGDOG_LOG_MIN_DURATION_PARSE");
         let _guard = remove_env_var("PGDOG_LOG_QUERY_SAMPLE_LENGTH");
 
-        assert_eq!(General::broadcast_port(), General::port() + 1);
         assert_eq!(General::openmetrics_port(), None);
         assert_eq!(General::prepared_statements_limit(), 5_000);
         assert_eq!(General::default_prepared_statements_ttl(), None);
@@ -2190,22 +2168,15 @@ mod tests {
 
     #[test]
     fn test_env_other_fields() {
-        let _guard = set_env_var("PGDOG_BROADCAST_ADDRESS", "192.168.1.100");
         let _guard = set_env_var("PGDOG_OPENMETRICS_NAMESPACE", "pgdog_metrics");
 
-        assert_eq!(
-            General::broadcast_address(),
-            Some("192.168.1.100".parse().unwrap())
-        );
         assert_eq!(
             General::openmetrics_namespace(),
             Some("pgdog_metrics".to_string())
         );
 
-        let _guard = remove_env_var("PGDOG_BROADCAST_ADDRESS");
         let _guard = remove_env_var("PGDOG_OPENMETRICS_NAMESPACE");
 
-        assert_eq!(General::broadcast_address(), None);
         assert_eq!(General::openmetrics_namespace(), None);
     }
 
