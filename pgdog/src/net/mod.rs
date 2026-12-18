@@ -11,6 +11,7 @@ pub(crate) mod tweaks;
 pub(crate) use crate::parameters::Parameters;
 use bytes::{Buf, Bytes};
 pub(crate) use decoder::Decoder;
+#[allow(unused_imports)]
 pub(crate) use ee::*;
 pub(crate) use error::Error;
 pub(crate) use messages::*;
