@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::util::hostname;
 use pgdog_config::OtelTemporality;
 
-use super::open_metric::{MeasurementType, Metric};
+use super::open_metric::{Label, MeasurementType, Metric, MetricType};
 
 static RESOURCE_ATTRIBUTES: Lazy<Vec<KeyValue>> = Lazy::new(resource_attributes);
 
@@ -25,7 +25,7 @@ pub(crate) static TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 #[derive(Hash, Eq, PartialEq, Clone)]
 struct CounterKey {
     metric: String,
-    labels: Vec<(String, String)>,
+    labels: Vec<Label>,
 }
 
 /// Previous cumulative values for delta computation.
@@ -228,7 +228,7 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
         .iter()
         .map(|metric| {
             let name = format!("{}.{}", namespace, metric.name());
-            let is_counter = metric.metric_type() == "counter";
+            let is_counter = metric.metric_type() == MetricType::Counter;
             let is_delta_counter = is_counter && temporality == OtelTemporality::Delta;
             let is_cumulative_counter = is_counter && temporality == OtelTemporality::Cumulative;
 
@@ -259,10 +259,10 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
                     let mut attributes: Vec<KeyValue> = m
                         .labels
                         .iter()
-                        .map(|(k, v)| KeyValue {
-                            key: k.clone(),
+                        .map(|label| KeyValue {
+                            key: label.key.to_owned(),
                             value: AttributeValue {
-                                string_value: v.clone(),
+                                string_value: label.value.clone(),
                             },
                         })
                         .collect();
@@ -302,8 +302,10 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
 
             OtelMetric {
                 name,
-                description: metric.help(),
-                unit: metric.unit().unwrap_or_else(|| "1".into()),
+                description: metric.help().map(str::to_owned),
+                unit: metric
+                    .unit()
+                    .map_or_else(|| "1".into(), |unit| unit.to_string()),
                 gauge,
                 sum,
             }
@@ -330,7 +332,7 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
 mod test {
     use serde_json::json;
 
-    use crate::stats::open_metric::{Measurement, MeasurementType};
+    use crate::stats::open_metric::{Measurement, MeasurementType, MetricUnit};
     use crate::stats::pools::PoolMetric;
 
     use super::*;
@@ -341,14 +343,14 @@ mod test {
         let _test_lock = TEST_LOCK.lock();
 
         let metric = Metric::new(PoolMetric {
-            name: "sv_idle".into(),
+            name: "sv_idle",
             measurements: vec![Measurement {
-                labels: vec![("user".into(), "alice".into())],
+                labels: vec![Label::new("user", "alice")],
                 measurement: MeasurementType::Integer(3),
             }],
-            help: "Idle servers".into(),
+            help: "Idle servers",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         });
 
         let request = build_request(&[&metric], &now_nanos());
@@ -366,14 +368,14 @@ mod test {
         let _test_lock = TEST_LOCK.lock();
 
         let metric = Metric::new(PoolMetric {
-            name: "total_query_count".into(),
+            name: "total_query_count",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: MeasurementType::Integer(42),
             }],
-            help: "Total queries".into(),
+            help: "Total queries",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         });
 
         let request = build_request(&[&metric], &now_nanos());
@@ -385,16 +387,16 @@ mod test {
         assert!(json.contains("\"aggregationTemporality\":1"));
     }
 
-    fn counter_with_total(name: &str, total: i64) -> Metric {
+    fn counter_with_total(name: &'static str, total: i64) -> Metric {
         Metric::new(PoolMetric {
-            name: name.into(),
+            name,
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: MeasurementType::Integer(total),
             }],
-            help: "Counter".into(),
+            help: "Counter",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         })
     }
 
@@ -474,14 +476,14 @@ mod test {
         config::set(cfg).expect("set config");
 
         let metric = Metric::new(PoolMetric {
-            name: "clients".into(),
+            name: "clients",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: MeasurementType::Integer(10),
             }],
-            help: "Clients".into(),
+            help: "Clients",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         });
 
         let request = build_request(&[&metric], &now_nanos());
@@ -497,23 +499,20 @@ mod test {
         let _test_lock = TEST_LOCK.lock();
 
         let metric = Metric::new(PoolMetric {
-            name: "sv_active".into(),
+            name: "sv_active",
             measurements: vec![
                 Measurement {
-                    labels: vec![
-                        ("user".into(), "alice".into()),
-                        ("shard".into(), "0".into()),
-                    ],
+                    labels: vec![Label::new("user", "alice"), Label::new("shard", "0")],
                     measurement: MeasurementType::Integer(5),
                 },
                 Measurement {
-                    labels: vec![("user".into(), "bob".into()), ("shard".into(), "1".into())],
+                    labels: vec![Label::new("user", "bob"), Label::new("shard", "1")],
                     measurement: MeasurementType::Integer(3),
                 },
             ],
-            help: "Active servers".into(),
-            unit: Some("connections".into()),
-            metric_type: None,
+            help: "Active servers",
+            unit: Some(MetricUnit::Connections),
+            metric_type: MetricType::Gauge,
         });
 
         let request = build_request(&[&metric], &now_nanos());
@@ -536,14 +535,14 @@ mod test {
         let _test_lock = TEST_LOCK.lock();
 
         let metric = Metric::new(PoolMetric {
-            name: "total_xact_time".into(),
+            name: "total_xact_time",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: MeasurementType::Millis(12345),
             }],
-            help: "Transaction time".into(),
+            help: "Transaction time",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         });
 
         let request = build_request(&[&metric], &now_nanos());
@@ -559,14 +558,14 @@ mod test {
         let _test_lock = TEST_LOCK.lock();
 
         let metric = Metric::new(PoolMetric {
-            name: "maxwait".into(),
+            name: "maxwait",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: MeasurementType::Float(1.234),
             }],
-            help: "Max wait".into(),
-            unit: Some("seconds".into()),
-            metric_type: None,
+            help: "Max wait",
+            unit: Some(MetricUnit::Seconds),
+            metric_type: MetricType::Gauge,
         });
 
         let request = build_request(&[&metric], &now_nanos());
@@ -586,11 +585,11 @@ mod test {
         let _guard = remove_env_var("OTEL_RESOURCE_ATTRIBUTES");
 
         let metric = Metric::new(PoolMetric {
-            name: "test".into(),
+            name: "test",
             measurements: vec![],
-            help: "test".into(),
+            help: "test",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         });
 
         let request = build_request(&[&metric], &now_nanos());

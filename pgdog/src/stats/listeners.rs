@@ -1,6 +1,6 @@
 use crate::backend::pub_sub::listener;
 
-use super::{Measurement, Metric, OpenMetric};
+use super::{Label, Measurement, Metric, MetricType, OpenMetric};
 
 pub(crate) struct Listeners;
 
@@ -15,10 +15,10 @@ impl Listeners {
 
         for (key, stats) in stats {
             let labels = vec![
-                ("database".into(), key.pool.database),
-                ("user".into(), key.pool.user),
-                ("shard".into(), key.pool.shard.to_string()),
-                ("channel".into(), key.channel),
+                Label::new("database", key.pool.database),
+                Label::new("user", key.pool.user),
+                Label::new("shard", key.pool.shard.to_string()),
+                Label::new("channel", key.channel),
             ];
 
             listeners.push(Measurement {
@@ -37,49 +37,49 @@ impl Listeners {
 
         vec![
             Metric::new(ListenerMetric {
-                name: "pub_sub_listeners".into(),
+                name: "pub_sub_listeners",
                 measurements: listeners,
-                help: "Current number of clients listening on a pub/sub channel.".into(),
-                metric_type: "gauge".into(),
+                help: "Current number of clients listening on a pub/sub channel.",
+                metric_type: MetricType::Gauge,
             }),
             Metric::new(ListenerMetric {
-                name: "pub_sub_listener_received".into(),
+                name: "pub_sub_listener_received",
                 measurements: received,
-                help: "Total number of notifications received by pub/sub listeners.".into(),
-                metric_type: "counter".into(),
+                help: "Total number of notifications received by pub/sub listeners.",
+                metric_type: MetricType::Counter,
             }),
             Metric::new(ListenerMetric {
-                name: "pub_sub_listener_dropped".into(),
+                name: "pub_sub_listener_dropped",
                 measurements: dropped,
-                help: "Total number of notifications dropped by lagging pub/sub listeners.".into(),
-                metric_type: "counter".into(),
+                help: "Total number of notifications dropped by lagging pub/sub listeners.",
+                metric_type: MetricType::Counter,
             }),
         ]
     }
 }
 
 struct ListenerMetric {
-    name: String,
+    name: &'static str,
     measurements: Vec<Measurement>,
-    help: String,
-    metric_type: String,
+    help: &'static str,
+    metric_type: MetricType,
 }
 
 impl OpenMetric for ListenerMetric {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &'static str {
+        self.name
     }
 
-    fn measurements(&self) -> Vec<Measurement> {
-        self.measurements.clone()
+    fn measurements(&self) -> &[Measurement] {
+        &self.measurements
     }
 
-    fn help(&self) -> Option<String> {
-        Some(self.help.clone())
+    fn help(&self) -> Option<&'static str> {
+        Some(self.help)
     }
 
-    fn metric_type(&self) -> String {
-        self.metric_type.clone()
+    fn metric_type(&self) -> MetricType {
+        self.metric_type
     }
 }
 
@@ -100,8 +100,8 @@ mod tests {
                 "pub_sub_listener_dropped",
             ]
         );
-        assert_eq!(metrics[0].metric_type(), "gauge");
-        assert_eq!(metrics[1].metric_type(), "counter");
-        assert_eq!(metrics[2].metric_type(), "counter");
+        assert_eq!(metrics[0].metric_type(), MetricType::Gauge);
+        assert_eq!(metrics[1].metric_type(), MetricType::Counter);
+        assert_eq!(metrics[2].metric_type(), MetricType::Counter);
     }
 }
