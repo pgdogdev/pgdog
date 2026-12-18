@@ -19,6 +19,8 @@ use crate::{
 
 use pgdog_postgres_types::Datum;
 
+use crate::util::RowHasher;
+
 use super::Aggregates;
 
 pub(crate) mod having;
@@ -30,7 +32,7 @@ use having::HavingInputs;
 pub(super) struct Buffer {
     buffer: VecDeque<DataRow>,
     full: bool,
-    distinct: HashSet<DataRow>,
+    distinct: HashSet<DataRow, RowHasher>,
 }
 
 impl Buffer {

@@ -1,11 +1,12 @@
 //! Aggregate buffer.
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasher, RandomState};
+use std::hash::BuildHasher;
 use std::mem;
 
 use hashbrown::{HashTable, hash_table::Entry};
 
+use crate::util::RowHasher;
 use crate::{
     frontend::router::parser::{
         Aggregate, AggregateFunction, AggregateTarget,
@@ -317,7 +318,7 @@ pub(super) struct Aggregates<'a> {
     /// Each group's key hash is computed once per row, for both the lookup
     /// and the insert.
     groups: HashTable<(Grouping, GroupState<'a>)>,
-    hasher: RandomState,
+    hasher: RowHasher,
     decoder: &'a Decoder,
     aggregate: &'a Aggregate,
     helper_columns: HashMap<usize, HelperColumns>,
@@ -392,7 +393,7 @@ impl<'a> Aggregates<'a> {
             Some(Self {
                 decoder,
                 groups: HashTable::new(),
-                hasher: RandomState::new(),
+                hasher: RowHasher::default(),
                 aggregate,
                 helper_columns,
                 disjoint_distinct: plan.map(|plan| plan.disjoint_distinct).unwrap_or_default(),
