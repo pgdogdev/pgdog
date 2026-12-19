@@ -249,6 +249,27 @@ When any user has `server_auth = "azure_workload_identity"`, the following setti
 - `tls_verify` must **not** be `"disabled"`.
 - `passthrough_auth` must be `"disabled"`.
 
+#### GCP IAM authentication
+
+PgDog can also use Google Cloud SQL IAM for PgDog-to-PostgreSQL authentication, while keeping client-to-PgDog authentication unchanged. Tokens are fetched with [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials), e.g. GKE Workload Identity or `gcloud auth application-default login`.
+
+**Example**
+
+```toml
+[[users]]
+name = "my-sa@my-project.iam"
+database = "pgdog"
+password = "client-password"
+server_auth = "gcp_iam"
+```
+
+For a service account, `name` is its email without the `.gserviceaccount.com` suffix.
+
+When any user has `server_auth = "gcp_iam"`, the following settings must be configured as well:
+
+- `tls_verify` must **not** be `"disabled"`.
+- `passthrough_auth` must be `"disabled"`.
+
 #### HashiCorp Vault dynamic role authentication
 
 PgDog can fetch dynamic database credentials (username and password) from HashiCorp Vault's database secrets engine, while keeping client-to-PgDog authentication unchanged. Credentials are cached and rotated automatically after a configured percentage of the Vault lease has elapsed.
