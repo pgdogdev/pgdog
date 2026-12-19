@@ -1,4 +1,4 @@
-use pg_raw_parse::nodes::{ExecuteStmt, PrepareStmt};
+use pg_raw_parse::nodes::{DeallocateStmt, ExecuteStmt, PrepareStmt};
 
 use crate::{
     frontend::{
@@ -33,6 +33,28 @@ impl QueryParser {
         };
 
         Ok(Command::Query(route))
+    }
+
+    /// A `DEALLOCATE` statement.
+    ///
+    /// The query engine releases statements PgDog manages itself. The route is used
+    /// only for statements it doesn't know, which are forwarded like their `PREPARE`.
+    pub(super) fn deallocate(
+        &self,
+        stmt: &DeallocateStmt,
+        context: &mut QueryParserContext<'_>,
+    ) -> Result<Command, Error> {
+        let target = if stmt.isall {
+            DeallocateTarget::All
+        } else {
+            let name = stmt.name().ok_or_else(|| Error::DeallocateWithoutName)?;
+            DeallocateTarget::Statement(name.to_owned())
+        };
+        let route = Route::write(ShardWithPriority::new_rr_not_executable(
+            round_robin::next(context.shards).into(),
+        ));
+
+        Ok(Command::Deallocate { target, route })
     }
 
     /// An `EXECUTE` statement.

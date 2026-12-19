@@ -72,20 +72,19 @@ defmodule Pgdog.PreparedTest do
     |> Stream.run()
   end
 
-  # Same shape as pgdogdev/pgdog#1066, in a spot the fix for that issue didn't
-  # cover. `QueryEngine::deallocate` (pgdog/src/frontend/client/query_engine/
-  # deallocate.rs) always replies with the simple-protocol pair
-  # CommandComplete + ReadyForQuery. A client using the extended protocol is
-  # waiting on ParseComplete/ParameterDescription first, so Postgrex gets a
-  # CommandComplete it has no clause for and the connection dies.
-  # `psql` (simple protocol) is unaffected.
-  @tag :known_bug
-  test "DEALLOCATE is ignored" do
+  # Postgrex sends every query with the extended protocol, so PgDog's reply
+  # to DEALLOCATE needs ParseComplete/BindComplete like any other statement.
+  test "DEALLOCATE releases the statement" do
     conn = Pgdog.connect()
     query = Postgrex.prepare!(conn, "elixir_deallocate", "SELECT $1::bigint")
 
     assert Pgdog.one(Postgrex.execute!(conn, query, [1])) == 1
     Postgrex.query!(conn, "DEALLOCATE elixir_deallocate", [])
-    assert Pgdog.one(Postgrex.execute!(conn, query, [2])) == 2
+
+    error = assert_raise Postgrex.Error, fn -> Postgrex.execute!(conn, query, [2]) end
+    assert error.postgres.code == :invalid_sql_statement_name
+
+    # The connection is still usable.
+    assert Pgdog.one(Postgrex.query!(conn, "SELECT $1::bigint", [3])) == 3
   end
 end

@@ -14,6 +14,7 @@ mod bench;
 mod close_parse;
 mod close_parse_global_cache;
 mod cross_shard_disabled;
+mod deallocate;
 mod discard;
 mod empty_query;
 mod extended;

@@ -631,7 +631,7 @@ impl QueryEngine {
         Ok(())
     }
 
-    async fn transaction_error_check(
+    pub(super) async fn transaction_error_check(
         &mut self,
         context: &mut QueryEngineContext<'_>,
         client_request: &ClientRequest,

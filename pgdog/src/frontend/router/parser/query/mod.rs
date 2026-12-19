@@ -402,8 +402,8 @@ impl QueryParser {
                 return self.show(stmt, context);
             }
 
-            Node::DeallocateStmt(_) => {
-                return Ok(Command::Deallocate);
+            Node::DeallocateStmt(stmt) => {
+                return self.deallocate(stmt, context);
             }
 
             Node::SelectStmt(stmt) => {
