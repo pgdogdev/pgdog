@@ -51,7 +51,7 @@ pub enum AuthType {
     Trust,
     /// Plaintext password.
     Plain,
-    /// RDS IAM or Azure Workload identity.
+    /// RDS IAM, Azure Workload Identity or GCP IAM.
     ExternalToken,
 }
 
