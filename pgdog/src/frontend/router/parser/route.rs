@@ -701,6 +701,29 @@ impl ShardsWithPriority {
             .map(|shard| matches!(shard.source, ShardSource::SearchPath(_)))
             .unwrap_or_default()
     }
+
+    /// Returns true if the client picked shard themselves with `search_path`, `SET pgdog.shard`, `SET pgdog.sharding_key` or query comments.
+    /// In the case of sharded schemas, we need to send advisory locks to the client-provided shard instead of hashing the lock ID,
+    /// as the lock protects data for this particular tenant (which corresponds to the shard provided by them)
+    ///
+    /// E.g., with tenant A on shard 0 and tenant B on shard 1 both tenants should be able to take the same lock ID without waiting for each other.
+    pub(crate) fn is_direct_from_client(&self) -> bool {
+        let Some(shard) = self.peek() else {
+            return false;
+        };
+
+        let is_client_providing_shard_id: bool = match shard.source {
+            ShardSource::SearchPath(_) | ShardSource::Set | ShardSource::Comment => true,
+
+            ShardSource::DefaultUnset
+            | ShardSource::Table(_)
+            | ShardSource::RoundRobin(_)
+            | ShardSource::Plugin
+            | ShardSource::Override(_) => false,
+        };
+
+        is_client_providing_shard_id && shard.is_direct()
+    }
 }
 
 #[cfg(test)]

@@ -1,28 +1,34 @@
 use fnv::FnvHashMap;
 
-use crate::frontend::router::parser::advisory_lock::{AdvisoryLock, AdvisoryLockId, LockScope};
+use crate::frontend::router::parser::{
+    Shard,
+    advisory_lock::{AdvisoryLock, AdvisoryLockId, LockScope},
+};
 
 /// Tracks advisory locks held by the current client across requests.
 #[derive(Default, Debug)]
 pub(crate) struct AdvisoryLocks {
-    locks: FnvHashMap<AdvisoryLockId, AdvisoryLock>,
+    locks: FnvHashMap<(Shard, AdvisoryLockId), AdvisoryLock>,
 }
 
 impl AdvisoryLocks {
-    pub(crate) fn merge<'a>(&mut self, locks: impl IntoIterator<Item = &'a AdvisoryLock>) {
+    pub(crate) fn merge<'a>(
+        &mut self,
+        shard: &Shard,
+        locks: impl IntoIterator<Item = &'a AdvisoryLock>,
+    ) {
         for lock in locks {
             if lock.unlock_all {
                 self.locks.clear();
             } else if lock.unlock {
                 // An unresolved individual unlock cannot release every tracked lock.
                 if let Some(id) = lock.id {
-                    self.locks.remove(&id);
+                    self.locks.remove(&(shard.clone(), id));
                 }
             } else if let Some(id) = lock.id
                 && lock.scope == LockScope::Session
-                && !self.locks.contains_key(&id)
             {
-                self.locks.insert(id, *lock);
+                self.locks.entry((shard.clone(), id)).or_insert(*lock);
             }
         }
     }
@@ -37,7 +43,7 @@ impl AdvisoryLocks {
 
     #[cfg(test)]
     pub(crate) fn contains(&self, id: AdvisoryLockId) -> bool {
-        self.locks.contains_key(&id)
+        self.locks.keys().any(|(_, tracked_id)| *tracked_id == id)
     }
 
     #[cfg(test)]
