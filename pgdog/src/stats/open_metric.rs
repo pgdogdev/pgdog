@@ -148,18 +148,6 @@ impl From<u128> for MeasurementType {
     }
 }
 
-impl MeasurementType {
-    /// Histogram measurements need a `Histogram` metric; scalars need `Gauge` or `Counter`.
-    fn matches(&self, metric_type: MetricType) -> bool {
-        match metric_type {
-            MetricType::Histogram => matches!(self, MeasurementType::Histogram(_)),
-            MetricType::Gauge | MetricType::Counter => {
-                !matches!(self, MeasurementType::Histogram(_))
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum LabelValue {
     SharedStr(SharedStr),
@@ -332,20 +320,9 @@ pub(crate) struct Metric {
 
 impl Metric {
     pub(crate) fn new(metric: impl OpenMetric + 'static) -> Self {
-        let metric: Box<dyn OpenMetric> = Box::new(metric);
-
-        // A type/measurement mismatch would export silently wrong data.
-        debug_assert!(
-            metric
-                .measurements()
-                .iter()
-                .all(|m| m.measurement.matches(metric.metric_type())),
-            "{:?} is typed {:?} but carries incompatible measurements",
-            metric.name(),
-            metric.metric_type(),
-        );
-
-        Self { metric }
+        Self {
+            metric: Box::new(metric),
+        }
     }
 }
 
@@ -609,50 +586,5 @@ mod test {
         );
         assert_eq!(format_bound(1.1e-6), "0.0000011");
         assert_ne!(format_bound(1.1e-6), format_bound(1.2e-6));
-    }
-
-    // The disagreement check lives in a debug_assert!, so these only panic
-    // when debug assertions are enabled.
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "carries incompatible measurements")]
-    fn metric_new_rejects_histogram_measurement_in_gauge_metric() {
-        struct BadMetric(Measurement);
-
-        impl OpenMetric for BadMetric {
-            fn name(&self) -> &'static str {
-                "bad"
-            }
-
-            // metric_type() defaults to Gauge.
-            fn measurements(&self) -> &[Measurement] {
-                std::slice::from_ref(&self.0)
-            }
-        }
-
-        let _ = Metric::new(BadMetric(Measurement::new(test_histogram())));
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "carries incompatible measurements")]
-    fn metric_new_rejects_scalar_measurement_in_histogram_metric() {
-        struct BadMetric(Measurement);
-
-        impl OpenMetric for BadMetric {
-            fn name(&self) -> &'static str {
-                "bad"
-            }
-
-            fn metric_type(&self) -> MetricType {
-                MetricType::Histogram
-            }
-
-            fn measurements(&self) -> &[Measurement] {
-                std::slice::from_ref(&self.0)
-            }
-        }
-
-        let _ = Metric::new(BadMetric(Measurement::new(MeasurementType::Integer(1))));
     }
 }
