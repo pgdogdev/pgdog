@@ -1,9 +1,4 @@
-//! Fixed-bucket histogram for latency distributions.
-//!
-//! Bucket bounds are process-wide: they are latched once at startup from the
-//! configuration and never change while PgDog runs. That keeps [`Histogram`]
-//! `Copy` and free of any per-instance bound storage, so histograms can be
-//! summed element-wise without checking that their bounds agree.
+//! Fixed-bucket latency histogram. Bounds are process-wide and set once at startup.
 
 use std::{ops::AddAssign, sync::OnceLock, time::Duration};
 
@@ -11,87 +6,25 @@ use pgdog_config::General;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Maximum number of explicit bucket bounds.
-///
-/// Each bound costs one series per pool on the OpenMetrics endpoint, so the
-/// limit keeps cardinality bounded no matter what the configuration asks for.
+/// Maximum number of explicit bucket bounds. Caps series cardinality.
 pub const MAX_BUCKETS: usize = 20;
 
-/// Default bucket bounds, in milliseconds.
-///
-/// Exponential from 100µs to 30s, which covers everything from an index lookup
-/// on a warm buffer cache to a query about to hit `statement_timeout`.
-///
-/// This belongs to the histogram rather than to the configuration, but owning
-/// the default here would force `pgdog-config` to depend back on `pgdog-stats`,
-/// which already depends on `pgdog-config` — so the default lives in
-/// `pgdog-config` and this crate aliases it.
+/// Default bucket bounds, in milliseconds (100µs to 30s).
 pub const DEFAULT_BOUNDS_MS: [f64; 12] = General::DEFAULT_QUERY_TIME_BUCKETS;
 
-static BOUNDS: OnceLock<LatchedBounds> = OnceLock::new();
+/// Process-wide bucket bounds, set once at startup.
+static BOUNDS: OnceLock<Bounds> = OnceLock::new();
 
-/// The process-wide bounds, plus how they got there.
-struct LatchedBounds {
-    bounds: Bounds,
-    /// Set when [`set_bounds`] filled the latch, clear when a [`bounds`] read
-    /// fell back to the defaults. The two need different remedies.
-    configured: bool,
-}
-
-impl LatchedBounds {
-    /// What a conflicting [`set_bounds`] call reports, given that these bounds
-    /// are already latched. A configured latch is replaced by a restart; a
-    /// read-defaults latch is not, because restarting just repeats the same
-    /// read-before-config ordering.
-    fn conflict(&self) -> Latch {
-        if self.configured {
-            Latch::AlreadySet(self.bounds)
-        } else {
-            Latch::DefaultedByRead(self.bounds)
-        }
-    }
-}
-
-/// What a [`set_bounds`] call did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Latch {
-    /// The bounds are now in force for the life of the process.
-    Set,
-    /// An earlier [`set_bounds`] already latched the enclosed bounds, which
-    /// stay in force. Applying different ones requires a restart.
-    AlreadySet(Bounds),
-    /// A [`bounds`] read latched the defaults before any [`set_bounds`] ran, so
-    /// the enclosed defaults stay in force. Unlike [`Latch::AlreadySet`] a
-    /// restart doesn't help: the read has to move after configuration load.
-    DefaultedByRead(Bounds),
-}
-
-/// Latch the process-wide bucket bounds.
-///
-/// Already-recorded histograms are indexed by position, so re-bucketing at
-/// runtime would reinterpret every existing sample. The first value latched
-/// wins for the life of the process.
-pub fn set_bounds(bounds: Bounds) -> Latch {
-    match BOUNDS.set(LatchedBounds {
-        bounds,
-        configured: true,
-    }) {
-        Ok(()) => Latch::Set,
-        Err(_) => BOUNDS
-            .get()
-            .expect("a failed set means the latch is full")
-            .conflict(),
-    }
+/// Set the process-wide bounds, or return the ones already set.
+pub fn set_bounds(bounds: Bounds) -> Result<(), &'static Bounds> {
+    BOUNDS
+        .set(bounds)
+        .map_err(|_| BOUNDS.get().expect("a failed set means BOUNDS is full"))
 }
 
 /// Process-wide bucket bounds, defaulting to [`DEFAULT_BOUNDS_MS`].
 pub fn bounds() -> &'static Bounds {
-    &BOUNDS
-        .get_or_init(|| LatchedBounds {
-            bounds: Bounds::default(),
-            configured: false,
-        })
-        .bounds
+    BOUNDS.get_or_init(Bounds::default)
 }
 
 /// Ascending upper bounds of histogram buckets.
@@ -110,13 +43,11 @@ impl Default for Bounds {
 /// Why a configured ladder can't be used.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BoundsError {
-    /// A value isn't a positive, finite number of milliseconds, or is too
-    /// large to be a [`Duration`].
+    /// Not positive, not finite, or larger than [`Duration::MAX`].
     Invalid(f64),
     /// More bounds than [`MAX_BUCKETS`] allows.
     TooMany(usize),
-    /// No bounds at all. A histogram with no explicit bounds files every
-    /// sample under `+Inf`, which is worse than having no histogram.
+    /// No bounds.
     Empty,
 }
 
@@ -136,17 +67,7 @@ impl std::fmt::Display for BoundsError {
 impl std::error::Error for BoundsError {}
 
 impl Bounds {
-    /// Build bounds from millisecond values, or say why they can't be used.
-    ///
-    /// A ladder is taken whole or not at all: every value must be finite,
-    /// greater than zero, and small enough for a [`Duration`], and there must
-    /// be at least one and no more than [`MAX_BUCKETS`] of them. Dropping the
-    /// values that don't qualify would leave an operator running a histogram
-    /// whose buckets aren't the ones they wrote, with nothing in the exported
-    /// metrics to say which went missing.
-    ///
-    /// Sorting and deduplication are applied silently, since neither changes
-    /// which bounds the operator asked for.
+    /// Build bounds from milliseconds. Sorts and dedups; any invalid value is an error.
     pub fn try_from_millis(millis: &[f64]) -> Result<Self, BoundsError> {
         if millis.is_empty() {
             return Err(BoundsError::Empty);
@@ -163,17 +84,13 @@ impl Bounds {
                 if !ms.is_finite() || ms <= 0.0 {
                     return Err(BoundsError::Invalid(ms));
                 }
-                // Anything past Duration::MAX is unusable for the same reason
-                // a negative bound is: it can't name a latency.
+                // Past Duration::MAX.
                 Duration::try_from_secs_f64(ms / 1_000.0).map_err(|_| BoundsError::Invalid(ms))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
         values.sort_unstable();
-        // Deduplicate on the exported value, not on the Duration: past roughly
-        // 10^7 seconds an f64 can't resolve nanoseconds, and two bounds that
-        // render to the same `le` label fail the whole Prometheus scrape.
-        values.dedup_by_key(|value| value.as_secs_f64());
+        values.dedup();
 
         let mut bounds = [Duration::ZERO; MAX_BUCKETS];
         bounds[..values.len()].copy_from_slice(&values);
@@ -184,7 +101,7 @@ impl Bounds {
         })
     }
 
-    /// The built-in bounds, which are always usable.
+    /// The built-in bounds.
     fn defaults() -> Self {
         Self::try_from_millis(&DEFAULT_BOUNDS_MS).expect("DEFAULT_BOUNDS_MS is a valid ladder")
     }
@@ -209,30 +126,16 @@ impl Bounds {
         self.as_slice().iter().map(Duration::as_secs_f64).collect()
     }
 
-    /// Bucket a sample belongs to. `len()` is the implicit `+Inf` bucket.
-    ///
-    /// Buckets are inclusive of their upper bound, matching the `le` semantics
-    /// of OpenMetrics.
+    /// Bucket index for a sample (`le` is inclusive). `len()` means `+Inf`.
     fn index_of(&self, sample: Duration) -> usize {
         self.as_slice().partition_point(|bound| *bound < sample)
     }
 }
 
-/// Cumulative distribution of duration samples.
-///
-/// Counts are per-bucket rather than cumulative, so merging two histograms is
-/// an element-wise add. Samples above the last bound land in the trailing
-/// `+Inf` bucket.
-///
-/// [`Histogram::observe_with`] is what keeps the buckets, the sum and the count
-/// agreeing with each other; nothing enforces that across `Deserialize`, which
-/// exists only so the stats structs embedding this one can derive it. A decoded
-/// value can hold a count that disagrees with its buckets.
+/// Duration histogram. Counts are per-bucket, not cumulative, so merging is element-wise.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Histogram {
-    /// Observations per bucket. Index [`MAX_BUCKETS`] is the `+Inf` bucket, so
-    /// the slot a sample lands in doesn't depend on how many bounds are
-    /// configured.
+    /// Per-bucket counts. Index [`MAX_BUCKETS`] is always `+Inf`.
     buckets: [u64; MAX_BUCKETS + 1],
     /// Sum of all observed samples.
     sum: Duration,
@@ -251,7 +154,6 @@ impl Histogram {
     #[inline]
     pub fn observe_with(&mut self, sample: Duration, bounds: &Bounds) {
         let index = bounds.index_of(sample);
-        // Samples past the last bound go to the dedicated overflow slot.
         let index = if index < bounds.len() {
             index
         } else {
@@ -278,16 +180,12 @@ impl Histogram {
         self.count == 0
     }
 
-    /// Per-bucket counts for `bounds`, with the `+Inf` bucket last.
-    ///
-    /// The returned length is always `bounds.len() + 1`.
+    /// Per-bucket counts for `bounds`, `+Inf` last (length `bounds.len() + 1`).
     pub fn buckets(&self, bounds: &Bounds) -> Vec<u64> {
         let mut counts = Vec::with_capacity(bounds.len() + 1);
         counts.extend_from_slice(&self.buckets[..bounds.len()]);
         counts.push(self.buckets[MAX_BUCKETS]);
-        // `_bucket` and `_count` are exported from different fields; a sample
-        // filed under a bound this call doesn't cover would only show up as a
-        // scrape that doesn't add up.
+        // Must cover every recorded slot, or `_bucket` and `_count` disagree.
         debug_assert_eq!(counts.iter().sum::<u64>(), self.count);
         counts
     }
@@ -314,7 +212,6 @@ mod test {
 
     #[test]
     fn bounds_are_sorted_and_deduplicated() {
-        // Neither changes which bounds were asked for, so both are silent.
         let bounds = Bounds::try_from_millis(&[10.0, 1.0, 10.0, 100.0]).expect("valid ladder");
 
         assert_eq!(bounds.len(), 3);
@@ -330,47 +227,16 @@ mod test {
 
     #[test]
     fn the_default_ladder_is_usable() {
-        // `Bounds::defaults` panics if this ever stops holding, so state the
-        // invariant here rather than degrading at runtime to a bound-less
-        // histogram that files every sample under +Inf.
+        // `Bounds::defaults` panics otherwise.
         assert!(Bounds::try_from_millis(&DEFAULT_BOUNDS_MS).is_ok());
         assert_eq!(Bounds::default().len(), DEFAULT_BOUNDS_MS.len());
     }
 
     #[test]
-    fn a_conflict_reports_how_the_latch_was_filled() {
-        let bounds = test_bounds();
-
-        // Latched by an earlier `set_bounds`: a restart applies the new ladder.
-        assert_eq!(
-            LatchedBounds {
-                bounds,
-                configured: true
-            }
-            .conflict(),
-            Latch::AlreadySet(bounds),
-        );
-
-        // Latched by a `bounds()` read: a restart repeats the same ordering, so
-        // the warning has to point somewhere other than "restart".
-        assert_eq!(
-            LatchedBounds {
-                bounds,
-                configured: false
-            }
-            .conflict(),
-            Latch::DefaultedByRead(bounds),
-        );
-    }
-
-    #[test]
     fn a_single_bad_bound_rejects_the_whole_ladder() {
-        // The point of the error: an operator who typo'd one value gets told
-        // so, rather than silently running a ladder missing that bucket.
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0] {
             match Bounds::try_from_millis(&[1.0, bad, 100.0]) {
-                // Compared by shape rather than with assert_eq!: NaN is not
-                // equal to itself, so a derived PartialEq can never match it.
+                // NaN != NaN, so match instead of assert_eq!.
                 Err(BoundsError::Invalid(value)) => assert!(
                     value == bad || (value.is_nan() && bad.is_nan()),
                     "rejected {bad} but reported {value}"
@@ -382,7 +248,7 @@ mod test {
 
     #[test]
     fn a_bound_too_large_for_a_duration_is_rejected() {
-        // 1e30 ms exceeds Duration::MAX: an error, not a panic and not a drop.
+        // 1e30 ms exceeds Duration::MAX.
         assert_eq!(
             Bounds::try_from_millis(&[1e30, 5.0]),
             Err(BoundsError::Invalid(1e30))
@@ -412,14 +278,11 @@ mod test {
 
     #[test]
     fn an_empty_ladder_is_rejected() {
-        // Silently substituting the defaults would leave the operator running
-        // buckets they explicitly asked not to have.
         assert_eq!(Bounds::try_from_millis(&[]), Err(BoundsError::Empty));
     }
 
     #[test]
     fn bounds_errors_name_the_offending_value() {
-        // These render into the startup error an operator has to act on.
         assert_eq!(
             BoundsError::Invalid(-1.0).to_string(),
             "bound -1 is not a positive, finite number of milliseconds"
@@ -477,8 +340,7 @@ mod test {
 
     #[test]
     fn overflow_bucket_is_independent_of_bound_count() {
-        // The +Inf slot is fixed, so a histogram observed under one bound count
-        // still reports its overflow correctly.
+        // The +Inf slot is fixed regardless of bound count.
         let narrow = Bounds::try_from_millis(&[1.0]).expect("valid ladder");
         let mut histogram = Histogram::default();
 

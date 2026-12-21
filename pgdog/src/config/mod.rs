@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use once_cell::sync::Lazy;
-use pgdog_stats::histogram::{self, Bounds, Latch};
+use pgdog_stats::histogram::{self, Bounds};
 use tracing::warn;
 
 static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> = Lazy::new(|| {
@@ -91,41 +91,15 @@ pub(crate) fn set(mut config: ConfigAndUsers) -> Result<ConfigAndUsers, Error> {
     Ok(config)
 }
 
-/// Latch the process-wide query latency histogram buckets.
-///
-/// Bucket bounds are fixed for the life of the process: already-recorded
-/// histograms are indexed by position, so re-bucketing at runtime would
-/// silently reinterpret every existing sample. A reload that changes them is
-/// ignored with a warning.
-///
-/// A ladder PgDog can't use is a hard error rather than something to repair.
-/// Dropping a bad bound and carrying on leaves an operator with a histogram
-/// whose buckets don't match what they wrote, and nothing in the exported
-/// metrics says which one went missing. Refusing at startup — or refusing the
-/// reload, leaving the running configuration untouched — is the only outcome
-/// they can act on.
-///
-/// This covers `pgdog.toml` only. A malformed `PGDOG_QUERY_TIME_BUCKETS` falls
-/// back to the defaults without complaint, because every environment variable
-/// in `General` does: they are read through serde defaults, which have no way
-/// to report a failure.
+/// Validate and set the query latency histogram buckets; changes need a restart.
 fn set_histogram_bounds(config: &ConfigAndUsers) -> Result<(), Error> {
     let configured = Bounds::try_from_millis(&config.config.general.query_time_buckets)
         .map_err(|err| Error::ParseError(format!("\"query_time_buckets\" {err}")))?;
 
-    match histogram::set_bounds(configured) {
-        Latch::AlreadySet(current) if current != configured => {
-            warn!("\"query_time_buckets\" cannot be changed at runtime, restart PgDog to apply")
-        }
-        // The bounds were read before this ran, so the read latched the
-        // defaults. Restarting repeats the same ordering, so telling the
-        // operator to restart would send them round a loop.
-        Latch::DefaultedByRead(current) if current != configured => warn!(
-            "\"query_time_buckets\" was read before the configuration was loaded, so the default buckets are in force for the life of this process"
-        ),
-        // The configuration is in force, either because this call latched it or
-        // because an earlier load latched the same bounds.
-        Latch::Set | Latch::AlreadySet(_) | Latch::DefaultedByRead(_) => (),
+    if let Err(current) = histogram::set_bounds(configured)
+        && *current != configured
+    {
+        warn!("\"query_time_buckets\" cannot be changed at runtime, restart PgDog to apply");
     }
 
     Ok(())
@@ -696,8 +670,7 @@ mod histogram_bounds_tests {
         }
     }
 
-    /// Every case here is rejected before `histogram::set_bounds` is reached,
-    /// so these never touch the process-wide latch and stay order-independent.
+    /// Rejected before `histogram::set_bounds`, so the global bounds stay untouched.
     fn rejection(buckets: &str) -> String {
         let config = config_from(&format!("[general]\nquery_time_buckets = {buckets}\n"));
         set_histogram_bounds(&config)
@@ -733,7 +706,6 @@ mod histogram_bounds_tests {
 
     #[test]
     fn test_error_names_the_setting_so_an_operator_can_find_it() {
-        // The whole point of failing at startup is an actionable message.
         let err = rejection("[1.0, -3.0]");
         assert!(
             err.starts_with("parse error: \"query_time_buckets\""),
