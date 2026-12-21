@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-use pgdog_postgres_types::Datum;
+use pgdog_postgres_types::{DataType, Datum, Double, Float, FromDataType, Oid, Timestamp};
 
 use crate::util::RowHasher;
 
@@ -57,9 +57,17 @@ impl Buffer {
     /// Postgres column values to Rust values we can sort.
     pub(super) fn sort(&mut self, columns: &[OrderBy], decoder: &Decoder) {
         let order = RowOrder::new(columns, decoder);
-        self.buffer
-            .make_contiguous()
-            .sort_by(|a, b| order.cmp(a, b, decoder));
+        if order.columns.is_empty() {
+            return;
+        }
+        // Each row's first key is decoded once, not once per comparison.
+        let mut rows: Vec<_> = self
+            .buffer
+            .drain(..)
+            .map(|row| (order.first_key(&row, decoder), row))
+            .collect();
+        rows.sort_by(|a, b| order.cmp(a, b, decoder));
+        self.buffer.extend(rows.into_iter().map(|(_, row)| row));
     }
 
     /// Execute aggregate functions.
@@ -280,54 +288,159 @@ impl RowOrder {
         Self { columns: cols }
     }
 
-    fn cmp(&self, a: &DataRow, b: &DataRow, decoder: &Decoder) -> Ordering {
-        self.columns
-            .iter()
-            .filter_map(|col| {
-                let index = col.index();
-                let asc = col.asc();
-                let nulls_first = col.nulls_first();
-                let index = index?;
-                let left = a.get_column(index, decoder);
-                let right = b.get_column(index, decoder);
-
-                match (left, right) {
-                    (Ok(Some(left)), Ok(Some(right))) => {
-                        // Handle the special vector case.
-                        if let OrderBy::AscVectorL2(_, vector) = col {
-                            let left: Option<Vector> = left.value.try_into().ok();
-                            let right: Option<Vector> = right.value.try_into().ok();
-
-                            if let (Some(left), Some(right)) = (left, right) {
-                                let left = left.distance_l2(vector);
-                                let right = right.distance_l2(vector);
-
-                                left.partial_cmp(&right)
-                            } else {
-                                Some(Ordering::Equal)
-                            }
-                        } else {
-                            let null = if nulls_first {
-                                Ordering::Less
-                            } else {
-                                Ordering::Greater
-                            };
-                            match (&left.value, &right.value) {
-                                (Datum::Null, Datum::Null) => Some(Ordering::Equal),
-                                (Datum::Null, _) => Some(null),
-                                (_, Datum::Null) => Some(null.reverse()),
-                                (a, b) if asc => a.partial_cmp(b),
-                                (a, b) => b.partial_cmp(a),
-                            }
-                        }
-                    }
-
-                    _ => Some(Ordering::Equal),
-                }
-            })
-            .reduce(Ordering::then)
-            .unwrap_or(Ordering::Equal)
+    /// A row's value of `column`, in the form it's compared in.
+    fn key(column: &OrderBy, row: &DataRow, decoder: &Decoder) -> SortKey {
+        let Some(index) = column.index() else {
+            return SortKey::Decode;
+        };
+        if let OrderBy::AscVectorL2(_, vector) = column {
+            let value = row.get_column(index, decoder).ok().flatten();
+            return SortKey::Distance(
+                value
+                    .and_then(|value| Vector::try_from(value.value).ok())
+                    .map(|value| value.distance_l2(vector)),
+            );
+        }
+        let (Some(data), Some(field)) =
+            (row.get_raw(index), decoder.row_description().field(index))
+        else {
+            return SortKey::Decode;
+        };
+        if data.is_null {
+            return SortKey::Null;
+        }
+        let (bytes, format) = (&data.data[..], decoder.get_format(index));
+        let key = match field.data_type() {
+            DataType::Bigint => i64::decode(bytes, format).map(SortKey::Int),
+            DataType::Integer => i32::decode(bytes, format).map(|value| SortKey::Int(value.into())),
+            DataType::SmallInt => {
+                i16::decode(bytes, format).map(|value| SortKey::Int(value.into()))
+            }
+            DataType::Oid => Oid::decode(bytes, format).map(|value| SortKey::Int(value.0.into())),
+            DataType::Bool => bool::decode(bytes, format).map(|value| SortKey::Int(value.into())),
+            // Like Postgres' own timestamps: microseconds, with the
+            // infinities as the smallest and largest values.
+            DataType::Timestamp | DataType::TimestampTz => Timestamp::decode(bytes, format)
+                .and_then(|value| value.to_pg_epoch_micros())
+                .map(SortKey::Int),
+            DataType::Real => {
+                Float::decode(bytes, format).map(|value| SortKey::Double(Double(value.0.into())))
+            }
+            DataType::DoublePrecision => Double::decode(bytes, format).map(SortKey::Double),
+            // Text, and types PgDog doesn't decode, are ordered by their bytes.
+            DataType::Text | DataType::Other(_) => Ok(SortKey::Bytes),
+            _ => Ok(SortKey::Decode),
+        };
+        key.unwrap_or(SortKey::Decode)
     }
+
+    /// Order of two rows' values of `column`. Values that can't be compared
+    /// are equal, so the next column decides.
+    fn cmp_keys(
+        column: &OrderBy,
+        (a, a_row): (&SortKey, &DataRow),
+        (b, b_row): (&SortKey, &DataRow),
+        decoder: &Decoder,
+    ) -> Ordering {
+        let null = if column.nulls_first() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        let order = match (a, b) {
+            (SortKey::Null, SortKey::Null) => Ordering::Equal,
+            (SortKey::Null, _) => return null,
+            (_, SortKey::Null) => return null.reverse(),
+            (SortKey::Distance(Some(a)), SortKey::Distance(Some(b))) => {
+                return a.partial_cmp(b).unwrap_or(Ordering::Equal);
+            }
+            (SortKey::Distance(_), SortKey::Distance(_)) => return Ordering::Equal,
+            (SortKey::Int(a), SortKey::Int(b)) => a.cmp(b),
+            (SortKey::Double(a), SortKey::Double(b)) => a.cmp(b),
+            (SortKey::Bytes, SortKey::Bytes) => match column
+                .index()
+                .map(|index| (a_row.get_raw(index), b_row.get_raw(index)))
+            {
+                Some((Some(a), Some(b))) => a.data.cmp(&b.data),
+                _ => Ordering::Equal,
+            },
+            _ => return Self::cmp_decoded(column, a_row, b_row, decoder),
+        };
+        if column.asc() { order } else { order.reverse() }
+    }
+
+    /// Order of two rows' values of `column` that have no compact form,
+    /// decoded for the comparison.
+    fn cmp_decoded(column: &OrderBy, a: &DataRow, b: &DataRow, decoder: &Decoder) -> Ordering {
+        let Some(index) = column.index() else {
+            return Ordering::Equal;
+        };
+        let (Ok(Some(a)), Ok(Some(b))) =
+            (a.get_column(index, decoder), b.get_column(index, decoder))
+        else {
+            return Ordering::Equal;
+        };
+        let null = if column.nulls_first() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        match (&a.value, &b.value) {
+            (Datum::Null, Datum::Null) => Ordering::Equal,
+            (Datum::Null, _) => null,
+            (_, Datum::Null) => null.reverse(),
+            (a, b) if column.asc() => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+            (a, b) => b.partial_cmp(a).unwrap_or(Ordering::Equal),
+        }
+    }
+
+    /// The row's value of the first column, kept next to the row while it's
+    /// sorted.
+    fn first_key(&self, row: &DataRow, decoder: &Decoder) -> SortKey {
+        self.columns
+            .first()
+            .map_or(SortKey::Decode, |column| Self::key(column, row, decoder))
+    }
+
+    /// Order of two rows with their first keys. Like Postgres' `SortTuple`
+    /// (tuplesort.h), only the first column's value is kept next to each row:
+    /// it decides most comparisons, and the others are read on a tie.
+    fn cmp(&self, a: &(SortKey, DataRow), b: &(SortKey, DataRow), decoder: &Decoder) -> Ordering {
+        let mut columns = self.columns.iter();
+        let first = columns.next().map_or(Ordering::Equal, |column| {
+            Self::cmp_keys(column, (&a.0, &a.1), (&b.0, &b.1), decoder)
+        });
+        first.then_with(|| {
+            columns
+                .map(|column| {
+                    Self::cmp_keys(
+                        column,
+                        (&Self::key(column, &a.1, decoder), &a.1),
+                        (&Self::key(column, &b.1, decoder), &b.1),
+                        decoder,
+                    )
+                })
+                .find(|order| order.is_ne())
+                .unwrap_or(Ordering::Equal)
+        })
+    }
+}
+
+/// A row's value of one `ORDER BY` column, in 16 bytes. Like Postgres'
+/// `Datum`, values of fixed size are kept and others are read from the row.
+#[derive(Debug)]
+enum SortKey {
+    Null,
+    /// Integers, booleans, oids and timestamps.
+    Int(i64),
+    /// Floats, with Postgres' order: NaN after all numbers.
+    Double(Double),
+    /// Ordered by the row's bytes of the column.
+    Bytes,
+    /// Distance to the query's vector, `None` when the value isn't a vector.
+    Distance(Option<f32>),
+    /// No compact form, or it couldn't be decoded: decoded on each comparison.
+    Decode,
 }
 
 /// The first `count` rows in `order`, found without sorting the others.
@@ -344,7 +457,7 @@ fn first_rows<E>(
     decoder: &Decoder,
 ) -> Result<VecDeque<DataRow>, E> {
     let full = count.saturating_mul(2);
-    let keep = |kept: &mut Vec<DataRow>| {
+    let keep = |kept: &mut Vec<(SortKey, DataRow)>| {
         if kept.len() > count {
             kept.select_nth_unstable_by(count, |a, b| order.cmp(a, b, decoder));
             kept.truncate(count);
@@ -352,14 +465,15 @@ fn first_rows<E>(
     };
     let mut kept = Vec::with_capacity(rows.size_hint().0.min(full));
     for row in rows {
-        kept.push(row?);
+        let row = row?;
+        kept.push((order.first_key(&row, decoder), row));
         if kept.len() >= full {
             keep(&mut kept);
         }
     }
     keep(&mut kept);
 
-    Ok(kept.into())
+    Ok(kept.into_iter().map(|(_, row)| row).collect())
 }
 
 #[cfg(test)]
@@ -421,6 +535,223 @@ mod test {
             sorted.push(dr.get::<i64>(0, Format::Text));
         }
         sorted
+    }
+
+    fn sorted(
+        buf: &mut Buffer,
+        columns: &[OrderBy],
+        decoder: &Decoder,
+    ) -> Vec<(Option<i64>, Option<String>, i64)> {
+        buf.sort(columns, decoder);
+        buf.buffer
+            .iter()
+            .map(|row| {
+                let value = |index: usize| row.get_raw(index).filter(|data| !data.is_null);
+                (
+                    value(0).and_then(|_| row.get::<i64>(0, Format::Text)),
+                    value(1).and_then(|_| row.get::<String>(1, Format::Text)),
+                    row.get::<i64>(2, Format::Text).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sort_breaks_first_key_ties_with_later_columns() {
+        let decoder = Decoder::from(RowDescription::new(&[
+            Field::bigint("grp"),
+            Field::text("name"),
+            Field::bigint("id"),
+        ]));
+        let mut buf = Buffer::default();
+        for (id, (grp, name)) in [
+            (Some(2), Some("b")),
+            (None, Some("a")),
+            (Some(1), Some("a")),
+            (Some(2), None),
+            (Some(1), Some("c")),
+            (Some(2), Some("b")),
+            (None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut row = DataRow::new();
+            match grp {
+                Some(grp) => row.add(grp as i64),
+                None => row.insert(0, "", true),
+            };
+            match name {
+                Some(name) => row.add(name),
+                None => row.insert(1, "", true),
+            };
+            row.add(id as i64);
+            buf.add(row.message()).unwrap();
+        }
+
+        // grp ASC (NULLs last), then name DESC (NULLs first). Equal rows keep
+        // their order: ids 0 and 5.
+        let order = sorted(
+            &mut buf.clone(),
+            &[
+                OrderBy::Asc(1, Nulls::Default),
+                OrderBy::Desc(2, Nulls::Default),
+            ],
+            &decoder,
+        );
+        let name = |name: &str| Some(name.to_owned());
+        assert_eq!(
+            order,
+            [
+                (Some(1), name("c"), 4),
+                (Some(1), name("a"), 2),
+                (Some(2), None, 3),
+                (Some(2), name("b"), 0),
+                (Some(2), name("b"), 5),
+                (None, None, 6),
+                (None, name("a"), 1),
+            ]
+        );
+
+        // The kept rows are the same as the first ones of the full sort.
+        let rows = buf.buffer.clone().into_iter().map(Ok::<_, ()>);
+        let columns = [
+            OrderBy::Desc(1, Nulls::Last),
+            OrderBy::Asc(2, Nulls::Default),
+        ];
+        let first = first_rows(rows, 3, &RowOrder::new(&columns, &decoder), &decoder).unwrap();
+        let mut first = Buffer {
+            buffer: first,
+            ..Default::default()
+        };
+        assert_eq!(
+            sorted(&mut first, &columns, &decoder),
+            sorted(&mut buf.clone(), &columns, &decoder)[..3]
+        );
+    }
+
+    #[test]
+    fn sort_keys_order_like_decoded_values() {
+        let typed = |oid: i32| Field {
+            type_oid: oid,
+            ..Field::text("value")
+        };
+        // Each type's values, out of order, with a NULL and ties.
+        let cases: [(Field, &[&str]); 11] = [
+            (
+                Field::bigint("value"),
+                &["3", "-9223372036854775808", "", "3", "42"],
+            ),
+            (typed(23), &["7", "-2147483648", "", "0"]),
+            (typed(21), &["5", "-32768", "", "1"]),
+            (typed(26), &["4294967295", "0", "", "12"]),
+            (Field::bool("value"), &["t", "f", "", "t"]),
+            (
+                typed(700),
+                &["1.5", "NaN", "", "-Infinity", "Infinity", "-0.5"],
+            ),
+            (
+                Field::double("value"),
+                &["NaN", "1e308", "", "-1e-308", "0"],
+            ),
+            (
+                Field::timestamp("value"),
+                &[
+                    "infinity",
+                    "2024-01-02 03:04:05.6",
+                    "",
+                    "-infinity",
+                    "1999-12-31 23:59:59",
+                ],
+            ),
+            (
+                typed(1184),
+                &[
+                    "2024-01-02 03:04:05+02",
+                    "",
+                    "2024-01-02 03:04:05.000001+00",
+                ],
+            ),
+            (Field::text("value"), &["b", "ab", "", "a", "é", "B"]),
+            (Field::numeric("value"), &["10", "9.99", "", "-1", "1e3"]),
+        ];
+        for (field, values) in cases {
+            let decoder = Decoder::from(RowDescription::new(&[field.clone(), Field::bigint("id")]));
+            let rows: VecDeque<DataRow> = values
+                .iter()
+                .enumerate()
+                .map(|(id, value)| {
+                    let mut row = DataRow::new();
+                    // "" stands for NULL.
+                    row.insert(0, *value, value.is_empty()).add(id as i64);
+                    row
+                })
+                .collect();
+            // Every value has its compact key, except types without one.
+            let order = RowOrder::new(&[OrderBy::Asc(1, Nulls::Default)], &decoder);
+            for row in &rows {
+                let key = order.first_key(row, &decoder);
+                if matches!(key, SortKey::Null) {
+                    continue;
+                }
+                let compact = !matches!(key, SortKey::Decode);
+                assert_eq!(
+                    compact,
+                    field.type_oid != 1700,
+                    "{} {key:?}",
+                    field.type_oid
+                );
+            }
+            for column in [
+                OrderBy::Asc(1, Nulls::Default),
+                OrderBy::Desc(1, Nulls::Default),
+                OrderBy::Asc(1, Nulls::First),
+                OrderBy::Desc(1, Nulls::Last),
+            ] {
+                let mut expected = rows.clone();
+                expected
+                    .make_contiguous()
+                    .sort_by(|a, b| RowOrder::cmp_decoded(&column, a, b, &decoder));
+                let mut buffer = Buffer {
+                    buffer: rows.clone(),
+                    ..Default::default()
+                };
+                buffer.sort(std::slice::from_ref(&column), &decoder);
+                assert_eq!(buffer.buffer, expected, "{} {column:?}", field.type_oid);
+            }
+        }
+    }
+
+    #[test]
+    fn sort_by_vector_distance() {
+        let embedding = Field {
+            type_oid: 16_385, // pgvector's oid differs per database.
+            ..Field::text("embedding")
+        };
+        let decoder = Decoder::from(RowDescription::new(&[
+            Field::bigint("grp"),
+            embedding,
+            Field::bigint("id"),
+        ]));
+        let mut buf = Buffer::default();
+        for (id, embedding) in ["[5,5]", "[1,1]", "[2,2]", "[0,0.5]"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut row = DataRow::new();
+            row.add(0_i64).add(embedding).add(id as i64);
+            buf.add(row.message()).unwrap();
+        }
+
+        let query = Vector::from(&[1.0, 1.0][..]);
+        buf.sort(&[OrderBy::AscVectorL2(2, query)], &decoder);
+        let ids = buf
+            .buffer
+            .iter()
+            .map(|row| row.get::<i64>(2, Format::Text).unwrap())
+            .collect::<Vec<_>>();
+        // Distances to [1,1]: 5.66, 0, 1.41 and 1.12.
+        assert_eq!(ids, [1, 3, 2, 0]);
     }
 
     #[test]
