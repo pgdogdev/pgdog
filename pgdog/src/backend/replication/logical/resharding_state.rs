@@ -471,7 +471,6 @@ impl ReshardingState {
                         number,
                     );
                     slot.verify_exists().await?;
-                    slot.set_existing(true);
                     Ok::<_, Error>((number, slot))
                 }),
         )
@@ -1658,7 +1657,6 @@ mod test {
         let resumed = keyed_state(&source, name, false);
         resume(&resumed, REPLICATE, 2).await.unwrap();
         for number in 0..source.shards().len() {
-            assert!(resumed.slot(number).unwrap().existing());
             assert_eq!(
                 resumed.origins(number).unwrap().len(),
                 source.shards().len()

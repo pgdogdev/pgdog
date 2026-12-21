@@ -147,10 +147,6 @@ impl ReplicationSlot<Permanent> {
         })
     }
 
-    pub(crate) async fn create(&self) -> Result<(), Error> {
-        self.create_permanent().await
-    }
-
     /// Refresh the tracked LSN from the confirmed flush LSN on the backend.
     pub(crate) async fn reload(&self) -> Result<(), Error> {
         let mut server = self.connect().await?;
@@ -182,14 +178,14 @@ impl ReplicationSlot<Permanent> {
             Err(Error::MissingReplicationSlot(_)) => false,
             Err(err) => return Err(err),
         };
-        self.set_existing(found);
+        self.existing.store(found, Ordering::Release);
         if !found {
-            self.create_permanent().await?;
+            self.create().await?;
         }
         Ok(())
     }
 
-    async fn create_permanent(&self) -> Result<(), Error> {
+    pub(crate) async fn create(&self) -> Result<(), Error> {
         let _permit = self.acquire()?;
         let mut server = self.connect_for_creation().await?;
 
@@ -385,6 +381,8 @@ pub(crate) struct ReplicationSlotInner {
     publication: String,
     available: Arc<Semaphore>,
     temporary: bool,
+    // TODO: the flag is only used for non-resumable runs when we
+    // cleanup the slots. Remove if all the runs are resumable
     existing: AtomicBool,
     remove_on_drop: AtomicBool,
     status: Mutex<SlotStatus>,
@@ -431,14 +429,9 @@ impl ReplicationSlotInner {
         self.remove_on_drop.store(false, Ordering::Release);
     }
 
-    /// Whether cleanup must keep the slot: the run neither created nor
-    /// claimed it.
+    /// Whether cleanup must keep the slot: it existed before this run.
     pub(crate) fn existing(&self) -> bool {
         self.existing.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_existing(&self, existing: bool) {
-        self.existing.store(existing, Ordering::Release);
     }
 
     fn status_key(&self) -> String {
@@ -453,7 +446,6 @@ impl ReplicationSlotInner {
             name: self.name.clone(),
             lsn: status.lsn,
             temporary: self.temporary,
-            existing: self.existing(),
             lag: status.lag,
             address: pgdog_stats::Address {
                 host: self.address.host.to_string(),
@@ -884,7 +876,6 @@ mod test {
                 .expect("an open slot is reported");
             assert_eq!(reported.lsn, stream.lsn());
             assert!(!reported.temporary);
-            assert!(!reported.existing);
 
             drop(stream);
             slot.drop_slot().await.unwrap();

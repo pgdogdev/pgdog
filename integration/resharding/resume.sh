@@ -44,14 +44,37 @@ run_started() {
     stage=$(resharding_stage) && [ -n "${stage}" ] && [ "${stage}" != initializing ]
 }
 
+pause_initializing() {
+    echo "=== $1 at stage initializing ==="
+    assert_eq "$(resharding_stage)" initializing "stage before $1"
+    pause "$1"
+    assert_eq "$(resharding_stage)" initializing "stage after $1"
+    resume
+}
+
+destination_latency() {
+    local shard
+    for shard in 0 1; do
+        if [ "$1" = on ]; then
+            "${TOXI_CLI}" toxic add --toxicName hold --type latency --attribute latency=300 "destination_${shard}" > /dev/null
+        else
+            "${TOXI_CLI}" toxic remove --toxicName hold "destination_${shard}" > /dev/null
+        fi
+    done
+}
+
 slow_destinations 3000
 initialize_resharding
 create_bulk_table copy_bulk
 
+destination_latency on
 admin_fails_with "${RESUME}" "${NO_RESHARDING}"
 TASK_ID=$(psql admin -tAc "COPY_DATA source destination pgdog ${SLOT} WITH (cleanup_on_cancel false)" | cut -d'|' -f1)
 wait_for_value "reshard|running|${SLOT}" resharding
 admin_fails_with "${RESUME}" "${RESHARDING_LOCKED}"
+pause_initializing stop_task
+pause_initializing sigkill
+destination_latency off
 wait_until 120 run_started
 
 for entry in "${STOPS[@]}"; do

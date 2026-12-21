@@ -232,7 +232,6 @@ pub(crate) async fn existing_slots(
             ReplicationSlot::new_permanent(publication, &addr, Some(slot_name.to_owned()), number);
         match slot.verify_exists().await {
             Ok(()) | Err(Error::ReplicationSlotWalLost(_)) => {
-                slot.set_existing(true);
                 slots.insert(number, slot);
             }
             Err(Error::MissingReplicationSlot(_)) => (),

@@ -396,7 +396,7 @@ Abort and resume search shard 0 of the destination. A cutover deletes the row, s
 
 - Sharding changes during a pause are detected through the config snapshot. DDL changes are not detected.
 - A run with the default `cleanup_on_cancel true` that crashed keeps its row, slots and origins, and it can resume. A run with `cleanup_on_cancel true` that stopped normally deleted its row and cannot resume.
-- A stop in post-data schema sync can leave an INVALID index after a crashed concurrent index build. A resume runs post-data again and does not detect it. Stage 4 fixes this.
+- A stop in post-data schema sync can leave an INVALID index after a crashed concurrent index build. A resume runs post-data again: it drops and builds again only the INVALID indexes of normal tables and partitions, and keeps every valid index. The index of a partitioned parent is never dropped. The rerun attaches its missing children, and the index then becomes valid.
 - If the state connection loses the lock while pgdog still runs, and another instance takes the lock, both can act on the same copy transactions.
 - A prepared copy transaction holds its locks on the destination until the next retry of its part, the resume, the abort or the run end. While pgdog runs, no background task finishes it.
 - Slot creation on a source can wait for a prepared copy transaction when the source and the destination are on one Postgres server.
