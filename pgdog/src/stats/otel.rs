@@ -306,7 +306,7 @@ fn data_point_attributes(labels: &[Label], common_attrs: &[KeyValue]) -> Vec<Key
         .collect()
 }
 
-/// Build an OTLP histogram data point. In delta mode, the first sighting or a reset sends nothing.
+/// Build an OTLP histogram data point. In delta mode, a reset sends nothing.
 fn histogram_data_point(
     metric_name: &str,
     measurement: &Measurement,
@@ -321,24 +321,28 @@ fn histogram_data_point(
         count: histogram.count,
     };
 
-    let (values, start_time_unix_nano) = match temporality {
+    let (state, start_time_unix_nano) = match temporality {
         OtelTemporality::Cumulative => (current, Some(COUNTERS_START_TIME.clone())),
         OtelTemporality::Delta => {
             let key = CounterKey {
                 metric: metric_name.to_owned(),
                 labels: measurement.labels.clone(),
             };
-            let previous = PREV_HISTOGRAMS.lock().insert(key, current.clone())?;
-            (current.since(&previous)?, None)
+            // Like counters, a new series sends its full running total.
+            let state = match PREV_HISTOGRAMS.lock().insert(key, current.clone()) {
+                Some(previous) => current.since(&previous)?,
+                None => current,
+            };
+            (state, None)
         }
     };
 
     Some(HistogramDataPoint {
         start_time_unix_nano,
         time_unix_nano: now.to_owned(),
-        count: values.count,
-        sum: values.sum,
-        bucket_counts: values.buckets,
+        count: state.count,
+        sum: state.sum,
+        bucket_counts: state.buckets,
         explicit_bounds: Arc::clone(&histogram.bounds),
         attributes: data_point_attributes(&measurement.labels, common_attrs),
     })
@@ -861,7 +865,7 @@ mod test {
     }
 
     #[test]
-    fn delta_histogram_first_export_is_skipped() {
+    fn delta_histogram_first_export_sends_running_total() {
         let _test_lock = TEST_LOCK.lock();
 
         use crate::config::{self, ConfigAndUsers};
@@ -874,7 +878,14 @@ mod test {
             first_histogram_as_json(&request),
             json!({
                 "aggregationTemporality": 1,
-                "dataPoints": [],
+                "dataPoints": [{
+                    "timeUnixNano": "20",
+                    "count": "3",
+                    "sum": 0.5,
+                    "bucketCounts": ["1", "1", "1"],
+                    "explicitBounds": [0.001, 0.01],
+                    "attributes": histogram_attributes(),
+                }],
             })
         );
     }
