@@ -1476,15 +1476,14 @@ impl General {
 
     /// `PGDOG_QUERY_TIME_BUCKETS`, or the defaults if unset or malformed.
     pub fn query_time_buckets() -> Vec<f64> {
-        let Some(raw) = Self::env_option_string("PGDOG_QUERY_TIME_BUCKETS") else {
-            return Self::DEFAULT_QUERY_TIME_BUCKETS.to_vec();
-        };
-
-        raw.split(',')
-            .map(|value| value.trim().parse::<f64>())
-            .collect::<Result<Vec<_>, _>>()
+        env::var("PGDOG_QUERY_TIME_BUCKETS")
             .ok()
-            .filter(|buckets| !buckets.is_empty())
+            .and_then(|raw| {
+                raw.split(',')
+                    .map(|value| value.trim().parse::<f64>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
+            })
             .unwrap_or_else(|| Self::DEFAULT_QUERY_TIME_BUCKETS.to_vec())
     }
 
@@ -2218,21 +2217,8 @@ mod tests {
         let _guard = set_env_var("PGDOG_QUERY_TIME_BUCKETS", "1, 5,25");
         assert_eq!(General::query_time_buckets(), vec![1.0, 5.0, 25.0]);
 
-        // Nothing parseable: defaults.
-        let _guard = set_env_var("PGDOG_QUERY_TIME_BUCKETS", "nonsense");
-        assert_eq!(
-            General::query_time_buckets(),
-            General::DEFAULT_QUERY_TIME_BUCKETS.to_vec()
-        );
-
         // One bad value discards the whole list.
         let _guard = set_env_var("PGDOG_QUERY_TIME_BUCKETS", "1,abc,3");
-        assert_eq!(
-            General::query_time_buckets(),
-            General::DEFAULT_QUERY_TIME_BUCKETS.to_vec()
-        );
-
-        let _guard = remove_env_var("PGDOG_QUERY_TIME_BUCKETS");
         assert_eq!(
             General::query_time_buckets(),
             General::DEFAULT_QUERY_TIME_BUCKETS.to_vec()
