@@ -14,6 +14,7 @@ jobs:
     permissions:
       contents: write
     env:
+      TARGET: ${{ matrix.target }}
       # release event supplies the tag; manual runs use the typed input
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     strategy:
@@ -31,32 +32,17 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      # Mirrors docker/Dockerfile.base-builder: cmake + clang for aws-lc-sys,
-      # libssl-dev for openssl-sys, mold is the linker pinned in .cargo/config.toml.
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential cmake clang pkg-config libssl-dev mold
+        run: bash .github/scripts/release/install-linux-deps.sh
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }} -p pgdog
-
-      - name: Package tarball
-        run: |
-          BIN=pgdog
-          DIR="${BIN}-${TAG}-${{ matrix.target }}"
-          mkdir "$DIR"
-          cp "target/${{ matrix.target }}/release/${BIN}" "$DIR/"
-          cp README.md LICENSE "$DIR/" 2>/dev/null || true
-          tar czf "${DIR}.tar.gz" "$DIR"
-          shasum -a 256 "${DIR}.tar.gz" > "${DIR}.tar.gz.sha256"
+      - name: Build and package PgDog
+        run: bash .github/scripts/release/build-binary.sh pgdog
 
       - name: Install cargo-deb
         if: matrix.deb
@@ -66,17 +52,9 @@ jobs:
 
       - name: Build .deb
         if: matrix.deb
-        run: |
-          cargo deb -p pgdog --target ${{ matrix.target }} --no-build --output .
-          for f in *.deb; do
-            shasum -a 256 "$f" > "$f.sha256"
-          done
+        run: bash .github/scripts/release/package-deb.sh pgdog
 
       - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}
-        # nullglob: the macOS leg produces no .deb, so let those globs vanish
-        run: |
-          shopt -s nullglob
-          gh release upload "$TAG" \
-            *.tar.gz *.tar.gz.sha256 *.deb *.deb.sha256 --clobber
+        run: gh release upload "$TAG" dist/* --clobber

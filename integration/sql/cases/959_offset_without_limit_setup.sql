@@ -1,0 +1,14 @@
+DROP TABLE IF EXISTS sql_regression_samples;
+CREATE TABLE sql_regression_samples (id BIGINT PRIMARY KEY, value INTEGER);
+INSERT INTO sql_regression_samples VALUES (1, 1);
+INSERT INTO sql_regression_samples VALUES (2, 1);
+INSERT INTO sql_regression_samples VALUES (3, 2);
+INSERT INTO sql_regression_samples VALUES (4, 2);
+INSERT INTO sql_regression_samples VALUES (5, 3);
+INSERT INTO sql_regression_samples VALUES (6, 3);
+INSERT INTO sql_regression_samples VALUES (101, 1);
+INSERT INTO sql_regression_samples VALUES (102, 1);
+INSERT INTO sql_regression_samples VALUES (103, 2);
+INSERT INTO sql_regression_samples VALUES (104, 2);
+INSERT INTO sql_regression_samples VALUES (105, 3);
+INSERT INTO sql_regression_samples VALUES (106, 3);

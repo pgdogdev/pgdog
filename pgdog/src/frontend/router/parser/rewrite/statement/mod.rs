@@ -10,7 +10,10 @@ use pg_raw_parse::{Node, NodeMut, make, nodes, transform, walk};
 
 pub(crate) mod aggregate;
 pub(crate) mod auto_id;
+pub(crate) mod distinct_on;
 pub(crate) mod error;
+pub(crate) mod group_by;
+mod having;
 pub(crate) mod insert;
 pub(crate) mod insert_split_plan;
 pub(crate) mod nextval;
@@ -20,11 +23,11 @@ pub(crate) mod order_by;
 pub(crate) mod plan;
 pub(crate) mod projection;
 pub(crate) mod simple_prepared;
+pub(crate) mod subquery;
 pub(crate) mod unique_id;
 pub(crate) mod update;
 
 pub(crate) use error::Error;
-pub(crate) use insert::InsertSplit;
 use pgdog_config::RewriteMode;
 //use pgdog_config::RewriteMode;
 pub(crate) use insert_split_plan::InsertSplitRewriteResult;
@@ -81,6 +84,8 @@ pub(crate) struct StatementRewrite<'a> {
     timezone: Option<&'a ParameterValue>,
     /// Statement, and transaction DateTime<Utc> relevant to the current Query (if not being cached)
     query_timestamps: QueryTimestamps,
+    /// `ClientRequest::aliases_of_fetched_rows`
+    aliases_of_fetched_rows: &'a [String],
 }
 
 impl<'a> StatementRewrite<'a> {
@@ -100,7 +105,16 @@ impl<'a> StatementRewrite<'a> {
             search_path: ctx.search_path,
             timezone: ctx.timezone,
             query_timestamps: ctx.query_timestamps,
+            aliases_of_fetched_rows: &[],
         }
+    }
+
+    pub(crate) fn with_aliases_of_fetched_rows(
+        mut self,
+        aliases_of_fetched_rows: &'a [String],
+    ) -> Self {
+        self.aliases_of_fetched_rows = aliases_of_fetched_rows;
+        self
     }
 
     /// Maybe rewrite the statement and produce a rewrite plan
@@ -138,16 +152,23 @@ impl<'a> StatementRewrite<'a> {
         }
         plan.bind_params = BindParams::Original { param_count };
 
+        // INVARIANT: This is done **BEFORE** inject_auto_id to allow inject_auto_id to know if we're going to be
+        // re-writing a subquery. If we are, then special behavior is done in inject_auto_id.
+        // If this is moved to be after inject_auto_id, it will break.
+        if config().config.rewrite.subqueries == RewriteMode::Rewrite {
+            plan.subqueries = self.plan_subquery(stmt.stmt())?;
+        }
+
         // Inject pgdog.unique_id() for missing BIGINT primary keys.
         // This must run BEFORE the unique_id rewriter so the injected
         // function calls get processed.
         match stmt.stmt_mut() {
             NodeMut::InsertStmt(insert) => {
-                self.inject_auto_id(insert, mem)?;
+                self.inject_auto_id(insert, mem, &mut plan)?;
             }
             NodeMut::PrepareStmt(mut prepare) => {
                 if let NodeMut::InsertStmt(insert) = prepare.query_mut() {
-                    self.inject_auto_id(insert, mem)?;
+                    self.inject_auto_id(insert, mem, &mut plan)?;
                 }
             }
             _ => {}
@@ -195,13 +216,19 @@ impl<'a> StatementRewrite<'a> {
 
         if nd_function_rewrite {
             match stmt.stmt_mut() {
-                NodeMut::InsertStmt(_) | NodeMut::SelectStmt(_) | NodeMut::UpdateStmt(_) => {
+                NodeMut::InsertStmt(_)
+                | NodeMut::SelectStmt(_)
+                | NodeMut::UpdateStmt(_)
+                | NodeMut::DeleteStmt(_) => {
                     self.rewrite_nd_functions(stmt.stmt_mut(), mem, &mut plan.bind_params)?;
                 }
                 NodeMut::PrepareStmt(mut prepare) => {
                     if matches!(
                         prepare.query_mut(),
-                        NodeMut::InsertStmt(_) | NodeMut::SelectStmt(_) | NodeMut::UpdateStmt(_)
+                        NodeMut::InsertStmt(_)
+                            | NodeMut::SelectStmt(_)
+                            | NodeMut::UpdateStmt(_)
+                            | NodeMut::DeleteStmt(_)
                     ) {
                         self.rewrite_nd_functions(prepare.query_mut(), mem, &mut plan.bind_params)?;
                     }

@@ -213,7 +213,7 @@ mod tests {
                 exposure,
                 ..Default::default()
             },
-            stats.clone(),
+            Arc::clone(&stats),
         );
         (handler, stats, rx)
     }
@@ -444,7 +444,7 @@ mod tests {
                 exposure: 1.0,
                 ..Default::default()
             },
-            stats.clone(),
+            Arc::clone(&stats),
         );
 
         // Fill the channel
@@ -486,7 +486,7 @@ mod tests {
                 level,
                 ..Default::default()
             },
-            stats.clone(),
+            Arc::clone(&stats),
         );
         (handler, stats, rx)
     }

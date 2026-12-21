@@ -13,7 +13,7 @@ impl QueryParser {
     ) -> Result<Command, Error> {
         let command = Self::shard_ddl(
             node,
-            &context.sharding_schema,
+            context.sharding_schema,
             &mut context.shards_calculator,
         )?;
 
@@ -29,10 +29,12 @@ impl QueryParser {
         let mut shard = Shard::All;
         let mut schema_changed = false;
         let mut temp_table = None;
+        let mut table_change = TableChange::None;
 
         match node {
             Node::CreateStmt(stmt) => {
                 schema_changed = true;
+                table_change = TableChange::Created;
                 shard = Self::shard_ddl_table(stmt.relation(), schema)?.unwrap_or(Shard::All);
                 if let Some(rv) = stmt.relation()
                     && rv.relpersistence == b't' as c_char
@@ -49,11 +51,34 @@ impl QueryParser {
 
             Node::CreateSeqStmt(stmt) => {
                 shard = Self::shard_ddl_table(stmt.sequence(), schema)?.unwrap_or(Shard::All);
+                if let Some(rv) = stmt.sequence()
+                    && rv.relpersistence == b't' as c_char
+                {
+                    temp_table = Some(TempTableChange::Create {
+                        name: rv
+                            .relname()
+                            .expect("CREATE SEQUENCE always has a name")
+                            .to_owned(),
+                        drop_on_commit: false,
+                    });
+                }
             }
 
             Node::DropStmt(stmt) => match stmt.remove_type {
-                ObjectType::OBJECT_TABLE
-                | ObjectType::OBJECT_INDEX
+                ObjectType::OBJECT_TABLE => {
+                    table_change =
+                        TableChange::Dropped(stmt.objects().len().try_into().unwrap_or(u32::MAX));
+                    let table = Table::try_from(stmt.objects()).ok();
+                    if let Some(table) = table {
+                        temp_table = Some(TempTableChange::Drop(table.name.to_owned()));
+                        if let Some(schema) = schema.schemas.get(table.schema()) {
+                            shard = schema.shard().into();
+                        }
+                    }
+                    schema_changed = true;
+                }
+
+                ObjectType::OBJECT_INDEX
                 | ObjectType::OBJECT_VIEW
                 | ObjectType::OBJECT_SEQUENCE => {
                     let table = Table::try_from(stmt.objects()).ok();
@@ -94,6 +119,7 @@ impl QueryParser {
 
             Node::CreateTableAsStmt(stmt) => {
                 schema_changed = true;
+                table_change = TableChange::Created;
                 if let Some(into) = stmt.into() {
                     shard = Self::shard_ddl_table(into.rel(), schema)?.unwrap_or(Shard::All);
                 }
@@ -226,6 +252,7 @@ impl QueryParser {
             Route::write(calculator.shard())
                 .with_schema_changed(schema_changed)
                 .with_temp_table_change(temp_table)
+                .with_table_change(table_change)
                 .ddl(),
         ))
     }
@@ -249,6 +276,7 @@ impl QueryParser {
 mod test {
     use super::*;
     use crate::backend::replication::ShardedSchemas;
+    use crate::frontend::client::query_engine::TempTableChange;
     use pgdog_config::ShardedSchema;
 
     fn test_schema() -> ShardingSchema {
@@ -296,6 +324,7 @@ mod test {
         let command = parse_stmt("CREATE TABLE test (id BIGINT)");
         assert_eq!(command.route().shard(), &Shard::All);
         assert!(command.route().is_schema_changed());
+        assert_eq!(command.route().table_change(), TableChange::Created);
     }
 
     #[test]
@@ -310,6 +339,29 @@ mod test {
         let command = parse_stmt("CREATE SEQUENCE public.test_seq");
         assert_eq!(command.route().shard(), &Shard::All);
         assert!(!command.route().is_schema_changed());
+        assert!(command.route().temp_table_change.is_none());
+    }
+
+    #[test]
+    fn test_create_temp_sequence_pins_backend() {
+        let command = parse_stmt("CREATE TEMP SEQUENCE test_seq");
+        assert!(matches!(
+            command.route().temp_table_change.as_deref(),
+            Some(TempTableChange::Create {
+                name,
+                drop_on_commit: false,
+            }) if name == "test_seq"
+        ));
+
+        let command = parse_stmt("CREATE TEMPORARY SEQUENCE IF NOT EXISTS shard_1.test_seq");
+        assert_eq!(command.route().shard(), &Shard::Direct(1));
+        assert!(matches!(
+            command.route().temp_table_change.as_deref(),
+            Some(TempTableChange::Create {
+                name,
+                drop_on_commit: false,
+            }) if name == "test_seq"
+        ));
     }
 
     #[test]
@@ -317,6 +369,13 @@ mod test {
         let command = parse_stmt("DROP TABLE shard_0.test");
         assert_eq!(command.route().shard(), &Shard::Direct(0));
         assert!(command.route().is_schema_changed());
+        assert_eq!(command.route().table_change(), TableChange::Dropped(1));
+    }
+
+    #[test]
+    fn test_drop_multiple_tables_counts_each_table() {
+        let command = parse_stmt("DROP TABLE public.one, public.two");
+        assert_eq!(command.route().table_change(), TableChange::Dropped(2));
     }
 
     #[test]
@@ -331,6 +390,7 @@ mod test {
         let command = parse_stmt("DROP INDEX shard_1.test_idx");
         assert_eq!(command.route().shard(), &Shard::Direct(1));
         assert!(command.route().is_schema_changed());
+        assert_eq!(command.route().table_change(), TableChange::None);
     }
 
     #[test]
@@ -425,6 +485,7 @@ mod test {
         let command = parse_stmt("CREATE TABLE shard_1.new_table AS SELECT * FROM other");
         assert_eq!(command.route().shard(), &Shard::Direct(1));
         assert!(command.route().is_schema_changed());
+        assert_eq!(command.route().table_change(), TableChange::Created);
     }
 
     #[test]

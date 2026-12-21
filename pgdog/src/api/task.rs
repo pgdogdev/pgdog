@@ -111,7 +111,7 @@ impl TasksMap {
     fn child(&self) -> Self {
         Self {
             map: DashMap::new(),
-            counter: self.counter.clone(),
+            counter: Arc::clone(&self.counter),
         }
     }
 
@@ -167,6 +167,7 @@ pub(crate) struct TaskEntry {
     /// outside the state lock and every snapshot shares it.
     definition: Arc<TaskDefinition>,
     cancellation_token: CancellationToken,
+    subtasks_cancellation_token: CancellationToken,
     /// Set once the task asks for its cancellation token: only
     /// then can it react to cancellation, so only then we'll
     /// wait for the cancellation to finish. Read for root tasks only.
@@ -208,7 +209,7 @@ impl TaskEntry {
         let state = self.state.read();
 
         TaskState {
-            definition: self.definition.clone(),
+            definition: Arc::clone(&self.definition),
             progress: state.progress.clone(),
             status: state.status.clone(),
             started_at: self.started_at,
@@ -280,7 +281,7 @@ pub(crate) struct TaskContext<T: Task> {
 impl<T: Task> Clone for TaskContext<T> {
     fn clone(&self) -> Self {
         Self {
-            task: self.task.clone(),
+            task: Arc::clone(&self.task),
             _task: PhantomData,
         }
     }
@@ -366,6 +367,14 @@ impl<T: Task> TaskContext<T> {
         self.task.cancellation_token.clone()
     }
 
+    /// The cancellation token used as root token for children
+    /// subtasks of this task. It's child of current
+    /// [`Self::cancellation_token`] and parent token for any
+    /// subtask [`Self::cancellation_token`]
+    pub(crate) fn subtasks_cancellation_token(&self) -> CancellationToken {
+        self.task.subtasks_cancellation_token.clone()
+    }
+
     /// Run `task` as a subtask, inside the caller's own task.
     pub(crate) fn run<'a, T1: Task + 'a>(
         &self,
@@ -383,6 +392,7 @@ impl<T: Task> TaskContext<T> {
         );
         let span = info_span!(parent: &parent.tracing_span, "task", %id);
 
+        let cancellation_token = parent.subtasks_cancellation_token.child_token();
         let entry = Arc::new(TaskEntry {
             id,
             started_at: SystemTime::now(),
@@ -390,15 +400,16 @@ impl<T: Task> TaskContext<T> {
             parent_id: Some(parent_id),
             root_id: parent.root_id,
             level: parent.level + 1,
-            cancellation_token: parent.cancellation_token.child_token(),
+            subtasks_cancellation_token: cancellation_token.child_token(),
+            cancellation_token,
             cooperative: AtomicBool::new(false),
             subtasks: Arc::new(tasks.child()),
             state: RwLock::new(TaskEntryState::new()),
             tracing_span: span.clone(),
         });
-        tasks.insert(id, entry.clone());
+        tasks.insert(id, Arc::clone(&entry));
 
-        let terminal = TerminalOnDrop(entry.clone());
+        let terminal = TerminalOnDrop(Arc::clone(&entry));
 
         let ctx = TaskContext::<T1> {
             task: entry,
@@ -461,6 +472,7 @@ impl TaskStorage {
 
         let subtasks = Arc::new(tasks.child());
 
+        let cancellation_token = CancellationToken::new();
         let entry = TaskEntry {
             id,
             started_at: SystemTime::now(),
@@ -468,7 +480,8 @@ impl TaskStorage {
             parent_id: None,
             root_id: id,
             level: 0,
-            cancellation_token: CancellationToken::new(),
+            subtasks_cancellation_token: cancellation_token.child_token(),
+            cancellation_token,
             cooperative: AtomicBool::new(false),
             subtasks,
             state: RwLock::new(TaskEntryState::new()),
@@ -476,10 +489,10 @@ impl TaskStorage {
         };
 
         let entry = Arc::new(entry);
-        tasks.insert(id, entry.clone());
+        tasks.insert(id, Arc::clone(&entry));
 
         let ctx = TaskContext {
-            task: entry.clone(),
+            task: Arc::clone(&entry),
             _task: PhantomData,
         };
 
@@ -567,34 +580,45 @@ impl TaskStorage {
     }
 
     fn cancel_all(&self) {
-        info!("cancelling all current api tasks");
-
         for task in &self.tasks.map {
             task.value().cancel();
         }
     }
 
-    fn has_running_tasks(&self) -> bool {
-        let mut running = false;
+    /// Number of root tasks that did not reach a terminal state yet.
+    fn running_tasks(&self) -> usize {
+        let mut running = 0;
 
         self.try_for_each(|entry| {
-            if entry.state().is_terminal() {
-                ControlFlow::Continue(())
-            } else {
-                running = true;
-                ControlFlow::Break(())
+            if !entry.state().is_terminal() {
+                running += 1;
             }
+            ControlFlow::Break(())
         });
 
         running
     }
 
     pub(crate) async fn shutdown(&self, limit: Duration) {
+        let mut running = self.running_tasks();
+        if running == 0 {
+            return;
+        }
+
+        info!("stopping {running} running tasks");
         self.cancel_all();
 
         let deadline = Instant::now() + limit;
-        while self.has_running_tasks() && Instant::now() < deadline {
+        while running > 0 && Instant::now() < deadline {
             sleep(Duration::from_millis(50)).await;
+            running = self.running_tasks();
+        }
+
+        if running > 0 {
+            warn!(
+                "{running} tasks did not stop within {:.3}s, continuing shutdown without waiting for them",
+                limit.as_secs_f64()
+            );
         }
     }
 
@@ -670,7 +694,7 @@ mod tests {
         tasks
             .map
             .iter()
-            .map(|entry| entry.value().clone())
+            .map(|entry| Arc::clone(entry.value()))
             .collect()
     }
 
@@ -681,7 +705,10 @@ mod tests {
 
         /// Root task under `id`. Roots only, so a subtask id reports absent.
         fn task(&self, id: TaskId) -> Option<Arc<TaskEntry>> {
-            self.tasks.map.get(&id).map(|entry| entry.value().clone())
+            self.tasks
+                .map
+                .get(&id)
+                .map(|entry| Arc::clone(entry.value()))
         }
     }
 
@@ -1071,8 +1098,8 @@ mod tests {
         let state_a = Arc::new(Mutex::new("initial"));
         let state_c = Arc::new(Mutex::new("initial"));
         let c = Inner {
-            state: state_c.clone(),
-            notify: notify.clone(),
+            state: Arc::clone(&state_c),
+            notify: Arc::clone(&notify),
             child: mock_successful!(state_a, child_notify),
         };
 
@@ -1132,8 +1159,8 @@ mod tests {
         let notify = Arc::new(Notify::new());
         let state = Arc::new(Mutex::new("initial"));
         let a = Cancellable {
-            state: state.clone(),
-            notify: notify.clone(),
+            state: Arc::clone(&state),
+            notify: Arc::clone(&notify),
             wind_down: Duration::from_secs(1),
         };
 
@@ -1199,7 +1226,7 @@ mod tests {
         let notify = Arc::new(Notify::new());
         let state = Arc::new(Mutex::new("initial"));
         let a = Cancellable {
-            state: state.clone(),
+            state: Arc::clone(&state),
             notify,
             wind_down: Duration::from_secs(5),
         };
@@ -1232,8 +1259,8 @@ mod tests {
         let state_a = Arc::new(Mutex::new("initial"));
         let state_c = Arc::new(Mutex::new("initial"));
         let c = Inner {
-            state: state_c.clone(),
-            notify: notify.clone(),
+            state: Arc::clone(&state_c),
+            notify: Arc::clone(&notify),
             child: mock_successful!(state_a, notify),
         };
 
@@ -1291,8 +1318,8 @@ mod tests {
         let state_a = Arc::new(Mutex::new("initial"));
         let state_c = Arc::new(Mutex::new("initial"));
         let c = Inner {
-            state: state_c.clone(),
-            notify: notify.clone(),
+            state: Arc::clone(&state_c),
+            notify: Arc::clone(&notify),
             child: mock_failing!(state_a, notify),
         };
 
@@ -1347,8 +1374,8 @@ mod tests {
         let state_a = Arc::new(Mutex::new("initial"));
         let state_c = Arc::new(Mutex::new("initial"));
         let c = Inner {
-            state: state_c.clone(),
-            notify: notify.clone(),
+            state: Arc::clone(&state_c),
+            notify: Arc::clone(&notify),
             child: mock_panicking!(state_a, notify),
         };
 
@@ -1383,11 +1410,11 @@ mod tests {
         let storage = TaskStorage::default();
 
         let other = storage.run(Gate {
-            gate: parent_gate.clone(),
+            gate: Arc::clone(&parent_gate),
         });
         let task = storage.run(TraverseRoot {
-            sub_gate: sub_gate.clone(),
-            parent_gate: parent_gate.clone(),
+            sub_gate: Arc::clone(&sub_gate),
+            parent_gate: Arc::clone(&parent_gate),
         });
 
         let id = task.id();
@@ -1464,8 +1491,8 @@ mod tests {
 
         let storage = TaskStorage::default();
         let task = storage.run(TraverseRoot {
-            sub_gate: sub_gate.clone(),
-            parent_gate: parent_gate.clone(),
+            sub_gate: Arc::clone(&sub_gate),
+            parent_gate: Arc::clone(&parent_gate),
         });
 
         settle().await;
@@ -1507,8 +1534,8 @@ mod tests {
         let id_a = task_a.id();
 
         let root = storage.run(TraverseRoot {
-            sub_gate: sub_gate.clone(),
-            parent_gate: parent_gate.clone(),
+            sub_gate: Arc::clone(&sub_gate),
+            parent_gate: Arc::clone(&parent_gate),
         });
         let root_id = root.id();
 
@@ -1558,7 +1585,7 @@ mod tests {
 
         let task = storage.run(Cancellable {
             state: Arc::new(Mutex::new("initial")),
-            notify: notify.clone(),
+            notify: Arc::clone(&notify),
             wind_down: Duration::from_secs(60),
         });
 
@@ -1584,7 +1611,7 @@ mod tests {
 
         // `Gate` never takes the cancellation token: no grace period.
         let task = storage.run(Gate {
-            gate: notify.clone(),
+            gate: Arc::clone(&notify),
         });
 
         settle().await;
@@ -1671,7 +1698,7 @@ mod tests {
         let hang_gate = Arc::new(Notify::new());
 
         let task = storage.run(Siblings {
-            fail_gate: fail_gate.clone(),
+            fail_gate: Arc::clone(&fail_gate),
             hang_gate,
         });
         let id = task.id();
@@ -1782,6 +1809,64 @@ mod tests {
         assert_eq!(subtasks[0].state().progress, TaskProgress::Cancelled);
     }
 
+    #[derive(Debug)]
+    struct StopsSiblingsOnError;
+
+    impl Task for StopsSiblingsOnError {
+        type Status = TaskStatus;
+        type Output = ();
+        type Error = std::io::Error;
+
+        fn definition(&self) -> impl Into<TaskDefinition> {
+            "stops_siblings_on_error"
+        }
+
+        async fn run(self, ctx: TaskContext<Self>) -> Result<(), std::io::Error> {
+            let _guard = ctx.subtasks_cancellation_token().drop_guard();
+            let _sibling = tokio::spawn(ctx.run(FailsOnCancel));
+            let notify = Arc::new(Notify::new());
+            notify.notify_one();
+            ctx.run(Mock {
+                state: State::default(),
+                notify,
+                outcome: Outcome::Fail,
+            })
+            .await
+        }
+    }
+
+    #[test]
+    async fn test_stopping_subtasks_keeps_the_parent_error() {
+        let storage = TaskStorage::default();
+
+        let task = storage.run(StopsSiblingsOnError);
+        let id = task.id();
+        assert!(matches!(task.await, Err(TaskError::Failed(_))));
+
+        let root = storage.task(id).unwrap();
+        while !root
+            .subtasks()
+            .iter()
+            .all(|entry| entry.state().is_terminal())
+        {
+            yield_now().await;
+        }
+
+        assert!(matches!(root.state().progress, TaskProgress::Error { .. }));
+        let progress = root
+            .subtasks()
+            .iter()
+            .map(|entry| entry.state().progress)
+            .collect::<Vec<_>>();
+        assert_eq!(progress.len(), 2);
+        assert!(progress.contains(&TaskProgress::Cancelled));
+        assert!(
+            progress
+                .iter()
+                .any(|progress| matches!(progress, TaskProgress::Error { .. }))
+        );
+    }
+
     #[test]
     async fn test_dropped_sender_abandons_the_waiter() {
         let (sender, receiver) = oneshot::channel::<Result<(), TaskError<Infallible>>>();
@@ -1832,8 +1917,8 @@ mod tests {
 
         let storage = TaskStorage::default();
         let task = storage.run(TraverseRoot {
-            sub_gate: sub_gate.clone(),
-            parent_gate: parent_gate.clone(),
+            sub_gate: Arc::clone(&sub_gate),
+            parent_gate: Arc::clone(&parent_gate),
         });
 
         settle().await;

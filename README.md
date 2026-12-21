@@ -6,7 +6,7 @@
     </picture>
 </p>
 
-[![CI](https://github.com/levkk/pgdog/actions/workflows/ci.yml/badge.svg)](https://github.com/levkk/pgdog/actions/workflows/ci.yml)
+[![Integration](https://github.com/pgdogdev/pgdog/actions/workflows/integration.yml/badge.svg)](https://github.com/pgdogdev/pgdog/actions/workflows/integration.yml)
 
 PgDog is an open source proxy for scaling PostgreSQL. It supports connection pooling, load balancing queries and sharding entire databases. Written in Rust, PgDog is fast, secure and can manage thousands of connections on commodity hardware.
 
@@ -245,6 +245,27 @@ server_auth = "azure_workload_identity"
 ```
 
 When any user has `server_auth = "azure_workload_identity"`, the following settings must be configured as well:
+
+- `tls_verify` must **not** be `"disabled"`.
+- `passthrough_auth` must be `"disabled"`.
+
+#### GCP IAM authentication
+
+PgDog can also use Google Cloud SQL IAM for PgDog-to-PostgreSQL authentication, while keeping client-to-PgDog authentication unchanged. Tokens are fetched with [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials), e.g. GKE Workload Identity or `gcloud auth application-default login`.
+
+**Example**
+
+```toml
+[[users]]
+name = "my-sa@my-project.iam"
+database = "pgdog"
+password = "client-password"
+server_auth = "gcp_iam"
+```
+
+For a service account, `name` is its email without the `.gserviceaccount.com` suffix.
+
+When any user has `server_auth = "gcp_iam"`, the following settings must be configured as well:
 
 - `tls_verify` must **not** be `"disabled"`.
 - `passthrough_auth` must be `"disabled"`.
@@ -566,7 +587,7 @@ The re-sharding process is done in 5 steps:
 1. Create new empty cluster with the desired number of shards
 2. Configure it in `pgdog.toml` and run `schema-sync` command to copy table schemas to the new databases
 3. Run `data-sync` command to copy and re-shard table data with logical replication (tables are copied in parallel)
-4. While keeping previous command running (it streams row updates in real-time), run `schema-sync --phase post` to create secondary indexes on the new databases (much faster to do this after data is copied)
+4. Keep the previous command running. It restores indexes and constraints after copying and before streaming row updates.
 5. Cutover traffic to new cluster with `MAINTENANCE ON`, `RELOAD`, `MAINTENANCE OFF` command sequence
 
 Cutover can be done atomically with multiple PgDog containers because `RELOAD` doesn't resume traffic, `MAINTENANCE OFF` does, so the config is the same in all containers before queries are resumed. No complex synchronization tooling like etcd or Zookeeper is required.

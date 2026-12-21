@@ -15,7 +15,7 @@ pub(in crate::frontend) enum TempTableChange {
 #[derive(Debug, Default)]
 pub(super) struct TempTables {
     tables: FnvHashMap<String, TempTableState>,
-    /// Tables removed by DISCARD TEMP in the current transaction.
+    /// Tables removed by DROP or DISCARD TEMP in the current transaction.
     /// Keep them until COMMIT so ROLLBACK can restore the client-side tracker.
     discarded: Option<FnvHashMap<String, TempTableState>>,
 }
@@ -36,7 +36,15 @@ impl TempTables {
                 );
             }
             TempTableChange::Drop(table) => {
-                self.tables.remove(table);
+                if let Some(state) = self.tables.remove(table)
+                    && in_transaction
+                {
+                    // Keep it until COMMIT so ROLLBACK can restore it.
+                    self.discarded
+                        .get_or_insert_default()
+                        .entry(table.clone())
+                        .or_insert(state);
+                }
             }
         }
     }
@@ -102,6 +110,43 @@ mod tests {
         tables.update(&create("foo"), true);
 
         tables.discard(true);
+        tables.finish_transaction(true);
+
+        assert!(tables.is_empty());
+    }
+
+    #[test]
+    fn drop_rollback_restores_committed_table() {
+        let mut tables = TempTables::default();
+        tables.update(&create("foo"), false);
+
+        tables.update(&TempTableChange::Drop("foo".into()), true);
+        assert!(
+            !tables.is_empty(),
+            "keeps the pin until the transaction ends"
+        );
+        tables.finish_transaction(true);
+
+        assert!(!tables.is_empty());
+    }
+
+    #[test]
+    fn drop_commit_removes_table() {
+        let mut tables = TempTables::default();
+        tables.update(&create("foo"), false);
+
+        tables.update(&TempTableChange::Drop("foo".into()), true);
+        tables.finish_transaction(false);
+
+        assert!(tables.is_empty());
+    }
+
+    #[test]
+    fn drop_rollback_removes_uncommitted_table() {
+        let mut tables = TempTables::default();
+        tables.update(&create("foo"), true);
+
+        tables.update(&TempTableChange::Drop("foo".into()), true);
         tables.finish_transaction(true);
 
         assert!(tables.is_empty());

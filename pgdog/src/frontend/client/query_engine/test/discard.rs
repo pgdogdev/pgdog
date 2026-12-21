@@ -1,20 +1,29 @@
+use pgdog_config::QueryParserLevel;
+
 use crate::{
     backend::databases::reload_from_existing,
     config::{config, load_test, set},
     expect_message,
     net::{
-        CommandComplete, DataRow, ErrorResponse, Parameters, ParseComplete, ReadyForQuery,
-        RowDescription, parameter::ParameterValue,
+        BindComplete, CommandComplete, DataRow, ErrorResponse, NoData, Parameters, ParseComplete,
+        ReadyForQuery, RowDescription, parameter::ParameterValue,
     },
 };
 
 use super::prelude::*;
+use std::sync::Arc;
 
 /// Run a query that returns command tag.
 async fn run_simple(client: &mut TestClient, query: &str) -> ReadyForQuery {
     client.send_simple(Query::new(query)).await;
     expect_message!(client.read().await, CommandComplete);
-    expect_message!(client.read().await, ReadyForQuery)
+    let messages = client.read_until('Z').await.expect("command completed");
+    assert!(
+        messages[..messages.len() - 1]
+            .iter()
+            .all(|message| message.code() == 'S')
+    );
+    ReadyForQuery::try_from(messages.last().expect("ReadyForQuery").clone()).expect("ReadyForQuery")
 }
 
 /// Ask the server what a parameter is actually set to.
@@ -63,12 +72,15 @@ async fn test_discard_clears_prepared_statement_cache() {
     expect_message!(client.read().await, ReadyForQuery);
 
     assert_eq!(client.client().prepared_statements.num_statements(), 1);
-    let global = client.client().prepared_statements.global.clone();
+    let global = Arc::clone(&client.client().prepared_statements.global);
     assert_eq!(global.read().statements().iter().next().unwrap().1.used, 1);
 
     client.send_simple(Query::new("DISCARD ALL")).await;
 
-    expect_message!(client.read().await, CommandComplete);
+    assert_eq!(
+        expect_message!(client.read().await, CommandComplete).command(),
+        "DISCARD ALL"
+    );
     expect_message!(client.read().await, ReadyForQuery);
 
     assert_eq!(client.client().prepared_statements.num_statements(), 0);
@@ -89,13 +101,16 @@ async fn test_non_all_discard_keeps_prepared_statement_cache() {
         expect_message!(client.read().await, ParseComplete);
         expect_message!(client.read().await, ReadyForQuery);
 
-        let global = client.client().prepared_statements.global.clone();
+        let global = Arc::clone(&client.client().prepared_statements.global);
         assert_eq!(client.client().prepared_statements.num_statements(), 1);
         assert_eq!(global.read().statements().iter().next().unwrap().1.used, 1);
 
         client.send_simple(Query::new(query)).await;
 
-        expect_message!(client.read().await, CommandComplete);
+        assert_eq!(
+            expect_message!(client.read().await, CommandComplete).command(),
+            query
+        );
         expect_message!(client.read().await, ReadyForQuery);
 
         assert_eq!(
@@ -104,6 +119,39 @@ async fn test_non_all_discard_keeps_prepared_statement_cache() {
             "{query} should not clear prepared statements",
         );
         assert_eq!(global.read().statements().iter().next().unwrap().1.used, 1);
+    }
+}
+
+/// JDBC relies on these tags even when DISCARD uses the extended protocol.
+#[tokio::test]
+async fn test_discard_extended_command_tags() {
+    for (query, tag) in [
+        ("DISCARD ALL", "DISCARD ALL"),
+        ("DISCARD PLANS", "DISCARD PLANS"),
+        ("DISCARD SEQUENCES", "DISCARD SEQUENCES"),
+        ("DISCARD TEMP", "DISCARD TEMP"),
+        ("DISCARD TEMPORARY", "DISCARD TEMP"),
+    ] {
+        let mut client = TestClient::new_replicas(Parameters::default()).await;
+        client.send(Parse::new_anonymous(query)).await;
+        client.send(Bind::new_statement("")).await;
+        client.send(Describe::new_portal("")).await;
+        client.send(Execute::new()).await;
+        client.send(Sync).await;
+        client.try_process().await.expect("DISCARD should succeed");
+
+        expect_message!(client.read().await, ParseComplete);
+        expect_message!(client.read().await, BindComplete);
+        expect_message!(client.read().await, NoData);
+        assert_eq!(
+            expect_message!(client.read().await, CommandComplete).command(),
+            tag,
+            "{query} should return the PostgreSQL command tag"
+        );
+        assert_eq!(
+            expect_message!(client.read().await, ReadyForQuery).status,
+            'I'
+        );
     }
 }
 
@@ -121,7 +169,7 @@ async fn test_discard_all_restores_startup_parameters() {
     client.send_simple(Query::new("DISCARD ALL")).await;
     assert_eq!(
         expect_message!(client.read().await, CommandComplete).command(),
-        "DISCARD"
+        "DISCARD ALL"
     );
     assert_eq!(
         expect_message!(client.read().await, ReadyForQuery).status,
@@ -245,4 +293,37 @@ async fn test_discard_all_reapplies_startup_parameters_to_the_server() {
         "test_discard_startup",
         "the startup value should be re-applied to the server after the reset"
     );
+}
+
+#[tokio::test]
+async fn test_discard_all_drops_temp_tables() {
+    load_single_connection_test_pool();
+    // Temp tables are only tracked when the query parser runs.
+    super::change_config(|general| general.query_parser = QueryParserLevel::On);
+    let mut client = TestClient::new(Parameters::default()).await;
+
+    run_simple(&mut client, "CREATE TEMP TABLE t_discard_all (x int)").await;
+    run_simple(&mut client, "INSERT INTO t_discard_all VALUES (42)").await;
+    assert!(client.backend_locked());
+    let pinned_backend_pid = client.backend_pid().await;
+
+    run_simple(&mut client, "DISCARD ALL").await;
+    assert!(
+        !client.backend_locked(),
+        "DISCARD ALL should release the pin held by the temp table"
+    );
+    assert!(!client.backend_connected());
+
+    assert_eq!(
+        client.backend_pid().await,
+        pinned_backend_pid,
+        "single connection test pool should reuse the same backend"
+    );
+
+    client
+        .send_simple(Query::new("SELECT x FROM t_discard_all"))
+        .await;
+    let err = expect_message!(client.read().await, ErrorResponse);
+    assert_eq!(err.code, "42P01");
+    expect_message!(client.read().await, ReadyForQuery);
 }

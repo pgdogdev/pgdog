@@ -7,16 +7,44 @@ use derive_more::Display;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Databases, SyncState};
+use crate::{Databases, ReshardingDirection};
+
+#[derive(
+    Debug, Display, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[display(rename_all = "snake_case")]
+pub enum SyncState {
+    #[serde(alias = "PreData")]
+    PreData,
+    #[serde(alias = "PostData")]
+    PostData,
+    #[serde(alias = "Cutover")]
+    Cutover,
+    #[serde(alias = "PostDataValidation")]
+    PostDataValidation,
+    #[serde(other)]
+    Unknown,
+}
 
 /// The schema sync one schema-sync task runs, and at which stage.
-#[derive(Debug, Clone, PartialEq, Display, Serialize, Deserialize, JsonSchema)]
-#[display("schema_sync({sync_state}) {databases}")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SchemaSyncDefinition {
     pub databases: Databases,
     pub sync_state: SyncState,
     pub ignore_errors: bool,
     pub dry_run: bool,
+    #[serde(default)]
+    pub direction: ReshardingDirection,
+}
+
+impl fmt::Display for SchemaSyncDefinition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.direction == ReshardingDirection::Reverse {
+            f.write_str("reverse ")?;
+        }
+        write!(f, "schema_sync({}) {}", self.sync_state, self.databases)
+    }
 }
 
 /// One statement of a schema sync phase.
@@ -26,6 +54,7 @@ pub struct SchemaSyncStatement {
     pub sql: String,
     /// The statement tolerates an "already exists" error from Postgres.
     pub skip_if_exists: bool,
+    pub ignore_errors: bool,
 }
 
 impl SchemaSyncStatement {
@@ -33,11 +62,17 @@ impl SchemaSyncStatement {
         Self {
             sql: sql.into(),
             skip_if_exists: false,
+            ignore_errors: false,
         }
     }
 
     pub fn set_skip_if_exists(mut self) -> Self {
         self.skip_if_exists = true;
+        self
+    }
+
+    pub fn set_ignore_errors(mut self) -> Self {
+        self.ignore_errors = true;
         self
     }
 }

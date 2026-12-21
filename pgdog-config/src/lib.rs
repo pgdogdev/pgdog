@@ -1,10 +1,12 @@
 // Submodules
 pub mod auth;
 pub mod core;
+pub mod cross_shard_fetch;
 pub mod data_types;
 pub mod database;
 pub mod error;
 pub mod general;
+pub mod load_balancer;
 pub mod memory;
 pub mod networking;
 pub mod otel;
@@ -13,6 +15,7 @@ pub mod pool;
 pub mod pooling;
 pub mod prepared_statements;
 pub mod replication;
+pub mod resharding;
 pub mod rewrite;
 pub mod role_config;
 pub mod server_tls;
@@ -28,15 +31,17 @@ pub mod vault;
 
 pub use auth::{AuthType, PassthroughAuth};
 pub use core::{Config, ConfigAndUsers};
+pub use cross_shard_fetch::CrossShardFetch;
 pub use data_types::*;
 pub use database::{
     Database, EnumeratedDatabase, LoadBalancingStrategy, ReadWriteSplit, ReadWriteStrategy, Role,
 };
 pub use error::Error;
 pub use general::{General, LogFormat, QuerySizeLimitAction};
+pub use load_balancer::{LabelFallback, LoadBalancer, LsnFallback, LsnWait};
 pub use memory::*;
 pub use networking::{MultiTenant, Tcp, TlsVerifyMode};
-pub use otel::Otel;
+pub use otel::{Otel, OtelTemporality};
 pub use overrides::Overrides;
 pub use pooling::{PoolerMode, PreparedStatementsLevel};
 pub use replication::*;

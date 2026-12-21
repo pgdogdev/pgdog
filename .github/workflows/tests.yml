@@ -13,7 +13,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
     container:
-      image: ghcr.io/pgdogdev/pgdog-ci:v2
+      image: ghcr.io/pgdogdev/pgdog-ci:v7
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +34,7 @@ jobs:
           RUSTFLAGS: "--cfg tokio_unstable -C link-dead-code"
         run: |
           cargo llvm-cov clean --workspace
-          cargo llvm-cov nextest --no-report --no-fail-fast --test-threads=1 --partition count:${{ matrix.shard }} --filter-expr "package(pgdog) | package(pgdog-config) | package(pgdog-vector) | package(pgdog-stats) | package(pgdog-postgres-types)"
+          cargo llvm-cov nextest --no-report --no-fail-fast --partition count:${{ matrix.shard }}
       - name: Generate coverage report
         if: ${{ github.event_name != 'merge_group' }}
         run: cargo llvm-cov report --lcov --output-path lcov.info
@@ -53,7 +53,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     container:
-      image: ghcr.io/pgdogdev/pgdog-ci:v2
+      image: ghcr.io/pgdogdev/pgdog-ci:v7
     steps:
       - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2

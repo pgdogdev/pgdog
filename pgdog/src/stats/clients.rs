@@ -5,30 +5,29 @@ use crate::frontend::comms::comms;
 use super::{Measurement, Metric, OpenMetric};
 
 pub(crate) struct Clients {
-    total: usize,
+    measurement: Measurement,
 }
 
 impl Clients {
     pub(crate) fn load() -> Metric {
         let total = comms().clients_len();
-        Metric::new(Self { total })
+        Metric::new(Self {
+            measurement: Measurement::new(total),
+        })
     }
 }
 
 impl OpenMetric for Clients {
-    fn name(&self) -> String {
-        "clients".into()
+    fn name(&self) -> &'static str {
+        "clients"
     }
 
-    fn measurements(&self) -> Vec<Measurement> {
-        vec![Measurement {
-            labels: vec![],
-            measurement: self.total.into(),
-        }]
+    fn measurements(&self) -> &[Measurement] {
+        std::slice::from_ref(&self.measurement)
     }
 
-    fn help(&self) -> Option<String> {
-        Some("Total number of connected clients.".into())
+    fn help(&self) -> Option<&'static str> {
+        Some("Total number of connected clients.")
     }
 }
 
@@ -43,7 +42,9 @@ mod test {
 
     #[test]
     fn test_clients() {
-        let clients = Clients { total: 25 };
+        let clients = Clients {
+            measurement: Measurement::new(25usize),
+        };
         let metric = Metric::new(clients);
         let metric = metric.to_string();
         let mut lines = metric.lines();

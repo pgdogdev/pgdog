@@ -4,10 +4,22 @@ use std::num::ParseIntError;
 use derive_more::{Display, Error};
 
 use crate::util::sync::worker_pool;
-use crate::{
-    backend::replication::publisher::PublicationTable,
-    frontend::client::query_engine::two_pc::TwoPcTransaction, net::ErrorResponse,
-};
+use crate::{backend::replication::publisher::PublicationTable, net::ErrorResponse};
+
+use super::run::snapshot::ConfigMismatch;
+
+#[derive(Debug, Display, Error)]
+pub(crate) enum RecordMismatch {
+    #[display("resharding command is \"{stored}\", not \"{given}\"")]
+    Command { stored: String, given: String },
+    #[display("resharding slot is \"{stored}\", not \"{given}\"")]
+    Slot { stored: String, given: String },
+    #[display(
+        "sharding config changed since the resharding started: {}",
+        _0.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    )]
+    Config(#[error(ignore)] Vec<ConfigMismatch>),
+}
 
 /// The kind of validation failure, decoupled from which table it occurred on.
 #[derive(Debug, Display)]
@@ -84,6 +96,33 @@ pub(crate) enum Error {
         source: Box<crate::backend::Error>,
     },
 
+    #[error(
+        "Replication origin access denied for user \"{user}\" on database \"{database}\": {source}.
+    Check and update EXECUTE permissions for pg_replication_origin_* functions
+    or use a superuser/rds_superuser role.
+    "
+    )]
+    ReplicationOriginPermissionDenied {
+        user: String,
+        database: String,
+        #[source]
+        source: Box<crate::backend::Error>,
+    },
+
+    #[error(
+        "Replication origin limit reached on \"{addr}\": {source}.
+    For replication process pgdog requires on destination shard one replication origin for each source shard.
+    To fix this, increase `max_active_replication_origins` (pg 18+) or `max_replication_slots`
+    (for older pg) and restart pg, or drop unused origins
+    listed in `pg_replication_origin`.
+    "
+    )]
+    ReplicationOriginLimitExceeded {
+        addr: String,
+        #[source]
+        source: Box<crate::backend::Error>,
+    },
+
     #[error("pool: {0}")]
     Pool(#[from] crate::backend::pool::Error),
 
@@ -116,6 +155,12 @@ pub(crate) enum Error {
     #[error("replication slot \"{0}\" doesn't exist, but it should")]
     MissingReplicationSlot(String),
 
+    #[error("replication slot \"{0}\" lost its WAL and cannot be used")]
+    ReplicationSlotWalLost(String),
+
+    #[error("replication origin {0} doesn't exist, but it should")]
+    MissingReplicationOrigin(String),
+
     #[error("parse int")]
     ParseInt(#[from] ParseIntError),
 
@@ -137,10 +182,20 @@ pub(crate) enum Error {
     #[error("replication slot \"{0}\" is in use")]
     SlotInUse(String),
 
+    #[error("replication slot \"{slot}\" confirmed {confirmed}, expected at least {expected}")]
+    SlotLsnNotConfirmed {
+        slot: String,
+        expected: String,
+        confirmed: String,
+    },
+
+    #[error("replication origin {0} is in use")]
+    ReplicationOriginInUse(String),
+
     #[error("replication slots for \"{0}\" are already created")]
     SlotsAlreadyCreated(String),
 
-    #[error("replication stream stopped before shutdown was requested")]
+    #[error("replication stopped before shutdown was requested")]
     ReplicationStreamStopped,
 
     #[error("publication \"{0}\" has no tables")]
@@ -148,6 +203,9 @@ pub(crate) enum Error {
 
     #[error("shard {0} has no replication slot")]
     NoReplicationSlot(usize),
+
+    #[error("shard {0} has no replication origins")]
+    NoReplicationOrigins(usize),
 
     #[error("shard {0} has no replication table entry")]
     NoReplicationTables(usize),
@@ -181,6 +239,9 @@ pub(crate) enum Error {
 
     #[error("cutover abort timeout")]
     AbortTimeout,
+
+    #[error("replication did not apply the source WAL written before the traffic stop in time")]
+    CatchUpTimeout,
 
     #[error("task is not a replication task")]
     NotReplication,
@@ -220,12 +281,60 @@ pub(crate) enum Error {
         op: &'static str,
     },
 
-    #[error("2pc commit failed for {transaction}: {source}")]
-    TwoPcCleanupPending {
-        transaction: TwoPcTransaction,
-        #[source]
-        source: Box<Error>,
+    #[error("resharding {key} is owned by another session ({owner}); stop it with STOP_TASK first")]
+    ReshardingLocked { key: String, owner: String },
+
+    #[error("unsupported resharding state: {0}")]
+    ReshardingFormat(String),
+
+    #[error("resharding {key} is unfinished at stage {stage}; resume or abort it")]
+    ReshardingExists { key: String, stage: String },
+
+    #[error("only some replication slots \"{0}_<shard>\" exist; create all of them or none")]
+    ReshardingSlotsPartial(String),
+
+    #[error(
+        "resharding {key} stopped at stage {stage} and cannot resume; abort it with WITH (abort) and start again"
+    )]
+    ReshardingNotResumable { key: String, stage: String },
+
+    #[error("no unfinished resharding {0}")]
+    NoResharding(String),
+
+    #[error(
+        "destination shard {shard} has max_prepared_transactions = {max}; the table copy needs at least {required}"
+    )]
+    TooFewPreparedTransactions {
+        shard: usize,
+        max: i64,
+        required: usize,
     },
+
+    #[error(
+        "copied table {table} is lost on destination shards {shards:?}; abort the resharding with WITH (abort) and start again"
+    )]
+    CopiedTableLost { table: String, shards: Vec<usize> },
+
+    #[error(
+        "copied tables were renamed on the source: {}; rename them back to resume",
+        tables.join(", ")
+    )]
+    CopiedTablesRenamed { tables: Vec<String> },
+
+    #[error(
+        "replication cannot start: tables joined the publication after the copy started and have no copy: {}; resume to copy them",
+        tables.join(", ")
+    )]
+    ReplicationWithoutCopy { tables: Vec<String> },
+
+    #[error(
+        "destination tables have rows that this resharding did not copy: {}; truncate them on the destination, then resume or restart the resharding",
+        tables.join(", ")
+    )]
+    DestinationTablesNotEmpty { tables: Vec<String> },
+
+    #[error(transparent)]
+    RecordMismatch(#[from] RecordMismatch),
 }
 
 impl From<ErrorResponse> for Error {
@@ -247,18 +356,9 @@ impl From<TableValidationError> for Error {
 }
 
 impl Error {
-    /// Two-phase commit transaction that still needs manager cleanup, if any.
-    pub(crate) fn two_pc_cleanup_transaction(&self) -> Option<TwoPcTransaction> {
-        match self {
-            Self::TwoPcCleanupPending { transaction, .. } => Some(*transaction),
-            _ => None,
-        }
-    }
-
     /// Whether the table copy should be retried after this error.
     pub(crate) fn is_retryable(&self) -> bool {
         match self {
-            Self::TwoPcCleanupPending { source, .. } => source.is_retryable(),
             Self::Net(inner) => inner.is_retryable(),
             Self::Pool(inner) => inner.is_retryable(),
             Self::Backend(inner) => inner.is_retryable(),
@@ -277,6 +377,9 @@ impl Error {
             // handle was dropped). The transaction is torn down; retry from a
             // fresh connection.
             Self::PipelineClosed => true,
+            // Another session still holds the origin, e.g. a backend from
+            // before a reconnect that has not exited yet.
+            Self::ReplicationOriginInUse(_) => true,
             _ => false,
         }
     }

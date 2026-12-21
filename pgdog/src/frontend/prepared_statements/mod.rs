@@ -64,7 +64,7 @@ impl PreparedStatements {
 
     /// Get global prepared statements cache singleton.
     pub(crate) fn global() -> Arc<RwLock<GlobalCache>> {
-        Self::new().global.clone()
+        Arc::clone(&Self::new().global)
     }
 
     pub(crate) fn cross_shard_variant(name: &str, query: &str) -> Option<String> {

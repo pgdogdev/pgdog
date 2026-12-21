@@ -4,6 +4,7 @@ use crate::{
 };
 
 use super::prelude::*;
+use std::sync::Arc;
 
 /// Test that Close + Parse for the same name correctly updates
 /// the global prepared statement cache.
@@ -21,7 +22,7 @@ async fn test_close_parse_same_name_global_cache() {
     expect_message!(client.read().await, ParseComplete); // '1'
 
     // Verify the statement is registered correctly in the global cache
-    let global_cache = client.client().prepared_statements.global.clone();
+    let global_cache = Arc::clone(&client.client().prepared_statements.global);
     assert_eq!(global_cache.read().len(), 1);
     let binding = global_cache.write();
     let (_, cached_stmt) = binding.statements().iter().next().unwrap();

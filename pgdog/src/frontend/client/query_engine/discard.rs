@@ -1,7 +1,7 @@
+use super::fake::FakeResponse;
 use crate::frontend::{
     client::Transaction, client::TransactionType, router::parameter_hints::PGDOG_PIN,
 };
-use crate::net::{CommandComplete, Protocol, ReadyForQuery};
 
 use super::*;
 
@@ -19,7 +19,7 @@ impl QueryEngine {
 
         match target {
             DiscardTarget::All if context.in_transaction() => {
-                context.transaction = Some(Transaction::new(
+                context.transaction = Some(Transaction::started_at(
                     match context
                         .transaction
                         .map(|transaction| transaction.transaction_type())
@@ -29,6 +29,7 @@ impl QueryEngine {
                         }
                         _ => TransactionType::ErrorReadWrite,
                     },
+                    context.statement_start.time(),
                 ));
                 self.error_response(
                     context,
@@ -42,7 +43,7 @@ impl QueryEngine {
                 self.execute(context, client_request, None).await?;
                 if !context.in_error() {
                     self.temp_tables.discard(context.in_transaction());
-                    self.check_lock();
+                    self.sync_lock();
                     // execute() cleaned up before temp tracking was cleared.
                     // Try again now that the backend is unpinned.
                     self.cleanup_backend(context).await?;
@@ -54,30 +55,42 @@ impl QueryEngine {
                     self.backend
                         .execute("SELECT pg_advisory_unlock_all()")
                         .await?;
+                    // A tracked temp table pins the backend, so this client's
+                    // temp tables can only live on the connected backend.
+                    if !self.temp_tables.is_empty() {
+                        self.backend.execute("DISCARD TEMP").await?;
+                    }
                 }
+                // Not in a transaction (rejected above), so nothing to restore.
+                self.temp_tables.discard(false);
                 self.advisory_locks.clear();
                 context.prepared_statements.close_all();
                 self.backend.unlisten_all();
                 self.reset_session_params(context);
-                self.check_lock();
+                self.sync_lock();
                 self.cleanup_backend(context).await?;
             }
             DiscardTarget::Plans | DiscardTarget::Sequences | DiscardTarget::Temp => {}
         }
 
-        let bytes_sent = context
-            .stream
-            .send_many(&[
-                CommandComplete::new("DISCARD").message(),
-                ReadyForQuery::in_transaction(context.in_transaction()).message(),
-            ])
-            .await?;
-        self.stats.sent(bytes_sent);
+        let command = match target {
+            DiscardTarget::All => "DISCARD ALL",
+            DiscardTarget::Plans => "DISCARD PLANS",
+            DiscardTarget::Sequences => "DISCARD SEQUENCES",
+            DiscardTarget::Temp => "DISCARD TEMP",
+        };
+
+        self.fake_command_response(
+            context,
+            &client_request.messages,
+            &FakeResponse::command(command),
+        )
+        .await?;
         Ok(())
     }
 
     fn reset_session_params(&mut self, context: &mut QueryEngineContext<'_>) {
-        context.params.restore_startup(context.startup_params);
+        context.params.restore_startup();
         self.manual_lock = context
             .params
             .get(PGDOG_PIN)

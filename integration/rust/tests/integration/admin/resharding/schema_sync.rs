@@ -22,6 +22,7 @@ const SHOW_SCHEMA_SYNC_LAYOUT: &[(&str, &str)] = &[
     ("source", "TEXT"),
     ("destination", "TEXT"),
     ("sync_state", "TEXT"),
+    ("direction", "TEXT"),
     ("shard", "INT8"),
     ("status", "TEXT"),
     ("inner_status", "TEXT"),
@@ -37,6 +38,7 @@ struct SchemaSyncRow {
     source: String,
     destination: String,
     sync_state: String,
+    direction: Option<String>,
     shard: Option<i64>,
     status: TaskProgress,
     inner_status: String,
@@ -75,6 +77,7 @@ async fn schema_sync_rows(admin: &Pool<Postgres>) -> Vec<SchemaSyncRow> {
                 source: row.get("source"),
                 destination: row.get("destination"),
                 sync_state: row.get("sync_state"),
+                direction: row.get("direction"),
                 shard,
                 status,
                 inner_status: row.get("inner_status"),
@@ -91,6 +94,7 @@ async fn assert_schema_sync_rows(admin: &Pool<Postgres>, task_id: i64, sync_stat
         .find(|row| row.id == task_id && row.shard.is_none())
         .unwrap_or_else(|| panic!("SHOW SCHEMA_SYNC has no row for task {task_id}"));
     assert_eq!(task.sync_state, sync_state);
+    assert_eq!(task.direction.as_deref(), Some("forward"));
     assert_eq!(task.source, "pgdog");
     assert_eq!(task.destination, "pgdog_sharded");
     assert!(
@@ -116,6 +120,7 @@ async fn assert_schema_sync_rows(admin: &Pool<Postgres>, task_id: i64, sync_stat
     );
     for row in shards {
         assert_eq!(row.sync_state, sync_state);
+        assert_eq!(row.direction, None);
         assert!(
             row.inner_status.starts_with("shard "),
             "shard row {} must report its cursor, got {:?}",
@@ -126,7 +131,7 @@ async fn assert_schema_sync_rows(admin: &Pool<Postgres>, task_id: i64, sync_stat
 }
 
 async fn create_validation_schema(direct: &Pool<Postgres>) {
-    let script = format!(
+    let script = unsafe_sql!(
         "CREATE SCHEMA {TEST_SCHEMA};
 
          CREATE TABLE {TEST_SCHEMA}.{VALIDATION_PARENT} (id BIGINT PRIMARY KEY);
@@ -155,13 +160,13 @@ async fn create_validation_schema(direct: &Pool<Postgres>) {
              {TEST_SCHEMA}.{VALIDATION_UNCHECKED_CHILD};"
     );
 
-    direct.execute(script.as_str()).await.unwrap();
+    direct.execute(script).await.unwrap();
 }
 
 async fn run_schema_sync_phase(admin: &Pool<Postgres>, phase: &str) -> i64 {
     let task_id = run_task_command(
         admin,
-        &format!("SCHEMA_SYNC {phase} pgdog pgdog_sharded {TEST_PUB}"),
+        unsafe_sql!("SCHEMA_SYNC {phase} pgdog pgdog_sharded {TEST_PUB}"),
     )
     .await;
     wait_for_task_status(admin, task_id, TaskProgress::Finished).await;
@@ -224,7 +229,7 @@ async fn test_schema_sync_pre() {
 
     let task_id = run_task_command(
         &admin,
-        &format!("SCHEMA_SYNC pre pgdog pgdog_sharded {TEST_PUB}"),
+        unsafe_sql!("SCHEMA_SYNC pre pgdog pgdog_sharded {TEST_PUB}"),
     )
     .await;
 
@@ -242,35 +247,28 @@ async fn test_schema_sync_post() {
     let admin = admin_sqlx().await;
     cleanup(&admin, &direct).await;
 
-    let secondary_index = format!("{TEST_TABLE}_val_idx");
-    create_test_table(&direct).await;
-    direct
-        .execute(
-            format!("CREATE INDEX {secondary_index} ON {TEST_SCHEMA}.{TEST_TABLE} (val)").as_str(),
-        )
-        .await
-        .unwrap();
-    create_publication(&direct).await;
+    with_cleanup(&admin, &direct, async {
+        create_validation_schema(&direct).await;
+        run_schema_sync_phase(&admin, "pre").await;
 
-    let pre_task_id = run_task_command(
-        &admin,
-        &format!("SCHEMA_SYNC pre pgdog pgdog_sharded {TEST_PUB}"),
-    )
+        let task_id = run_schema_sync_phase(&admin, "post").await;
+        assert_schema_sync_rows(&admin, task_id, "post_data").await;
+
+        for database in ["shard_0", "shard_1"] {
+            let shard = connection_sqlx_direct_db(database).await;
+            let error = shard
+                .execute(unsafe_sql!(
+                    "INSERT INTO {TEST_SCHEMA}.{VALIDATION_CHILD} (id, parent_id) VALUES (1, 42)"
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("23503")
+            );
+        }
+    })
     .await;
-    wait_for_task_status(&admin, pre_task_id, TaskProgress::Finished).await;
-    wait_for_relation_on_shards(&admin, pre_task_id, TEST_TABLE).await;
-
-    let task_id = run_task_command(
-        &admin,
-        &format!("SCHEMA_SYNC post pgdog pgdog_sharded {TEST_PUB}"),
-    )
-    .await;
-
-    wait_for_task_status(&admin, task_id, TaskProgress::Finished).await;
-    wait_for_relation_on_shards(&admin, task_id, &secondary_index).await;
-    assert_schema_sync_rows(&admin, task_id, "post_data").await;
-
-    cleanup(&admin, &direct).await;
 }
 
 #[tokio::test]
@@ -308,12 +306,9 @@ async fn test_schema_sync_validation_rejects_existing_orphan() {
 
         let shard = connection_sqlx_direct_db("shard_0").await;
         shard
-            .execute(
-                format!(
-                    "INSERT INTO {TEST_SCHEMA}.{VALIDATION_CHILD} (id, parent_id) VALUES (1, 42)"
-                )
-                .as_str(),
-            )
+            .execute(unsafe_sql!(
+                "INSERT INTO {TEST_SCHEMA}.{VALIDATION_CHILD} (id, parent_id) VALUES (1, 42)"
+            ))
             .await
             .unwrap();
 
@@ -321,7 +316,7 @@ async fn test_schema_sync_validation_rejects_existing_orphan() {
 
         let task_id = run_task_command(
             &admin,
-            &format!("SCHEMA_SYNC post-data-validation pgdog pgdog_sharded {TEST_PUB}"),
+            unsafe_sql!("SCHEMA_SYNC post-data-validation pgdog pgdog_sharded {TEST_PUB}"),
         )
         .await;
         let failure = wait_for_validation_failure(&admin, task_id).await;

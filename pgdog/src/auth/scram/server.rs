@@ -9,7 +9,7 @@ use pgdog_config::users::PasswordKind;
 use scram::server::ClientFinal;
 use tracing::error;
 
-use rand::Rng;
+use rand::RngExt;
 use scram::{
     AuthenticationProvider, AuthenticationStatus, PasswordInfo, ScramServer, hash_password,
 };
@@ -521,7 +521,7 @@ mod tests {
         // Tick while the handshake runs, recording the longest time
         // the runtime went without scheduling us.
         let max_gap = Arc::new(Mutex::new(Duration::ZERO));
-        let gap = max_gap.clone();
+        let gap = Arc::clone(&max_gap);
         let ticker = tokio::spawn(async move {
             let mut last = Instant::now();
             loop {

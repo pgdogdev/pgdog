@@ -1,3 +1,5 @@
+#![allow(clippy::large_futures)]
+
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -10,11 +12,14 @@ use super::logical::Error;
 use super::logical::publisher::Table;
 use super::logical::publisher::replication_progress::ReplicationProgress;
 use super::logical::resharding_state::ReshardingState;
+use super::logical::run::ReshardingCommand;
+use super::logical::run::copy::CopyMarkers;
+use super::logical::run::replication::prepare_replication;
 use crate::{
     api::{
-        MigrationError,
-        copy_data::TableDataSyncTask,
-        replication::{ReplicationClusterStop, ReplicationClusterTask},
+        ReshardingError,
+        copy_data::{CopyDataTask, TableDataSyncTask},
+        replication::{ReplicationClusterStop, ReplicationClusterTask, ReplicationTask},
         resharding::ReshardTask,
         run_task,
         schema_sync::{SchemaSyncPhase, SchemaSyncTask},
@@ -23,26 +28,30 @@ use crate::{
     },
     backend::{
         Cluster, ConnectReason, Error as BackendError, Server, ServerOptions, databases,
-        pool::{Address, Request},
+        pool::{Address, Guard, LbRequest},
         schema::sync::SchemaSyncError,
         server::test::test_server,
     },
     config::{config, set},
-    util::sync::WorkerPool,
+    util::{sql::quote_literal, sync::WorkerPool},
 };
-use pgdog_stats::{ReplicationDirection, ReshardStatus, TaskStatus};
+use pgdog_stats::{
+    ReplicationStatus, ReshardStatus, ReshardingId, TaskDefinitionKind, TaskProgress, TaskStatus,
+};
+
+mod copy_data;
+mod replication;
+mod validation;
 
 async fn setup_replication_test(
     admin: &mut Server,
     schema: &str,
     destination: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut test_config = ConfigAndUsers::default();
+    let mut test_config = ConfigAndUsers::new_test();
     test_config.config.replication.pg_dump_path = config().config.replication.pg_dump_path.clone();
     for database in [schema, destination] {
-        admin
-            .execute_checked(format!("CREATE DATABASE {database} TEMPLATE template0"))
-            .await?;
+        reset_test_database(admin, database).await?;
         test_config.config.databases.push(Database {
             name: database.into(),
             host: "127.0.0.1".into(),
@@ -69,8 +78,7 @@ async fn setup_replication_test(
 
 fn start_replication(state: &ReshardingState) -> (TaskWaiter<(), Error>, ReplicationClusterStop) {
     let progress = ReplicationProgress::new(state.source.shards().len());
-    let (cluster, stop) =
-        ReplicationClusterTask::new(state.clone(), ReplicationDirection::Forward, progress);
+    let (cluster, stop) = ReplicationClusterTask::new(state.clone(), progress);
 
     (run_task(cluster), stop)
 }
@@ -87,7 +95,7 @@ async fn wait_for_slot(
     let target: Vec<String> = server
         .fetch_all("SELECT pg_current_wal_lsn()::text")
         .await?;
-    let target = target.first().ok_or(Error::MissingData)?;
+    let target = target.first().ok_or_else(|| Error::MissingData)?;
     let query = format!(
         "SELECT 1::bigint FROM pg_replication_slots \
          WHERE slot_name = '{slot_name}' \
@@ -110,7 +118,7 @@ async fn replicate_until_caught_up(
     state: &ReshardingState,
     slot_name: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut server = state.source.primary(0, &Request::default()).await?;
+    let mut server = state.source.primary(0, &LbRequest::default()).await?;
     let (task, stop) = start_replication(state);
 
     let caught_up = wait_for_slot(&mut server, &format!("{slot_name}_0")).await;
@@ -124,12 +132,25 @@ async fn replicate_until_caught_up(
     Ok(())
 }
 
+async fn open_copy_run(state: &ReshardingState) -> Result<(), Error> {
+    let command = ReshardingCommand::Reshard {
+        skip_schema_sync: true,
+        replicate_only: false,
+        sync_only: false,
+        auto_cutover: false,
+        tables_only: false,
+    };
+    Box::pin(state.open_run(command, pgdog_stats::TaskId::new(1))).await
+}
+
 async fn copy_table(
     source: &Cluster,
     dest: &Cluster,
     table: &Table,
     address: &Address,
 ) -> Result<Table, Box<dyn std::error::Error>> {
+    let run = ReshardingId::generate();
+    CopyMarkers::new(dest, run).await?;
     let pool = Arc::new(WorkerPool::new(
         vec![address.clone()],
         NonZeroUsize::new(1).unwrap(),
@@ -142,10 +163,190 @@ async fn copy_table(
             .dest(dest.clone())
             .format(config().config.general.resharding_copy_format)
             .source_shard(0)
+            .run(run)
             .build(),
     )
     .await?;
     Ok(table)
+}
+
+fn subtree_progress(root: TaskId) -> Vec<(String, TaskProgress)> {
+    let mut states = vec![];
+    tasks_storage().for_each(|task| {
+        if task.root_id == root {
+            let state = task.state();
+            states.push((task.id, state.definition.name.to_string(), state.progress));
+        }
+    });
+    states.sort_by_key(|(id, _, _)| *id);
+    states
+        .into_iter()
+        .map(|(_, name, progress)| (name, progress))
+        .collect()
+}
+
+fn subtree_definitions(root: TaskId) -> Vec<TaskDefinitionKind> {
+    let mut definitions = vec![];
+    tasks_storage().for_each(|task| {
+        if task.root_id == root && task.id != root {
+            definitions.push((task.id, task.state().definition.kind.clone()));
+        }
+    });
+    definitions.sort_by_key(|(id, _)| *id);
+    definitions.into_iter().map(|(_, kind)| kind).collect()
+}
+
+fn progress_of(states: &[(String, TaskProgress)], name: &str) -> Vec<TaskProgress> {
+    states
+        .iter()
+        .filter(|(task, _)| task == name)
+        .map(|(_, progress)| progress.clone())
+        .collect()
+}
+
+async fn create_tables(
+    schema: &str,
+    destination: &str,
+    main_rows: u64,
+) -> Result<(Guard, Guard), Box<dyn std::error::Error>> {
+    let source = databases::databases().schema_owner(schema)?;
+    let dest = databases::databases().schema_owner(destination)?;
+    let mut source_server = source.primary(0, &LbRequest::default()).await?;
+    source_server
+        .execute_checked(format!(
+            "CREATE SCHEMA {schema}; \
+             CREATE TABLE {schema}.main (id BIGINT PRIMARY KEY, payload TEXT); \
+             INSERT INTO {schema}.main \
+             SELECT g, (SELECT string_agg(md5(random()::text), '') FROM generate_series(1, 32)) \
+             FROM generate_series(1, {main_rows}) g; \
+             CREATE TABLE {schema}.small (id BIGINT PRIMARY KEY); \
+             INSERT INTO {schema}.small SELECT g FROM generate_series(1, 10) g; \
+             CREATE PUBLICATION {schema} FOR TABLE {schema}.main, {schema}.small"
+        ))
+        .await?;
+    let mut dest_server = dest.primary(0, &LbRequest::default()).await?;
+    dest_server
+        .execute_checked(format!(
+            "CREATE SCHEMA {schema}; \
+             CREATE TABLE {schema}.main (id BIGINT PRIMARY KEY, payload TEXT); \
+             CREATE TABLE {schema}.small (id BIGINT PRIMARY KEY)"
+        ))
+        .await?;
+    Ok((source_server, dest_server))
+}
+
+async fn reset_test_database(
+    admin: &mut Server,
+    database: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match admin
+        .execute_checked(format!("CREATE DATABASE {database} TEMPLATE template0"))
+        .await
+    {
+        Ok(_) => return Ok(()),
+        Err(BackendError::ExecutionError(error)) if error.code == "42P04" => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    admin
+        .fetch_all::<String>(format!(
+            "SELECT pg_terminate_backend(pid)::text FROM pg_stat_activity \
+             WHERE datname = '{database}' AND pid <> pg_backend_pid()"
+        ))
+        .await?;
+    rollback_test_prepared_transactions(admin, database).await?;
+    drop_test_slots(admin, database).await?;
+
+    let mut server = Server::connect(
+        &Address {
+            database_name: database.into(),
+            ..Address::new_test()
+        },
+        ServerOptions::default(),
+        ConnectReason::Resharding,
+        Default::default(),
+    )
+    .await?;
+    server
+        .execute_checked(
+            "DO $$ DECLARE item record; BEGIN \
+             FOR item IN SELECT pubname FROM pg_publication LOOP \
+             EXECUTE format('DROP PUBLICATION %I', item.pubname); END LOOP; \
+             FOR item IN SELECT nspname FROM pg_namespace \
+             WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' LOOP \
+             EXECUTE format('DROP SCHEMA %I CASCADE', item.nspname); END LOOP; \
+             END $$; \
+             CREATE SCHEMA public",
+        )
+        .await?;
+    Ok(())
+}
+
+async fn rollback_test_prepared_transactions(
+    admin: &mut Server,
+    database: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let names: Vec<String> = admin
+        .fetch_all(format!(
+            "SELECT gid FROM pg_prepared_xacts WHERE database = '{database}'"
+        ))
+        .await?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut server = Server::connect(
+        &Address {
+            database_name: database.into(),
+            ..Address::new_test()
+        },
+        ServerOptions::default(),
+        ConnectReason::Resharding,
+        Default::default(),
+    )
+    .await?;
+    for name in names {
+        server
+            .execute_checked(format!("ROLLBACK PREPARED {}", quote_literal(&name)))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn drop_test_slots(
+    admin: &mut Server,
+    database: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let slots: Vec<String> = admin
+        .fetch_all(format!(
+            "SELECT slot_name::text FROM pg_replication_slots WHERE database = '{database}'"
+        ))
+        .await?;
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let mut server = Server::connect(
+        &Address {
+            database_name: database.into(),
+            ..Address::new_test()
+        },
+        ServerOptions::new_replication(),
+        ConnectReason::Resharding,
+        Default::default(),
+    )
+    .await?;
+    for slot in slots {
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            server.execute_checked(format!("DROP_REPLICATION_SLOT {slot} WAIT")),
+        )
+        .await?
+        {
+            Ok(_) => {}
+            Err(BackendError::ExecutionError(error)) if error.code == "42704" => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 async fn cleanup_replication_test(
@@ -153,50 +354,12 @@ async fn cleanup_replication_test(
     original_config: &ConfigAndUsers,
     test_databases: [&str; 2],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cleanup = Box::pin(async {
-        for database in test_databases {
-            let slots: Vec<String> = admin
-                .fetch_all(format!(
-                    "SELECT slot_name FROM pg_replication_slots WHERE database = '{database}'"
-                ))
-                .await?;
-            if slots.is_empty() {
-                continue;
-            }
-            let mut server = Server::connect(
-                &Address {
-                    database_name: database.into(),
-                    ..Address::new_test()
-                },
-                ServerOptions::new_replication(),
-                ConnectReason::Resharding,
-                Default::default(),
-            )
-            .await?;
-            for slot in slots {
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    server.execute_checked(format!("DROP_REPLICATION_SLOT {slot} WAIT")),
-                )
-                .await?
-                {
-                    Ok(_) => {}
-                    Err(BackendError::ExecutionError(error)) if error.code == "42704" => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        Ok::<_, Box<dyn std::error::Error>>(())
-    })
-    .await;
     set(original_config.clone())?;
     databases::reload_from_existing()?;
     for database in test_databases {
-        admin
-            .execute_checked(format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
-            .await?;
+        reset_test_database(admin, database).await?;
     }
-    cleanup
+    Ok(())
 }
 
 #[tokio::test]
@@ -210,7 +373,7 @@ async fn wait_for_replication_finishes_with_unrelated_writes()
         setup_replication_test(&mut admin, schema, destination).await?;
         let source = databases::databases().schema_owner(schema)?;
         let dest = databases::databases().schema_owner(destination)?;
-        let mut server = source.primary(0, &Request::default()).await?;
+        let mut server = source.primary(0, &LbRequest::default()).await?;
         server
             .execute_checked(format!(
                 "CREATE SCHEMA {schema}; \
@@ -219,7 +382,7 @@ async fn wait_for_replication_finishes_with_unrelated_writes()
                  CREATE PUBLICATION {schema} FOR TABLE {schema}.main"
             ))
             .await?;
-        let mut dest_server = dest.primary(0, &Request::default()).await?;
+        let mut dest_server = dest.primary(0, &LbRequest::default()).await?;
         dest_server
             .execute_checked(format!(
                 "CREATE SCHEMA {schema}; \
@@ -234,8 +397,7 @@ async fn wait_for_replication_finishes_with_unrelated_writes()
             .maybe_replication_slot(Some(schema.into()))
             .build()?;
         state.create_slots(&CancellationToken::new()).await?;
-        state
-            .prepare_replication(&CancellationToken::new())
+        prepare_replication(&state, &CancellationToken::new())
             .await?;
         let (task, stop) = start_replication(&state);
         let result = async {
@@ -286,7 +448,7 @@ async fn test_replication_fk_conflicts_after_delete_during_copy()
     let result = async {
         setup_replication_test(&mut admin, &schema, &destination).await?;
         let source = databases::databases().schema_owner(&schema)?;
-        let mut source_server = source.primary(0, &Request::default()).await?;
+        let mut source_server = source.primary(0, &LbRequest::default()).await?;
 
         // create the tables tied by fk and put some data there
         source_server
@@ -324,16 +486,16 @@ async fn test_replication_fk_conflicts_after_delete_during_copy()
             state.sync_tables().await?;
             state.create_slots(&cancel).await?;
             let tables = state.tables();
-            let tables = tables.get(&0).ok_or(Error::MissingData)?;
+            let tables = tables.get(&0).ok_or_else(|| Error::MissingData)?;
             let child_table = tables
                 .iter()
                 .find(|table| table.table.name == "children")
-                .ok_or(Error::MissingData)?
+                .ok_or_else(|| Error::MissingData)?
                 .clone();
             let parent_table = tables
                 .iter()
                 .find(|table| table.table.name == "parents")
-                .ok_or(Error::MissingData)?
+                .ok_or_else(|| Error::MissingData)?
                 .clone();
 
             (child_table, parent_table)
@@ -386,7 +548,7 @@ async fn test_replication_fk_conflicts_after_delete_during_copy()
 
     let validation = async {
         let dest = result?;
-        let mut server = dest.primary(0, &Request::default()).await?;
+        let mut server = dest.primary(0, &LbRequest::default()).await?;
         let parents: Vec<i64> = server
             .fetch_all(format!("SELECT id FROM {parent} ORDER BY id"))
             .await?;
@@ -423,7 +585,7 @@ async fn test_replication_fk_constraints_after_copy_child_before_parent()
     let result = async {
         setup_replication_test(&mut admin, schema, destination).await?;
         let source = databases::databases().schema_owner(schema)?;
-        let mut server = source.primary(0, &Request::default()).await?;
+        let mut server = source.primary(0, &LbRequest::default()).await?;
 
         // create the tables tied by fk and put some data there
         server
@@ -459,16 +621,16 @@ async fn test_replication_fk_constraints_after_copy_child_before_parent()
             state.sync_tables().await?;
             state.create_slots(&cancel).await?;
             let tables = state.tables();
-            let tables = tables.get(&0).ok_or(Error::MissingData)?;
+            let tables = tables.get(&0).ok_or_else(|| Error::MissingData)?;
             let child = tables
                 .iter()
                 .find(|table| table.table.name == "children")
-                .ok_or(Error::MissingData)?
+                .ok_or_else(|| Error::MissingData)?
                 .clone();
             let parent = tables
                 .iter()
                 .find(|table| table.table.name == "parents")
-                .ok_or(Error::MissingData)?
+                .ok_or_else(|| Error::MissingData)?
                 .clone();
 
             (child, parent)
@@ -501,7 +663,7 @@ async fn test_replication_fk_constraints_after_copy_child_before_parent()
     // check that both tables have the copied rows and the fk still points to the parent
     let validation = async {
         let dest = result?;
-        let mut server = dest.primary(0, &Request::default()).await?;
+        let mut server = dest.primary(0, &LbRequest::default()).await?;
         let parents: Vec<String> = server
             .fetch_all(format!(
                 "SELECT id || ':' || tenant_id FROM {schema}.parents ORDER BY id"
@@ -536,7 +698,7 @@ async fn test_replication_copy_custom_parent_trigger() -> Result<(), Box<dyn std
     let result = async {
         setup_replication_test(&mut admin, schema, destination).await?;
         let source = databases::databases().schema_owner(schema)?;
-        let mut server = source.primary(0, &Request::default()).await?;
+        let mut server = source.primary(0, &LbRequest::default()).await?;
         // create valid source data with a trigger instead of a foreign key
         server
             .execute_checked(format!(
@@ -581,16 +743,16 @@ async fn test_replication_copy_custom_parent_trigger() -> Result<(), Box<dyn std
             state.sync_tables().await?;
             state.create_slots(&cancel).await?;
             let tables = state.tables();
-            let tables = tables.get(&0).ok_or(Error::MissingData)?;
+            let tables = tables.get(&0).ok_or_else(|| Error::MissingData)?;
             let child = tables
                 .iter()
                 .find(|table| table.table.name == "children")
-                .ok_or(Error::MissingData)?
+                .ok_or_else(|| Error::MissingData)?
                 .clone();
             let parent = tables
                 .iter()
                 .find(|table| table.table.name == "parents")
-                .ok_or(Error::MissingData)?
+                .ok_or_else(|| Error::MissingData)?
                 .clone();
 
             (child, parent)
@@ -620,7 +782,7 @@ async fn test_replication_copy_custom_parent_trigger() -> Result<(), Box<dyn std
     let validation = async {
         let dest = result?;
         // check the copied parent and the child's reference
-        let mut server = dest.primary(0, &Request::default()).await?;
+        let mut server = dest.primary(0, &LbRequest::default()).await?;
         let parents: Vec<i64> = server
             .fetch_all(format!("SELECT id FROM {schema}.parents ORDER BY id"))
             .await?;
@@ -640,131 +802,6 @@ async fn test_replication_copy_custom_parent_trigger() -> Result<(), Box<dyn std
     Ok(())
 }
 
-// Verify that we catch some data inconsistencies after resharding
-// in case we created one. It's created artificially during copy,
-// since we don't know for cases when we do this wrong for now.
-#[ignore = "No validation for now"]
-#[tokio::test]
-async fn test_replication_fk_inconsistent_check_on_cutover()
--> Result<(), Box<dyn std::error::Error>> {
-    let schema = "fk_post_copy_test";
-    let destination = "fk_post_copy_test_dest";
-    let original_config = config();
-    let mut admin = test_server().await;
-    let result = async {
-        setup_replication_test(&mut admin, schema, destination).await?;
-        let source = databases::databases().schema_owner(schema)?;
-        let mut server = source.primary(0, &Request::default()).await?;
-        server
-            .execute_checked(format!(
-                "CREATE SCHEMA {schema}; \
-                 CREATE TABLE {schema}.parents (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL); \
-                 CREATE TABLE {schema}.children (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, \
-                 parent_id BIGINT, CONSTRAINT children_parent_fk \
-                 FOREIGN KEY (parent_id) REFERENCES {schema}.parents(id)); \
-                 INSERT INTO {schema}.parents VALUES (1, 1); \
-                 INSERT INTO {schema}.children VALUES (1, 1, 1); \
-                 CREATE PUBLICATION {schema} FOR TABLE {schema}.parents, {schema}.children"
-            ))
-            .await?;
-
-        // copy the tables without their foreign key
-        let schema_sync = SchemaSyncTask::builder()
-            .databases(pgdog_stats::Databases {
-                source: schema.into(),
-                destination: destination.into(),
-            })
-            .publication(schema.to_owned());
-        run_task(schema_sync.clone().phase(SchemaSyncPhase::Pre).build()).await?;
-        let source = databases::databases().schema_owner(schema)?;
-        let cancel = CancellationToken::new();
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
-        let dest = databases::databases().schema_owner(destination)?;
-        let (child, parent) = {
-            state.sync_tables().await?;
-            state.create_slots(&cancel).await?;
-            let tables = state.tables();
-            let tables = tables.get(&0).ok_or(Error::MissingData)?;
-            let child = tables
-                .iter()
-                .find(|table| table.table.name == "children")
-                .ok_or(Error::MissingData)?
-                .clone();
-            let parent = tables
-                .iter()
-                .find(|table| table.table.name == "parents")
-                .ok_or(Error::MissingData)?
-                .clone();
-
-            (child, parent)
-        };
-        let child = copy_table(&source, &dest, &child, server.addr()).await?;
-        let mut destination_server = dest.primary(0, &Request::default()).await?;
-        // leave an orphan that replication cannot repair
-        destination_server
-            .execute_checked(format!("INSERT INTO {schema}.children VALUES (42, 1, 999)"))
-            .await?;
-        drop(destination_server);
-        let parent = copy_table(&source, &dest, &parent, server.addr()).await?;
-        state.set_tables([(0, vec![child, parent])].into());
-
-        // add valid rows that must arrive through replication
-        server
-            .execute_checked(format!(
-                "BEGIN; \
-                 INSERT INTO {schema}.parents VALUES (2, 1); \
-                 INSERT INTO {schema}.children VALUES (2, 1, 2); \
-                 COMMIT"
-            ))
-            .await?;
-        drop(server);
-
-        run_task(schema_sync.clone().phase(SchemaSyncPhase::Post).build()).await?;
-
-        // wait for the valid source rows to arrive without repairing the orphan
-        replicate_until_caught_up(&state, schema).await?;
-
-        // cutover should reject the orphan left on the destination
-        let cutover = run_task(schema_sync.phase(SchemaSyncPhase::Cutover).build()).await;
-        Ok::<_, Box<dyn std::error::Error>>((dest, cutover))
-    }
-    .await;
-
-    let validation = async {
-        let (dest, cutover) = result?;
-        let mut server = dest.primary(0, &Request::default()).await?;
-        let parents: Vec<i64> = server
-            .fetch_all(format!("SELECT id FROM {schema}.parents ORDER BY id"))
-            .await?;
-        let children: Vec<i64> = server
-            .fetch_all(format!(
-                "SELECT parent_id FROM {schema}.children ORDER BY id"
-            ))
-            .await?;
-        Ok::<_, Box<dyn std::error::Error>>((parents, children, cutover))
-    }
-    .await;
-
-    cleanup_replication_test(&mut admin, &original_config, [schema, destination]).await?;
-    let (parents, children, cutover) = validation?;
-    assert_eq!(parents, [1, 2]);
-    assert_eq!(children, [1, 2, 999]);
-    assert!(
-        matches!(
-            &cutover,
-            Err(TaskError::Failed(SchemaSyncError::Backend(BackendError::ExecutionError(error))))
-                if error.code == "23503"
-        ),
-        "cutover did not reject the orphan with a foreign key error: {cutover:?}"
-    );
-    Ok(())
-}
-
 async fn source_slots(
     server: &mut Server,
     prefix: &str,
@@ -777,19 +814,43 @@ async fn source_slots(
     Ok(slots)
 }
 
-async fn wait_for_temporary_source_slot(
+async fn block_copy(
     server: &mut Server,
+    schema: &str,
+    table: &str,
+    key: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    server
+        .execute_checked(format!(
+            "CREATE FUNCTION {schema}.block_{table}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock_shared({key}); RETURN NEW; END $$; \
+             CREATE TRIGGER block_copy BEFORE INSERT ON {schema}.{table} \
+             FOR EACH ROW EXECUTE FUNCTION {schema}.block_{table}(); \
+             ALTER TABLE {schema}.{table} ENABLE ALWAYS TRIGGER block_copy"
+        ))
+        .await?;
+    server
+        .execute_checked(format!("SELECT pg_advisory_lock({key})"))
+        .await?;
+    Ok(())
+}
+
+async fn wait_for_blocked_copies(
+    server: &mut Server,
+    count: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let slots: Vec<String> = server
+            let waiting: Vec<i64> = server
                 .fetch_all(
-                    "SELECT slot_name FROM pg_replication_slots \
-                     WHERE temporary AND left(slot_name, 8) = '__pgdog_'"
+                    "SELECT count(*) FROM pg_locks \
+                     WHERE locktype = 'advisory' AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database \
+                     WHERE datname = current_database())"
                         .to_string(),
                 )
                 .await?;
-            if !slots.is_empty() {
+            if waiting.first() >= Some(&count) {
                 return Ok::<_, Box<dyn std::error::Error>>(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -855,7 +916,7 @@ async fn wait_for_reshard_status(
 async fn copy_data_task(
     schema: &str,
     destination: &str,
-) -> Result<(TaskWaiter<(), MigrationError>, ReshardingState), Box<dyn std::error::Error>> {
+) -> Result<(TaskWaiter<(), ReshardingError>, ReshardingState), Box<dyn std::error::Error>> {
     let state = ReshardingState::builder()
         .source(schema)
         .destination(destination)
@@ -882,44 +943,30 @@ async fn copy_data_cancelled_during_copy_removes_its_slots()
     let mut admin = test_server().await;
     let result = async {
         setup_replication_test(&mut admin, schema, destination).await?;
-        let source = databases::databases().schema_owner(schema)?;
-        let dest = databases::databases().schema_owner(destination)?;
-        let mut server = source.primary(0, &Request::default()).await?;
-        server
-            .execute_checked(format!(
-                "CREATE SCHEMA {schema}; \
-                 CREATE TABLE {schema}.main (id BIGINT PRIMARY KEY, payload TEXT); \
-                 INSERT INTO {schema}.main \
-                 SELECT g, (SELECT string_agg(md5(random()::text), '') FROM generate_series(1, 32)) \
-                 FROM generate_series(1, 200000) g; \
-                 CREATE PUBLICATION {schema} FOR TABLE {schema}.main"
-            ))
-            .await?;
-        let mut dest_server = dest.primary(0, &Request::default()).await?;
-        dest_server
-            .execute_checked(format!(
-                "CREATE SCHEMA {schema}; \
-                 CREATE TABLE {schema}.main (id BIGINT PRIMARY KEY, payload TEXT)"
-            ))
-            .await?;
+        let (mut server, mut dest_server) = create_tables(schema, destination, 50_000).await?;
+        block_copy(&mut dest_server, schema, "main", 1).await?;
 
         let (task, _state) = copy_data_task(schema, destination).await?;
         let id = task.id();
 
-        wait_for_reshard_status(id, ReshardStatus::SyncingData).await?;
-        wait_for_temporary_source_slot(&mut server).await?;
+        wait_for_blocked_copies(&mut dest_server, 1).await?;
+        let slots = source_slots(&mut server, schema).await?;
 
         tasks_storage().cancel_task(id);
         let outcome = tokio::time::timeout(Duration::from_secs(90), task).await?;
+        dest_server
+            .execute_checked("SELECT pg_advisory_unlock(1)")
+            .await?;
         let leftover = source_slots(&mut server, schema).await?;
 
-        Ok::<_, Box<dyn std::error::Error>>((outcome, leftover))
+        Ok::<_, Box<dyn std::error::Error>>((slots, outcome, leftover))
     }
     .await;
 
     cleanup_replication_test(&mut admin, &original_config, [schema, destination]).await?;
 
-    let (outcome, leftover) = result?;
+    let (slots, outcome, leftover) = result?;
+    assert!(!slots.is_empty(), "the copy must run with its slots");
     assert!(
         outcome.is_err(),
         "a cancelled copy must not report success: {outcome:?}"
@@ -938,29 +985,18 @@ async fn copy_data_cancelled_during_replication_removes_its_slots()
     let mut admin = test_server().await;
     let result = async {
         setup_replication_test(&mut admin, schema, destination).await?;
-        let source = databases::databases().schema_owner(schema)?;
-        let dest = databases::databases().schema_owner(destination)?;
-        let mut server = source.primary(0, &Request::default()).await?;
-        server
-            .execute_checked(format!(
-                "CREATE SCHEMA {schema}; \
-                 CREATE TABLE {schema}.main (id BIGINT PRIMARY KEY); \
-                 INSERT INTO {schema}.main SELECT g FROM generate_series(1, 10) g; \
-                 CREATE PUBLICATION {schema} FOR TABLE {schema}.main"
-            ))
-            .await?;
-        let mut dest_server = dest.primary(0, &Request::default()).await?;
-        dest_server
-            .execute_checked(format!(
-                "CREATE SCHEMA {schema}; \
-                 CREATE TABLE {schema}.main (id BIGINT PRIMARY KEY)"
-            ))
-            .await?;
+        let (mut server, mut dest_server) = create_tables(schema, destination, 10).await?;
 
         let (task, _state) = copy_data_task(schema, destination).await?;
         let id = task.id();
 
-        wait_for_reshard_status(id, ReshardStatus::Replication).await?;
+        wait_for_reshard_status(
+            id,
+            ReshardStatus::Replication {
+                stage: ReplicationStatus::Replicating,
+            },
+        )
+        .await?;
         wait_for_active_source_slot(&mut server, schema).await?;
 
         tasks_storage().cancel_task(id);
@@ -985,5 +1021,231 @@ async fn copy_data_cancelled_during_replication_removes_its_slots()
     assert_eq!(leftover, Vec::<String>::new());
     assert_eq!(copied, [10]);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_data_fails_when_index_rejects_copied_rows() -> Result<(), Box<dyn std::error::Error>>
+{
+    let schema = "copy_data_index_error";
+    let destination = "copy_data_index_error_dest";
+    let original_config = config();
+    let mut admin = test_server().await;
+    let result = async {
+        setup_replication_test(&mut admin, schema, destination).await?;
+        let source = databases::databases().schema_owner(schema)?;
+        let mut server = source.primary(0, &LbRequest::default()).await?;
+        server
+            .execute_checked(format!(
+                "CREATE SCHEMA {schema}; \
+                 CREATE TABLE {schema}.items (id BIGINT PRIMARY KEY, val TEXT NOT NULL); \
+                 CREATE UNIQUE INDEX items_val_idx ON {schema}.items (val); \
+                 CREATE PUBLICATION {schema} FOR TABLE {schema}.items"
+            ))
+            .await?;
+        drop(server);
+
+        let state = ReshardingState::builder()
+            .source(schema)
+            .destination(destination)
+            .publication(schema)
+            .maybe_replication_slot(Some(schema.into()))
+            .build()?;
+        let schema_sync = SchemaSyncTask::builder()
+            .databases(state.databases())
+            .publication(schema.into());
+        run_task(schema_sync.clone().phase(SchemaSyncPhase::Pre).build()).await?;
+
+        let source = databases::databases().schema_owner(schema)?;
+        let mut server = source.primary(0, &LbRequest::default()).await?;
+        server
+            .execute_checked(format!(
+                "DROP INDEX {schema}.items_val_idx; \
+                 INSERT INTO {schema}.items (id, val) VALUES (1, 'same'), (2, 'same')"
+            ))
+            .await?;
+        drop(server);
+
+        let mut state = state;
+        state.reload()?;
+        open_copy_run(&state).await?;
+        run_task(
+            CopyDataTask::builder()
+                .state(state.clone())
+                .format(config().config.general.resharding_copy_format)
+                .build(),
+        )
+        .await?;
+        let post_data = run_task(schema_sync.phase(SchemaSyncPhase::Post).build()).await;
+        state.complete_run().await?;
+
+        let mut server = state.destination.primary(0, &LbRequest::default()).await?;
+        let rows: Vec<i64> = server
+            .fetch_all(format!("SELECT id FROM {schema}.items ORDER BY id"))
+            .await?;
+        Ok::<_, Box<dyn std::error::Error>>((rows, post_data))
+    }
+    .await;
+
+    cleanup_replication_test(&mut admin, &original_config, [schema, destination]).await?;
+    let (rows, post_data) = result?;
+    assert_eq!(rows, [1, 2]);
+    assert!(
+        matches!(
+            &post_data,
+            Err(TaskError::Failed(SchemaSyncError::Backend(BackendError::ExecutionError(error))))
+                if error.code == "23505"
+        ),
+        "post-data did not report the unique index error: {post_data:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tables_only_copies_and_replicates_one_table() -> Result<(), Box<dyn std::error::Error>> {
+    crate::logger();
+    let schema = "tables_only_e2e";
+    let destination = "tables_only_e2e_dest";
+    let original_config = config();
+    let mut admin = test_server().await;
+    let result = async {
+        setup_replication_test(&mut admin, schema, destination).await?;
+        let source = databases::databases().schema_owner(schema)?;
+        let dest = databases::databases().schema_owner(destination)?;
+        let mut server = source.primary(0, &LbRequest::default()).await?;
+        server
+            .execute_checked(format!(
+                "CREATE SCHEMA {schema}; \
+                 CREATE TABLE {schema}.main (id BIGSERIAL PRIMARY KEY, payload TEXT); \
+                 CREATE INDEX main_payload_idx ON {schema}.main (payload); \
+                 CREATE TABLE {schema}.other (id BIGINT PRIMARY KEY); \
+                 INSERT INTO {schema}.main (payload) SELECT 'row' FROM generate_series(1, 10); \
+                 CREATE PUBLICATION {schema} FOR TABLE {schema}.main"
+            ))
+            .await?;
+        let mut dest_server = dest.primary(0, &LbRequest::default()).await?;
+
+        let state = ReshardingState::builder()
+            .source(schema)
+            .destination(destination)
+            .publication(schema)
+            .maybe_replication_slot(Some(schema.into()))
+            .build()?;
+        let task = run_task(ReshardTask::builder().state(state).tables_only(true).build());
+        let id = task.id();
+
+        wait_for_reshard_status(
+            id,
+            ReshardStatus::Replication {
+                stage: ReplicationStatus::Replicating,
+            },
+        )
+        .await?;
+        wait_for_active_source_slot(&mut server, schema).await?;
+        let cutover_accepted = ReplicationTask::trigger_cutover(Some(id));
+
+        server
+            .execute_checked(format!(
+                "INSERT INTO {schema}.main (payload) SELECT 'live' FROM generate_series(1, 5)"
+            ))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let rows: Vec<i64> = dest_server
+                    .fetch_all(format!("SELECT count(*) FROM {schema}.main"))
+                    .await?;
+                if rows == [15] {
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await??;
+
+        tasks_storage().cancel_task(id);
+        let outcome = tokio::time::timeout(Duration::from_secs(90), task).await?;
+
+        let leftover_slots = source_slots(&mut server, schema).await?;
+        let source_rows: Vec<i64> = server
+            .fetch_all(format!("SELECT count(*) FROM {schema}.main"))
+            .await?;
+        let next_id: Vec<i64> = dest_server
+            .fetch_all(format!(
+                "INSERT INTO {schema}.main (payload) VALUES ('after') RETURNING id"
+            ))
+            .await?;
+        let other_on_dest: Vec<i64> = dest_server
+            .fetch_all(format!(
+                "SELECT count(*) FROM pg_tables WHERE schemaname = '{schema}' AND tablename = 'other'"
+            ))
+            .await?;
+        let index_on_dest: Vec<i64> = dest_server
+            .fetch_all(format!(
+                "SELECT count(*) FROM pg_indexes WHERE schemaname = '{schema}' AND indexname = 'main_payload_idx'"
+            ))
+            .await?;
+
+        Ok::<_, Box<dyn std::error::Error>>((
+            outcome.is_err(),
+            cutover_accepted,
+            leftover_slots,
+            source_rows,
+            next_id,
+            other_on_dest,
+            index_on_dest,
+        ))
+    }
+    .await;
+
+    cleanup_replication_test(&mut admin, &original_config, [schema, destination]).await?;
+
+    let (
+        stopped,
+        cutover_accepted,
+        leftover_slots,
+        source_rows,
+        next_id,
+        other_on_dest,
+        index_on_dest,
+    ) = result?;
+    assert!(stopped, "a stopped copy reports as cancelled");
+    assert!(!cutover_accepted, "copying some tables must never cut over");
+    assert_eq!(leftover_slots, Vec::<String>::new());
+    assert_eq!(source_rows, [15], "the source table is left in place");
+    assert_eq!(next_id, [16], "the destination sequence follows the data");
+    assert_eq!(other_on_dest, [0], "only the moved table is copied");
+    assert_eq!(
+        index_on_dest,
+        [1],
+        "post-data schema sync adds the table's indexes"
+    );
+
+    Ok(())
+}
+
+fn replication_status(id: TaskId) -> Option<ReplicationStatus> {
+    let mut found = None;
+    tasks_storage().try_for_each(|task| {
+        if task.id != id {
+            return ControlFlow::Continue(());
+        }
+        if let TaskStatus::Replication(status) = task.state().status {
+            found = Some(status);
+        }
+        ControlFlow::Break(())
+    });
+    found
+}
+
+async fn wait_for_replication_status(
+    id: TaskId,
+    expected: ReplicationStatus,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while replication_status(id) != Some(expected) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
     Ok(())
 }
