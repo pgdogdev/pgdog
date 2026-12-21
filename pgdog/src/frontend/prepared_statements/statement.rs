@@ -9,7 +9,6 @@ use super::prelude::*;
 #[derive(Debug, Clone)]
 pub(crate) struct Statement {
     pub(super) stmt: StatementType,
-    pub(super) row_description: Option<RowDescription>,
     pub(super) cache_key: CacheKey,
 }
 
@@ -53,7 +52,7 @@ impl MemoryUsage for StatementType {
 
 impl MemoryUsage for Statement {
     fn memory_usage(&self) -> usize {
-        self.content_bytes() + self.cache_key.memory_usage()
+        self.stmt.memory_usage() + self.cache_key.memory_usage()
     }
 }
 
@@ -88,15 +87,6 @@ impl Statement {
             StatementType::Parse { client_params, .. } => client_params,
             _ => None,
         }
-    }
-
-    pub(super) fn content_bytes(&self) -> usize {
-        self.stmt.memory_usage()
-            + self
-                .row_description
-                .as_ref()
-                .map(|row_description| row_description.memory_usage())
-                .unwrap_or_default()
     }
 
     pub(super) fn set_rewrite(&mut self, parse: &Parse, params: u16) {
