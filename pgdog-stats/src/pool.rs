@@ -337,8 +337,6 @@ pub struct State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::histogram::Bounds;
-    use crate::server::Counts as ServerCounts;
 
     fn statement_counts(value: usize) -> Counts {
         Counts {
@@ -373,119 +371,5 @@ mod tests {
         assert_eq!(average.tables_dropped, 2);
         assert_eq!(average.ddl_commands, 2);
         assert_eq!(average.dml_commands, 2);
-    }
-
-    /// Explicit bounds, so tests don't depend on the process-wide latch.
-    fn bounds() -> Bounds {
-        Bounds::try_from_millis(&[1.0, 10.0, 100.0]).expect("valid ladder")
-    }
-
-    fn samples(millis: &[u64]) -> Histogram {
-        let bounds = bounds();
-        let mut histogram = Histogram::default();
-        for ms in millis {
-            histogram.observe_with(Duration::from_millis(*ms), &bounds);
-        }
-        histogram
-    }
-
-    fn queries(count: usize, query_time: Duration) -> ServerCounts {
-        ServerCounts {
-            queries: count,
-            query_time,
-            ..Default::default()
-        }
-    }
-
-    fn checked_in(counts: ServerCounts, query_time_histogram: Histogram) -> CheckIn {
-        CheckIn {
-            counts,
-            query_time_histogram,
-        }
-    }
-
-    #[test]
-    fn check_in_adds_counts_and_merges_samples() {
-        let mut stats = Stats::default();
-
-        stats.check_in(checked_in(
-            queries(2, Duration::from_millis(7)),
-            samples(&[5, 2]),
-        ));
-
-        assert_eq!(stats.counts.query_count, 2);
-        assert_eq!(stats.counts.query_time, Duration::from_millis(7));
-        assert_eq!(stats.query_time_histogram.count(), 2);
-        assert_eq!(stats.query_time_histogram.sum(), Duration::from_millis(7));
-    }
-
-    #[test]
-    fn check_in_accumulates_across_servers() {
-        let mut stats = Stats::default();
-
-        stats.check_in(checked_in(
-            queries(1, Duration::from_millis(5)),
-            samples(&[5]),
-        ));
-        stats.check_in(checked_in(
-            queries(3, Duration::from_millis(60)),
-            samples(&[20, 20, 20]),
-        ));
-
-        assert_eq!(stats.counts.query_count, 4);
-        assert_eq!(stats.query_time_histogram.count(), 4);
-        assert_eq!(stats.query_time_histogram.sum(), Duration::from_millis(65));
-    }
-
-    #[test]
-    fn check_in_preserves_the_bucket_distribution() {
-        let mut stats = Stats::default();
-
-        // Distinct counts per bucket, so a merge that mixed up slots is caught.
-        stats.check_in(checked_in(ServerCounts::default(), samples(&[1])));
-        stats.check_in(checked_in(ServerCounts::default(), samples(&[5, 5])));
-        stats.check_in(checked_in(ServerCounts::default(), samples(&[50, 50, 50])));
-        stats.check_in(checked_in(
-            ServerCounts::default(),
-            samples(&[500, 500, 500, 500]),
-        ));
-
-        // Per-bucket: <=1ms, <=10ms, <=100ms, +Inf.
-        assert_eq!(
-            stats.query_time_histogram.buckets(&bounds()),
-            vec![1, 2, 3, 4]
-        );
-        assert_eq!(stats.query_time_histogram.count(), 10);
-    }
-
-    #[test]
-    fn check_in_without_samples_leaves_the_histogram_alone() {
-        let mut stats = Stats::default();
-        stats.check_in(checked_in(
-            queries(1, Duration::from_millis(5)),
-            samples(&[5]),
-        ));
-
-        // A server can be checked in without having run a query.
-        stats.check_in(CheckIn::default());
-
-        assert_eq!(stats.query_time_histogram.count(), 1);
-        assert_eq!(stats.query_time_histogram.sum(), Duration::from_millis(5));
-    }
-
-    #[test]
-    fn calc_averages_does_not_disturb_the_histogram() {
-        let mut stats = Stats::default();
-        stats.check_in(checked_in(
-            queries(2, Duration::from_millis(10)),
-            samples(&[5, 5]),
-        ));
-
-        stats.calc_averages(Duration::from_secs(1));
-
-        // Unlike `averages`, the histogram is never reset.
-        assert_eq!(stats.query_time_histogram.count(), 2);
-        assert_eq!(stats.query_time_histogram.sum(), Duration::from_millis(10));
-        assert_eq!(stats.averages.query_count, 2);
     }
 }

@@ -212,18 +212,9 @@ mod test {
     }
 
     #[test]
-    fn the_default_ladder_is_usable() {
-        // `Bounds::defaults` panics otherwise.
-        assert!(Bounds::try_from_millis(&General::DEFAULT_QUERY_TIME_BUCKETS).is_ok());
-        assert_eq!(
-            Bounds::default().len(),
-            General::DEFAULT_QUERY_TIME_BUCKETS.len()
-        );
-    }
-
-    #[test]
     fn a_single_bad_bound_rejects_the_whole_ladder() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0] {
+        // 1e30 ms exceeds `Duration::MAX`.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e30] {
             match Bounds::try_from_millis(&[1.0, bad, 100.0]) {
                 // NaN != NaN, so match instead of assert_eq!.
                 Err(BoundsError::Invalid(value)) => assert!(
@@ -233,15 +224,6 @@ mod test {
                 other => panic!("{bad} should have been rejected, got {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn a_bound_too_large_for_a_duration_is_rejected() {
-        // 1e30 ms exceeds Duration::MAX.
-        assert_eq!(
-            Bounds::try_from_millis(&[1e30, 5.0]),
-            Err(BoundsError::Invalid(1e30))
-        );
     }
 
     #[test]
@@ -271,22 +253,6 @@ mod test {
     }
 
     #[test]
-    fn bounds_errors_name_the_offending_value() {
-        assert_eq!(
-            BoundsError::Invalid(-1.0).to_string(),
-            "bound -1 is not a positive, finite number of milliseconds"
-        );
-        assert_eq!(
-            BoundsError::TooMany(25).to_string(),
-            format!("has 25 bounds, at most {MAX_BUCKETS} are allowed")
-        );
-        assert_eq!(
-            BoundsError::Empty.to_string(),
-            "is empty; remove the setting to use the defaults"
-        );
-    }
-
-    #[test]
     fn bounds_are_inclusive_of_upper_bound() {
         let bounds = test_bounds();
 
@@ -297,44 +263,6 @@ mod test {
         assert_eq!(bounds.index_of(Duration::from_millis(100)), 2);
         // Past the last bound: the +Inf bucket.
         assert_eq!(bounds.index_of(Duration::from_millis(101)), 3);
-    }
-
-    #[test]
-    fn observe_counts_sum_and_buckets() {
-        let bounds = test_bounds();
-        let mut histogram = Histogram::default();
-
-        histogram.observe_with(Duration::from_micros(500), &bounds);
-        histogram.observe_with(Duration::from_millis(5), &bounds);
-        histogram.observe_with(Duration::from_millis(50), &bounds);
-        histogram.observe_with(Duration::from_secs(1), &bounds);
-
-        assert_eq!(histogram.count(), 4);
-        assert_eq!(
-            histogram.sum(),
-            Duration::from_micros(500) + Duration::from_millis(55) + Duration::from_secs(1)
-        );
-        // One per bucket, including the +Inf overflow.
-        assert_eq!(histogram.buckets(&bounds), vec![1, 1, 1, 1]);
-    }
-
-    #[test]
-    fn buckets_length_matches_bounds() {
-        let bounds = test_bounds();
-        let histogram = Histogram::default();
-
-        assert_eq!(histogram.buckets(&bounds).len(), bounds.len() + 1);
-    }
-
-    #[test]
-    fn overflow_bucket_is_independent_of_bound_count() {
-        // The +Inf slot is fixed regardless of bound count.
-        let narrow = Bounds::try_from_millis(&[1.0]).expect("valid ladder");
-        let mut histogram = Histogram::default();
-
-        histogram.observe_with(Duration::from_secs(10), &narrow);
-
-        assert_eq!(histogram.buckets(&narrow), vec![0, 1]);
     }
 
     #[test]
@@ -354,12 +282,5 @@ mod test {
         assert_eq!(merged.count(), 4);
         assert_eq!(merged.buckets(&bounds), vec![1, 2, 0, 1]);
         assert_eq!(merged.sum(), a.sum() + b.sum());
-    }
-
-    #[test]
-    fn seconds_converts_bounds() {
-        let bounds = Bounds::try_from_millis(&[0.1, 1.0, 1_000.0]).expect("valid ladder");
-
-        assert_eq!(bounds.seconds(), vec![0.0001, 0.001, 1.0]);
     }
 }

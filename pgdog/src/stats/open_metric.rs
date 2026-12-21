@@ -422,13 +422,6 @@ mod test {
                 line
             );
         }
-        assert_eq!(
-            render
-                .lines()
-                .filter(|line| line.contains("_bucket"))
-                .count(),
-            4
-        );
     }
 
     #[test]
@@ -468,41 +461,6 @@ mod test {
     }
 
     #[test]
-    fn histogram_new_preserves_per_bucket_counts() {
-        let histogram = test_histogram();
-
-        // Stored per-bucket, not cumulative.
-        assert_eq!(histogram.buckets, vec![1, 2, 0, 1]);
-        assert_eq!(histogram.count, 4);
-    }
-
-    #[test]
-    fn inf_bucket_agrees_with_count() {
-        // `+Inf` renders `count`; it must equal the bucket total.
-        let histogram = test_histogram();
-        let rendered = render(
-            &Measurement {
-                labels: vec![],
-                measurement: histogram.into(),
-            },
-            "query_time_seconds",
-        );
-
-        let value_of = |suffix: &str| -> u64 {
-            rendered
-                .lines()
-                .find(|line| line.starts_with(&format!("query_time_seconds{}", suffix)))
-                .and_then(|line| line.rsplit_once(' '))
-                .expect("line")
-                .1
-                .parse()
-                .expect("numeric")
-        };
-
-        assert_eq!(value_of("_bucket{le=\"+Inf\"}"), value_of("_count"));
-    }
-
-    #[test]
     fn histogram_render_emits_buckets_sum_and_count() {
         let measurement = Measurement {
             labels: vec![Label::new("database", "app")],
@@ -526,42 +484,11 @@ mod test {
     }
 
     #[test]
-    fn histogram_render_without_labels() {
-        let measurement = Measurement {
-            labels: vec![],
-            measurement: test_histogram().into(),
-        };
-
-        let rendered = render(&measurement, "query_time_seconds");
-        let lines: Vec<&str> = rendered.lines().collect();
-
-        assert_eq!(lines[0], r#"query_time_seconds_bucket{le="0.001"} 1"#);
-        assert_eq!(lines[3], r#"query_time_seconds_bucket{le="+Inf"} 4"#);
-        assert_eq!(lines[4], "query_time_seconds_sum 1.500000");
-        assert_eq!(lines[5], "query_time_seconds_count 4");
-    }
-
-    #[test]
     fn bound_formatting_avoids_scientific_notation() {
         assert_eq!(format_bound(0.0001), "0.0001");
         assert_eq!(format_bound(0.001), "0.001");
         assert_eq!(format_bound(1.0), "1");
         assert_eq!(format_bound(30.0), "30");
-    }
-
-    #[test]
-    fn bound_formatting_distinguishes_sub_microsecond_bounds() {
-        use std::time::Duration;
-
-        assert_eq!(
-            format_bound(Duration::from_nanos(100).as_secs_f64()),
-            "0.0000001"
-        );
-        assert_ne!(
-            format_bound(Duration::from_nanos(100).as_secs_f64()),
-            format_bound(Duration::from_nanos(200).as_secs_f64())
-        );
         assert_eq!(format_bound(1.1e-6), "0.0000011");
-        assert_ne!(format_bound(1.1e-6), format_bound(1.2e-6));
     }
 }

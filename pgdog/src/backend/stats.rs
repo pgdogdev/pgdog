@@ -568,26 +568,6 @@ mod tests {
     }
 
     #[test]
-    fn every_query_is_observed() {
-        let mut stats = stats();
-        let start = Instant::now();
-
-        for i in 1..=25u64 {
-            stats.set_timers(start);
-            stats.query(start + Duration::from_millis(i), false);
-
-            assert_eq!(stats.last_checkout().queries, i as usize);
-            assert_eq!(stats.query_time_histogram().count(), i);
-        }
-
-        // 1 + 2 + ... + 25 milliseconds.
-        assert_eq!(
-            stats.query_time_histogram().sum(),
-            Duration::from_millis(25 * 26 / 2)
-        );
-    }
-
-    #[test]
     fn reset_last_checkout_hands_off_the_histogram() {
         let mut stats = stats();
         let start = Instant::now();

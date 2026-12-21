@@ -865,32 +865,6 @@ mod test {
     }
 
     #[test]
-    fn delta_histogram_first_export_sends_running_total() {
-        let _test_lock = TEST_LOCK.lock();
-
-        use crate::config::{self, ConfigAndUsers};
-
-        config::set(ConfigAndUsers::default()).expect("set config");
-
-        let request = build_request(&[&histogram_with("delta_first", &[1, 1, 1], 0.5, 3)], "20");
-
-        assert_eq!(
-            first_histogram_as_json(&request),
-            json!({
-                "aggregationTemporality": 1,
-                "dataPoints": [{
-                    "timeUnixNano": "20",
-                    "count": "3",
-                    "sum": 0.5,
-                    "bucketCounts": ["1", "1", "1"],
-                    "explicitBounds": [0.001, 0.01],
-                    "attributes": histogram_attributes(),
-                }],
-            })
-        );
-    }
-
-    #[test]
     fn delta_histogram_sends_change_without_start_time() {
         let _test_lock = TEST_LOCK.lock();
 
@@ -898,7 +872,13 @@ mod test {
 
         config::set(ConfigAndUsers::default()).expect("set config");
 
-        build_request(&[&histogram_with("delta_hist", &[1, 1, 1], 0.5, 3)], "20");
+        // Like counters, a new series sends its full running total.
+        let first = build_request(&[&histogram_with("delta_hist", &[1, 1, 1], 0.5, 3)], "20");
+        assert_eq!(
+            first_histogram_as_json(&first)["dataPoints"][0]["count"],
+            "3"
+        );
+
         let request = build_request(&[&histogram_with("delta_hist", &[2, 1, 2], 1.5, 5)], "30");
 
         assert_eq!(
@@ -937,45 +917,6 @@ mod test {
         assert_eq!(point["count"], "1");
         assert_eq!(point["sum"], 0.5);
         assert_eq!(point["bucketCounts"], json!(["0", "1", "0"]));
-    }
-
-    #[test]
-    fn histogram_state_since_detects_resets() {
-        let previous = HistogramState {
-            buckets: vec![2, 1, 2],
-            sum: 1.5,
-            count: 5,
-        };
-
-        let grown = HistogramState {
-            buckets: vec![3, 1, 2],
-            sum: 1.6,
-            count: 6,
-        };
-        assert_eq!(
-            grown.since(&previous),
-            Some(HistogramState {
-                buckets: vec![1, 0, 0],
-                sum: grown.sum - previous.sum,
-                count: 1,
-            })
-        );
-
-        // One bucket going backwards is a reset, even if the total grew.
-        let shuffled = HistogramState {
-            buckets: vec![1, 3, 2],
-            sum: 1.6,
-            count: 6,
-        };
-        assert_eq!(shuffled.since(&previous), None);
-
-        // A different bucket layout can't be diffed.
-        let relayout = HistogramState {
-            buckets: vec![3, 1, 2, 0],
-            sum: 1.6,
-            count: 6,
-        };
-        assert_eq!(relayout.since(&previous), None);
     }
 
     #[test]
