@@ -141,7 +141,7 @@ impl ReplicationSlot<Permanent> {
             publication: publication.to_string(),
             available: Arc::new(Semaphore::new(1)),
             temporary: false,
-            existing: AtomicBool::new(false),
+            existing: AtomicBool::new(true),
             remove_on_drop: AtomicBool::new(false),
             status: Mutex::default(),
         })
@@ -173,16 +173,13 @@ impl ReplicationSlot<Permanent> {
     }
 
     pub(crate) async fn reuse_or_create(&self) -> Result<(), Error> {
-        let found = match self.verify_exists().await {
-            Ok(()) => true,
-            Err(Error::MissingReplicationSlot(_)) => false,
-            Err(err) => return Err(err),
-        };
-        self.existing.store(found, Ordering::Release);
-        if !found {
-            self.create().await?;
+        match self.verify_exists().await {
+            Err(Error::MissingReplicationSlot(_)) => {
+                self.existing.store(false, Ordering::Release);
+                self.create().await
+            }
+            result => result,
         }
-        Ok(())
     }
 
     pub(crate) async fn create(&self) -> Result<(), Error> {

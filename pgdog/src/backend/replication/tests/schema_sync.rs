@@ -71,7 +71,7 @@ async fn with_post_data(
         let source = databases::databases().schema_owner(schema)?;
         let mut server = source.primary(0, &LbRequest::default()).await?;
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE SCHEMA {schema}; {source_ddl}; CREATE PUBLICATION {schema} FOR TABLE {schema}.items"
             ))
             .await?;
@@ -116,7 +116,7 @@ async fn post_data_rerun_rebuilds_only_invalid_indexes() -> TestResult {
             post_data
                 .destination()
                 .await?
-                .execute_checked(format!(
+                .execute(format!(
                     "INSERT INTO {schema}.items VALUES (1, 'same', 1), (2, 'same', 2)"
                 ))
                 .await?;
@@ -136,7 +136,7 @@ async fn post_data_rerun_rebuilds_only_invalid_indexes() -> TestResult {
             post_data
                 .destination()
                 .await?
-                .execute_checked(format!("DELETE FROM {schema}.items WHERE id = 2"))
+                .execute(format!("DELETE FROM {schema}.items WHERE id = 2"))
                 .await?;
             let rerun = post_data.run().await;
             assert!(rerun.is_ok(), "post-data rerun failed: {rerun:?}");

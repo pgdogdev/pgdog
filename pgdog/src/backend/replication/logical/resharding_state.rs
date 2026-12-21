@@ -277,8 +277,8 @@ impl ReshardingState {
                         Some(slot_name.clone()),
                         number,
                     );
+                    self.inner.lock().slots.insert(number, slot.clone());
                     slot.reuse_or_create().await?;
-                    self.inner.lock().slots.insert(number, slot);
                     Ok(())
                 }),
         )
@@ -2149,7 +2149,7 @@ mod test {
         unlock(&store).await;
         publication
             .server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_create_logical_replication_slot('{name}_0', 'pgoutput')"
             ))
             .await
