@@ -25,7 +25,7 @@ use super::*;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Statement {
-    pub(crate) ast: Ast,
+    pub(crate) ast: Arc<Ast>,
     pub(crate) stmt: String,
     pub(crate) params: IndexSet<u16>,
 }
@@ -38,7 +38,7 @@ impl Statement {
         for param in &self.params {
             let param = bind
                 .parameter(*param as usize - 1)?
-                .ok_or(Error::MissingParameter(*param))?;
+                .ok_or_else(|| Error::MissingParameter(*param))?;
             new.push_param(param.parameter().clone(), param.format());
         }
 
@@ -50,7 +50,7 @@ impl Statement {
     /// Use the same protocol as the original statement.
     ///
     pub(crate) fn build_request(&self, request: &ClientRequest) -> Result<ClientRequest, Error> {
-        let query = request.query()?.ok_or(Error::EmptyQuery)?;
+        let query = request.query()?.ok_or_else(|| Error::EmptyQuery)?;
         let params = request.parameters()?;
 
         let mut request = ClientRequest::default();
@@ -74,7 +74,7 @@ impl Statement {
             }
         }
 
-        request.ast = Some(self.ast.clone());
+        request.ast = Some(Arc::clone(&self.ast));
 
         Ok(request)
     }
@@ -165,7 +165,7 @@ impl Inner {
                     if let Ok(Value::Placeholder(number)) = Value::try_from(value) {
                         let param = params
                             .and_then(|p| p.parameter(number as usize - 1).transpose())
-                            .ok_or(Error::MissingParameter(number as u16))??;
+                            .ok_or_else(|| Error::MissingParameter(number as u16))??;
                         bind.push_param(param.parameter().clone(), param.format());
                         values.push(mem.make_param_ref(bind.params_raw().len() as _).uncast());
                     } else {
@@ -173,7 +173,9 @@ impl Inner {
                     }
                 } else {
                     // This column wasn't changed, get the value from the select
-                    let value = data_row.get_raw(idx).ok_or(Error::MissingColumn(idx))?;
+                    let value = data_row
+                        .get_raw(idx)
+                        .ok_or_else(|| Error::MissingColumn(idx))?;
 
                     if value.is_null() {
                         bind.push_param(Parameter::new_null(), Format::Text);
@@ -203,7 +205,7 @@ impl Inner {
 
         //// Build the AST to be used with the router.
         //// It's identical to the string-generated statement above.
-        let ast = Ast::from_raw_stmts(insert);
+        let ast = Arc::new(Ast::new(insert));
 
         let mut req = ClientRequest::from(vec![
             ProtocolMessage::from(Parse::new_anonymous(stmt.as_str())),
@@ -368,7 +370,7 @@ fn create_stmts<'a>(
 
     let delete = Statement {
         stmt: deparse(delete.first().unwrap())?.as_str().to_owned(),
-        ast: Ast::from_raw_stmts(delete),
+        ast: Arc::new(Ast::new(delete)),
         params,
     };
 
@@ -391,7 +393,7 @@ fn create_stmts<'a>(
 
     let check = Statement {
         stmt: deparse(check.first().unwrap())?.as_str().to_owned(),
-        ast: Ast::from_raw_stmts(check),
+        ast: Arc::new(Ast::new(check)),
         params,
     };
 

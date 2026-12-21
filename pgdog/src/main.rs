@@ -3,10 +3,11 @@
 #![deny(clippy::print_stdout)]
 #![allow(clippy::enum_variant_names)]
 #![warn(clippy::large_futures)]
+#![warn(clippy::clone_on_ref_ptr)]
 
 //! pgDog, modern PostgreSQL proxy, pooler and query router.
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "bench")))]
 use std::alloc::System;
 use std::fs::read_to_string;
 use std::io::IsTerminal;
@@ -48,8 +49,8 @@ mod config;
 mod frontend;
 mod healthcheck;
 mod net;
+mod parameters;
 mod plugin;
-mod sighup;
 mod state;
 mod stats;
 pub(crate) mod sync;
@@ -92,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     bootstrap_logger(&args.config);
 
-    let nofile = util::raise_nofile_limit();
+    let nofile = util::system::raise_nofile_limit();
 
     let config = match config::load(&args.config, &args.users) {
         Ok(config) => config,
@@ -143,15 +144,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.config.general.unique_id_function
     );
 
-    runtime.block_on(async move { pgdog(args.command).await })?;
+    if let Err(err) = runtime.block_on(async move { pgdog(args.command).await }) {
+        error!("PgDog stopped with an error: {err}");
+        exit(1);
+    }
 
     Ok(())
 }
 
 async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Error>> {
-    // Run atexit handlers on SIGTERM (e.g. llvm-cov profile flushing).
-    #[cfg(unix)]
-    install_sigterm_handler();
+    let mut signals = util::system::ShutdownSignal::new();
 
     // Preload TLS. Resulting primitives
     // are async, so doing this after Tokio launched seems prudent.
@@ -164,14 +166,14 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
 
     install_log_throttle(general);
 
-    if let Some(broadcast_addr) = general.broadcast_address {
-        net::discovery::Listener::get().run(broadcast_addr, general.broadcast_port);
-    }
-
     if let Some(openmetrics_port) = general.openmetrics_port {
         let openmetrics_host = general.openmetrics_host.clone();
         tasks::spawn("openmetrics server", async move {
-            stats::http_server::server(&openmetrics_host, openmetrics_port).await
+            stats::http_server::server(&openmetrics_host, openmetrics_port)
+                .await
+                .inspect_err(|error| {
+                    error!("Metrics server failed due to: {error}");
+                })
         });
     }
 
@@ -181,7 +183,11 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
 
     if let Some(healthcheck_port) = general.healthcheck_port {
         tasks::spawn("http healthcheck server", async move {
-            healthcheck::server(healthcheck_port).await
+            healthcheck::server(healthcheck_port)
+                .await
+                .inspect_err(|error| {
+                    error!("Healthcheck server failed due to: {error}");
+                })
         });
     }
 
@@ -192,126 +198,107 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
         stats_logger.spawn();
     }
 
-    match command {
-        None | Some(Commands::Run { .. }) => {
-            if config().config.general.dry_run {
-                info!("dry run mode enabled");
-            }
-
-            if general.two_phase_commit {
-                if let Some(ref path) = general.two_phase_commit_wal_dir {
-                    let checkpoint_interval =
-                        Duration::from_millis(general.two_phase_commit_wal_checkpoint_interval);
-                    let fsync_interval =
-                        Duration::from_millis(general.two_phase_commit_wal_fsync_interval);
-                    Manager::get()
-                        .enable_wal(
-                            path,
-                            Some(checkpoint_interval),
-                            general.two_phase_commit_wal_segment_size as usize,
-                            fsync_interval,
-                        )
-                        .await?;
-                } else {
-                    warn!("[2pc] wal disabled, 2pc will run without crash recovery")
+    let run = async {
+        match command {
+            None | Some(Commands::Run { .. }) => {
+                if config().config.general.dry_run {
+                    warn!("dry run mode enabled");
                 }
-            }
 
-            let mut listener = Listener::new(format!("{}:{}", general.host, general.port));
-            listener.listen().await?;
-        }
-
-        Some(ref command) => {
-            if let Commands::DataSync { .. } = command {
-                info!("🔄 entering data sync mode");
-                let result = cli::data_sync(command.clone()).await;
-                // Wait for the 2PC monitor to drain any in-flight cleanup
-                // before the process exits, even on error.
-                Manager::get().shutdown().await;
-                databases::shutdown();
-
-                if let Err(err) = result {
-                    error!("{}", err);
-                    return Err(err);
+                if general.two_phase_commit {
+                    if let Some(ref path) = general.two_phase_commit_wal_dir {
+                        let checkpoint_interval =
+                            Duration::from_millis(general.two_phase_commit_wal_checkpoint_interval);
+                        let fsync_interval =
+                            Duration::from_millis(general.two_phase_commit_wal_fsync_interval);
+                        Manager::get()
+                            .enable_wal(
+                                path,
+                                Some(checkpoint_interval),
+                                general.two_phase_commit_wal_segment_size as usize,
+                                fsync_interval,
+                            )
+                            .await?;
+                    } else {
+                        warn!("[2pc] wal disabled, 2pc will run without crash recovery")
+                    }
                 }
+
+                let mut listener = Listener::new(format!("{}:{}", general.host, general.port));
+                listener.listen().await?;
             }
 
-            if let Commands::SchemaSync { .. } = command {
-                info!("🔄 entering schema sync mode");
-                let result = cli::schema_sync(command.clone()).await;
-
-                // Wait for the 2PC monitor to drain any in-flight cleanup
-                // before the process exits, even on error.
-                Manager::get().shutdown().await;
-                databases::shutdown();
-
-                if let Err(err) = result {
-                    error!("{}", err);
-                    return Err(err);
+            Some(ref command) => {
+                if let Commands::DataSync { .. } = command {
+                    info!("🔄 entering data sync mode");
+                    cli::data_sync(command.clone()).await?;
                 }
-            }
 
-            if let Commands::Setup { database } = command {
-                info!("🔄 entering setup mode");
-                let result = cli::setup(database).await;
+                if let Commands::SchemaSync { .. } = command {
+                    info!("🔄 entering schema sync mode");
+                    cli::schema_sync(command.clone()).await?;
+                }
 
-                Manager::get().shutdown().await;
-                databases::shutdown();
+                if let Commands::Setup { database } = command {
+                    info!("🔄 entering setup mode");
+                    cli::setup(database).await?;
+                }
 
-                result?;
-            }
+                if let Commands::ReplicateAndCutover { .. } = command {
+                    info!("🔄 entering test mode");
+                    cli::replicate_and_cutover(command.clone()).await?;
+                }
 
-            if let Commands::ReplicateAndCutover { .. } = command {
-                info!("🔄 entering test mode");
-                let result = cli::replicate_and_cutover(command.clone()).await;
-
-                Manager::get().shutdown().await;
-                databases::shutdown();
-
-                result?;
-            }
-
-            if let Commands::Route { .. } = command {
-                let result = cli::route(command.clone()).await;
-
-                Manager::get().shutdown().await;
-                databases::shutdown();
-
-                if let Err(err) = result {
-                    error!("{}", err);
-                    return Err(err);
+                if let Commands::Route { .. } = command {
+                    cli::route(command.clone()).await?;
                 }
             }
         }
-    }
 
-    api::tasks_storage().cancel_all();
+        Ok(())
+    };
+    let shutting_down = frontend::comms::comms().shutting_down();
+
+    // run the main task and the tasks_storage cleanup in parallel,
+    // so the pg listener can still process admin requests during
+    // shutdown, while part of shutdown is in progress
+    let (outcome, ()) = tokio::join!(
+        async {
+            let outcome = run.await;
+            // make sure to run the shutdown if task is called to stop the signal listener
+            let comms = frontend::comms::comms();
+            if !comms.shutting_down().is_cancelled() {
+                comms.shutdown();
+            }
+            outcome
+        },
+        async {
+            tokio::select! {
+                signal = signals.recv() => {
+                    info!("starting shutdown due to signal ({signal})");
+                    frontend::comms::comms().shutdown();
+                }
+                _ = shutting_down.cancelled() => {}
+            }
+            // here, in parallel we can only shutdown tasks_storage
+            // and other shutdown tasks could mess up with listener
+            api::tasks_storage()
+                .shutdown(general.shutdown_timeout())
+                .await;
+        },
+    );
+
+    // the following shutdown should be run in sequence
+    // to not mess up with the inner shutdown execution
+    Manager::get().shutdown().await;
+    databases::shutdown();
     tasks::shutdown().await;
 
-    // Any shutdown routines go below.
     plugin::shutdown();
 
     info!("🐕 PgDog is shutting down");
 
-    Ok(())
-}
-
-/// Install a SIGTERM handler that exits the process via [`exit`], running
-/// `atexit` handlers. Without it, SIGTERM terminates the process outright,
-/// which skips the llvm-cov profile flush (no .profraw written) used by
-/// integration test coverage. Behavior is otherwise unchanged: PgDog stops
-/// immediately.
-#[cfg(unix)]
-fn install_sigterm_handler() {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
-        tokio::spawn(async move {
-            sigterm.recv().await;
-            info!("🐕 PgDog is shutting down immediately [SIGTERM]");
-            exit(0);
-        });
-    }
+    outcome
 }
 
 fn build_runtime(general: &General, memory: &Memory) -> std::io::Result<tokio::runtime::Runtime> {
@@ -359,7 +346,7 @@ fn bootstrap_logger(config_path: &Path) {
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "bench")))]
 #[global_allocator]
 static GLOBAL: &stats_alloc::StatsAlloc<System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 

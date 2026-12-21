@@ -74,9 +74,15 @@ impl ReplicationProgress {
         );
 
         ReplicationProgressShardUpdater {
-            shards: self.shards.clone(),
+            shards: Arc::clone(&self.shards),
             shard,
         }
+    }
+
+    pub(crate) fn applied_lsn(&self, shard: usize) -> Option<Lsn> {
+        self.shards
+            .get(shard)
+            .and_then(|progress| progress.lock().applied_lsn)
     }
 
     /// The combined progress of every shard, as reported to `SHOW TASKS` and

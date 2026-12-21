@@ -40,6 +40,8 @@ impl<'a> Rewrite<'a> {
         let name = self.statements.name(bind.statement());
         if let Some(name) = name {
             bind.rename(name);
+        } else if !bind.anonymous() {
+            return Err(Error::MissingStatement(bind.statement().to_owned()));
         }
 
         Ok(())
@@ -53,6 +55,8 @@ impl<'a> Rewrite<'a> {
             let name = self.statements.name(describe.statement());
             if let Some(name) = name {
                 describe.rename(name);
+            } else if !describe.anonymous() {
+                return Err(Error::MissingStatement(describe.statement().to_owned()));
             }
             Ok(())
         }
@@ -75,6 +79,7 @@ mod test {
     use crate::net::messages::*;
 
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn test_rewrite() {
@@ -129,7 +134,7 @@ mod test {
     #[test]
     fn test_rewrite_close_portal_keeps_statement() {
         let mut statements = PreparedStatements::default();
-        let global = statements.global.clone();
+        let global = Arc::clone(&statements.global);
 
         let mut parse = ProtocolMessage::from(Parse::named("foo", "SELECT $1"));
         statements.maybe_rewrite(&mut parse).unwrap();

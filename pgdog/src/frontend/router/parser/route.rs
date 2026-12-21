@@ -1,11 +1,20 @@
-use std::{fmt::Display, ops::Deref};
+use std::{fmt::Display, ops::Deref, sync::Arc};
 
 use super::{
-    Aggregate, DistinctBy, Limit, OrderBy, explain_trace::ExplainTrace,
-    rewrite::statement::aggregate::AggregateRewritePlan, statement::AdvisoryLocks,
+    Aggregate, DistinctBy, Limit, OrderBy, StatementType, advisory_lock::AdvisoryLocks,
+    explain_trace::ExplainTrace, rewrite::statement::projection::ProjectionRewritePlan,
 };
 use crate::frontend::{client::query_engine::TempTableChange, router::sharding::PendingLookup};
 use lazy_static::lazy_static;
+
+/// Table changes identified by the query parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TableChange {
+    #[default]
+    None,
+    Created,
+    Dropped(u32),
+}
 
 /// The shard destination for a query.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Ord, Eq, Hash, Default)]
@@ -75,7 +84,7 @@ impl From<Vec<usize>> for Shard {
 
 /// Path a query should take and any transformations
 /// that should be applied to the response.
-#[derive(Debug, Clone, Default, derive_builder::Builder)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Route {
     /// Computed shard. This is where the query carrying
     /// this route will go no matter what.
@@ -110,13 +119,11 @@ pub(crate) struct Route {
     advisory_locks: AdvisoryLocks,
     /// `DISTINCT` clause, if set.
     distinct: Option<DistinctBy>,
-    /// Rewrites performed by the aggregate rewriter; adds
-    /// helper columns to this query so we can compute things
-    /// like avg() or variance().
-    rewrite_plan: AggregateRewritePlan,
+    /// Shared metadata for temporary cross-shard projections, absent on the common path.
+    pub(crate) projection_rewrite_plan: Option<Arc<ProjectionRewritePlan>>,
     /// Our query explain plan. We attach
     /// this to the `EXPLAIN` output.
-    explain: Option<ExplainTrace>,
+    explain: Option<Box<ExplainTrace>>,
     /// This query is a `ROLLBACK SAVEPOINT` command.
     /// Nasty one.
     rollback_savepoint: bool,
@@ -136,7 +143,13 @@ pub(crate) struct Route {
     /// the query doesn't execute while any are unresolved.
     pending_lookups: Vec<PendingLookup>,
     /// The temporary table being created/dropped if present
-    pub(in crate::frontend) temp_table_change: Option<TempTableChange>,
+    pub(in crate::frontend) temp_table_change: Option<Box<TempTableChange>>,
+    stmt_type: Option<StatementType>,
+    table_change: TableChange,
+    /// Minimum replica LSN in its 64-bit representation.
+    pub(crate) lsn: Option<u64>,
+    /// Backend label requested by a routing comment.
+    pub(crate) label: Option<String>,
 }
 
 impl Display for Route {
@@ -166,6 +179,7 @@ impl Route {
             aggregate,
             limit,
             distinct,
+            stmt_type: Some(StatementType::Dml),
             ..Default::default()
         }
     }
@@ -255,8 +269,15 @@ impl Route {
         &self.order_by
     }
 
+    pub(crate) fn set_order_by(&mut self, order_by: Vec<OrderBy>) {
+        self.order_by = order_by;
+    }
+
     pub(crate) fn aggregate(&self) -> &Aggregate {
-        &self.aggregate
+        self.projection_rewrite_plan
+            .as_deref()
+            .and_then(ProjectionRewritePlan::aggregate)
+            .unwrap_or(&self.aggregate)
     }
 
     /// Set shard on this route, along with reasoning
@@ -330,6 +351,7 @@ impl Route {
         !self.order_by().is_empty()
             || !self.aggregate().is_empty()
             || self.distinct().is_some()
+            || self.limit().limit.is_some()
             || self.limit().offset.is_some()
     }
 
@@ -352,15 +374,15 @@ impl Route {
 
     #[cfg(test)]
     pub(crate) fn explain(&self) -> Option<&ExplainTrace> {
-        self.explain.as_ref()
+        self.explain.as_deref()
     }
 
     pub(crate) fn set_explain(&mut self, trace: ExplainTrace) {
-        self.explain = Some(trace);
+        self.explain = Some(Box::new(trace));
     }
 
     pub(crate) fn take_explain(&mut self) -> Option<ExplainTrace> {
-        self.explain.take()
+        self.explain.take().map(|trace| *trace)
     }
 
     pub(crate) fn with_rollback_savepoint(mut self, rollback: bool) -> Self {
@@ -381,17 +403,6 @@ impl Route {
         &self.advisory_locks
     }
 
-    /// Returns true when this statement has an advisory lock function that acquires a lock.
-    pub(crate) fn is_lock_session(&self) -> bool {
-        self.advisory_locks.has_lock()
-    }
-
-    /// True when the statement only releases advisory locks — safe to unpin.
-    #[cfg(test)]
-    pub(crate) fn is_unlock_session(&self) -> bool {
-        !self.advisory_locks.is_empty() && !self.advisory_locks.has_lock()
-    }
-
     pub(crate) fn distinct(&self) -> &Option<DistinctBy> {
         &self.distinct
     }
@@ -400,17 +411,49 @@ impl Route {
         self.is_cross_shard() && self.is_write()
     }
 
-    pub(crate) fn aggregate_rewrite_plan(&self) -> &AggregateRewritePlan {
-        &self.rewrite_plan
-    }
-
-    pub(crate) fn set_rewrite_plan(&mut self, plan: AggregateRewritePlan) {
-        self.rewrite_plan = plan;
-    }
-
     pub(super) fn with_temp_table_change(mut self, temp_table: Option<TempTableChange>) -> Self {
-        self.temp_table_change = temp_table;
+        self.temp_table_change = temp_table.map(Box::new);
         self
+    }
+
+    pub(super) fn ddl(mut self) -> Self {
+        self.stmt_type = Some(StatementType::Ddl);
+        self
+    }
+
+    pub(super) fn dml(mut self) -> Self {
+        self.stmt_type = Some(StatementType::Dml);
+        self
+    }
+
+    pub(crate) fn statement_type(&self) -> Option<StatementType> {
+        self.stmt_type
+    }
+
+    pub(super) fn with_table_change(mut self, table_change: TableChange) -> Self {
+        self.table_change = table_change;
+        self
+    }
+
+    pub(crate) fn table_change(&self) -> TableChange {
+        self.table_change
+    }
+
+    pub(super) fn transaction_control(mut self) -> Self {
+        self.stmt_type = Some(StatementType::TransactionControl);
+        self
+    }
+
+    pub(super) fn session_control(mut self) -> Self {
+        self.stmt_type = Some(StatementType::SessionControl);
+        self
+    }
+
+    pub(crate) fn needs_backend(&self) -> bool {
+        matches!(
+            self.stmt_type,
+            None | Some(StatementType::Dml | StatementType::Ddl)
+        ) || self.rollback_savepoint
     }
 }
 
@@ -434,12 +477,6 @@ pub(crate) enum ShardSource {
     Override(OverrideReason),
 }
 
-impl ShardSource {
-    pub(crate) fn is_round_robin(&self) -> bool {
-        matches!(self, Self::RoundRobin(_))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd)]
 pub(crate) enum RoundRobinReason {
     Omni,
@@ -453,10 +490,11 @@ pub(crate) enum OverrideReason {
     AdvisoryLock,
     DryRun,
     ParserDisabled,
-    Transaction,
+    CrossShardTransaction,
     OnlyOneShard,
     CrossShardFunction,
     CanonicalSchemaInfo,
+    Copy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd)]
@@ -524,10 +562,10 @@ impl ShardWithPriority {
         }
     }
 
-    pub(crate) fn new_override_transaction(shard: Shard) -> Self {
+    pub(crate) fn new_override_cross_shard(shard: Shard) -> Self {
         Self {
             shard,
-            source: ShardSource::Override(OverrideReason::Transaction),
+            source: ShardSource::Override(OverrideReason::CrossShardTransaction),
         }
     }
 
@@ -542,6 +580,13 @@ impl ShardWithPriority {
         Self {
             shard,
             source: ShardSource::Override(OverrideReason::CanonicalSchemaInfo),
+        }
+    }
+
+    pub(crate) fn new_override_copy() -> Self {
+        Self {
+            shard: Shard::All,
+            source: ShardSource::Override(OverrideReason::Copy),
         }
     }
 
@@ -661,6 +706,7 @@ impl ShardsWithPriority {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::frontend::router::parser::Nulls;
 
     #[test]
     fn test_shard_ord() {
@@ -716,7 +762,7 @@ mod test {
     fn test_should_buffer_order_by() {
         let route = Route::select(
             ShardWithPriority::new_table(Shard::All),
-            vec![OrderBy::Asc(0)],
+            vec![OrderBy::Asc(0, Nulls::Default)],
             Default::default(),
             Limit::default(),
             None,
@@ -736,7 +782,7 @@ mod test {
             },
             None,
         );
-        assert!(!route.requires_post_processing());
+        assert!(route.requires_post_processing());
     }
 
     #[test]

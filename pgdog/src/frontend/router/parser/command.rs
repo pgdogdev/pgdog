@@ -20,22 +20,30 @@ pub(crate) enum DiscardTarget {
     Temp,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnlistenTarget {
+    Channel(String),
+    All,
+}
+
 /// Query parser result.
 #[derive(Debug, Clone)]
 pub(crate) enum Command {
     Query(Route),
-    Copy(Box<CopyParser>),
+    Copy {
+        copy: Box<CopyParser>,
+        route: Route,
+    },
     StartTransaction {
-        query: BufferedQuery,
+        query: Box<BufferedQuery>,
         transaction_type: TransactionType,
-        extended: bool,
         route: Route,
     },
     CommitTransaction {
-        extended: bool,
+        route: Route,
     },
     RollbackTransaction {
-        extended: bool,
+        route: Route,
     },
     Set {
         params: Vec<SetParam>,
@@ -62,7 +70,7 @@ pub(crate) enum Command {
         payload: String,
         shard: Shard,
     },
-    Unlisten(String),
+    Unlisten(UnlistenTarget),
     UniqueId,
 }
 
@@ -77,6 +85,9 @@ impl Command {
             Self::Query(route) => route,
             Self::Set { route, .. } => route,
             Self::StartTransaction { route, .. } => route,
+            Self::Copy { route, .. } => route,
+            Self::CommitTransaction { route, .. } => route,
+            Self::RollbackTransaction { route, .. } => route,
             _ => &DEFAULT_ROUTE,
         }
     }
@@ -98,7 +109,7 @@ impl Command {
                 Command::Query(query)
             }
 
-            Command::Copy(_) => Command::Query(Route::write(
+            Command::Copy { .. } => Command::Query(Route::write(
                 ShardWithPriority::new_override_dry_run(Shard::Direct(0)),
             )),
             _ => self,

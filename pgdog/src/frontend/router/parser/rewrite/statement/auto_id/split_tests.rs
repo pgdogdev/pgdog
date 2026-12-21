@@ -1,10 +1,11 @@
 use super::super::nextval::SequenceCall;
-use super::super::plan::RewriteResult;
+use super::super::plan::{RewritePlan, RewriteResult};
 use super::tests::make_schema_with_bigint_pk;
 use super::*;
 use crate::backend::ShardingSchema;
 use crate::frontend::client::QueryTimestamps;
 use crate::frontend::router::parser::StatementRewriteContext;
+use crate::frontend::router::parser::rewrite::statement::insert::InsertSplitPlan;
 use crate::frontend::{ClientRequest, PreparedStatements};
 use crate::net::messages::bind::{Format, Parameter};
 use crate::net::{Bind, Parse, ProtocolMessage, Query};
@@ -42,7 +43,11 @@ fn split_plan(sql: &str, extended: bool, prepared: bool) -> RewritePlan {
             .expect("rewrite succeeds");
         ast
     });
-    assert_eq!(plan.insert_split.len(), 2);
+    assert!(matches!(
+        &plan.insert_split,
+        Some(InsertSplitPlan::Values(splits))
+            if splits.len() == 2
+    ));
     plan
 }
 
@@ -53,7 +58,7 @@ async fn test_nextval_auto_id_simple_splits_use_resolved_values() {
         ("name, id", "('a', DEFAULT), ('b', DEFAULT)"),
         (
             "name, id",
-            "('a', pgdog.nextval('users_id_seq')), ('b', pgdog.nextval('users_id_seq'))",
+            "('a', pgdog.nextval('public.users_id_seq')), ('b', pgdog.nextval('public.users_id_seq'))",
         ),
     ] {
         let original = format!(
@@ -108,7 +113,10 @@ async fn test_nextval_auto_id_simple_splits_use_resolved_values() {
             }
             assert_eq!(plan.stmt, before, "cached plan stays reusable");
         }
-        assert_eq!(calls, vec![SequenceCall::Nextval("users_id_seq".into()); 4]);
+        assert_eq!(
+            calls,
+            vec![SequenceCall::Nextval("public.users_id_seq".into()); 4]
+        );
     }
 }
 
@@ -121,7 +129,7 @@ async fn test_nextval_auto_id_extended_splits_keep_generated_parameters() {
                 ("name, id", "($1, DEFAULT), ($2, DEFAULT)"),
                 (
                     "name, id",
-                    "($1, pgdog.nextval('users_id_seq')), ($2, pgdog.nextval('users_id_seq'))",
+                    "($1, pgdog.nextval('public.users_id_seq')), ($2, pgdog.nextval('public.users_id_seq'))",
                 ),
             ] {
                 let original =
@@ -152,7 +160,7 @@ async fn test_nextval_auto_id_extended_splits_keep_generated_parameters() {
                         None,
                         crate::frontend::client::QueryTimestamps::now(),
                         async |call: &SequenceCall| {
-                            assert_eq!(call, &SequenceCall::Nextval("users_id_seq".into()));
+                            assert_eq!(call, &SequenceCall::Nextval("public.users_id_seq".into()));
                             value += 1;
                             Ok(value)
                         },
@@ -194,14 +202,15 @@ async fn test_nextval_auto_id_extended_splits_keep_generated_parameters() {
                         assert_eq!(generated.bigint(), Some(id));
                         assert_eq!(generated.format(), format);
                         assert_eq!(bind.anonymous(), !prepared);
-                        assert!(
+                        assert_eq!(
                             split
                                 .ast
                                 .as_ref()
                                 .expect("AST")
                                 .rewrite_plan
-                                .generated_params
-                                .is_empty()
+                                .bind_params
+                                .len(),
+                            0
                         );
                     }
                 }

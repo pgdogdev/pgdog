@@ -1,6 +1,17 @@
+use std::sync::Arc;
+
 use crate::{
-    frontend::router::parser::{DistinctBy, Shard, ShardWithPriority},
-    net::{BindComplete, DataRow, Field, Format},
+    backend::pool::connection::aggregate::Error as AggregateError,
+    frontend::router::parser::{
+        Aggregate, DistinctBy, HavingRewritePlan, Nulls, OrderBy, Shard, ShardWithPriority,
+        rewrite::statement::{
+            group_by::GroupByRewrite,
+            projection::{
+                HavingRewriteResult, OrderByHelper, OrderBySource, ProjectionRewritePlan,
+            },
+        },
+    },
+    net::{BindComplete, DataRow, Field, Format, NoData},
 };
 
 use super::*;
@@ -8,7 +19,7 @@ use super::*;
 #[test]
 fn test_inconsistent_row_descriptions() {
     let route = Route::default();
-    let mut multi_shard = MultiShard::new(vec![0, 1], &route);
+    let mut multi_shard = MultiShard::new(2, &route);
 
     // Create two different row descriptions
     let rd1 = RowDescription::new(&[Field::text("name"), Field::bigint("id")]);
@@ -32,7 +43,7 @@ fn test_inconsistent_row_descriptions() {
 #[test]
 fn test_inconsistent_data_rows() {
     let route = Route::default();
-    let mut multi_shard = MultiShard::new(vec![0, 1], &route);
+    let mut multi_shard = MultiShard::new(2, &route);
 
     // Set up row description first
     let rd = RowDescription::new(&[Field::text("name"), Field::bigint("id")]);
@@ -61,9 +72,255 @@ fn test_inconsistent_data_rows() {
 }
 
 #[test]
+fn test_order_by_helper_after_star_expansion_is_dropped_after_sorting() {
+    let mut plan = ProjectionRewritePlan::default();
+    plan.order_by_helpers.push(OrderByHelper {
+        sort_position: 0,
+        source: OrderBySource::Column("price".into()),
+        alias: "__pgdog_order_col0".into(),
+        injected: true,
+    });
+    let mut route = Route::select(
+        ShardWithPriority::new_default_unset(Shard::All),
+        vec![OrderBy::AscColumn(
+            "__pgdog_order_col0".into(),
+            Nulls::Default,
+        )],
+        Default::default(),
+        Default::default(),
+        None,
+    );
+    route.projection_rewrite_plan = Some(std::sync::Arc::new(plan));
+    let mut multi_shard = MultiShard::new(2, &route);
+
+    let row_description = RowDescription::new(&[
+        Field::bigint("id"),
+        Field::text("value"),
+        Field::timestamp("created_at"),
+        Field::bigint("__pgdog_order_col0"),
+    ]);
+    assert!(
+        multi_shard
+            .handle_server_message(row_description.message())
+            .unwrap()
+            .is_none()
+    );
+    let client_description = multi_shard
+        .handle_server_message(row_description.message())
+        .unwrap()
+        .unwrap();
+    let client_description = RowDescription::from_bytes(client_description.to_bytes()).unwrap();
+    assert_eq!(
+        client_description
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        ["id", "value", "created_at"]
+    );
+
+    let mut first = DataRow::new();
+    first
+        .add(1_i64)
+        .add("first")
+        .add("2026-01-01 00:00:00")
+        .add(20_i64);
+    let mut second = DataRow::new();
+    second
+        .add(2_i64)
+        .add("second")
+        .add("2026-01-02 00:00:00")
+        .add(10_i64);
+    multi_shard.handle_server_message(first.message()).unwrap();
+    multi_shard.handle_server_message(second.message()).unwrap();
+
+    for _ in 0..2 {
+        multi_shard
+            .handle_server_message(CommandComplete::from_str("SELECT 1").message())
+            .unwrap();
+    }
+
+    for expected in [2_i64, 1_i64] {
+        let message = multi_shard.get_server_message().unwrap();
+        let row = DataRow::from_bytes(message.to_bytes()).unwrap();
+        assert_eq!(row.len(), 3);
+        assert_eq!(row.get::<i64>(0, Format::Text).unwrap(), expected);
+    }
+}
+
+/// `SELECT customer_id, COUNT(*) ... GROUP BY customer_id HAVING ...`, with
+/// `operand` passed to the HAVING filter and `__pgdog_having_0` hidden.
+pub(super) fn having_route(operand: &str) -> Route {
+    let aggregate = Aggregate::new_count_group_by(1, &[0]);
+    let plan = ProjectionRewritePlan {
+        having: Some(Box::new(HavingRewriteResult::new(
+            HavingRewritePlan::new(
+                String::new(),
+                vec![operand.into()],
+                vec!["__pgdog_having_0".into()],
+                vec![],
+            ),
+            aggregate.clone(),
+        ))),
+        ..Default::default()
+    };
+    let mut route = Route::select(
+        ShardWithPriority::new_default_unset(Shard::All),
+        vec![],
+        aggregate,
+        Default::default(),
+        None,
+    );
+    route.projection_rewrite_plan = Some(Arc::new(plan));
+    route
+}
+
+/// Sends a row description, two groups per shard and `CommandComplete` from both shards.
+/// Customer 1 has a partial count of 2 on each shard, customer 2 has 1.
+fn send_having_shard_results(multi_shard: &mut MultiShard) -> Result<Vec<Message>, Error> {
+    let row_description = RowDescription::new(&[
+        Field::bigint("customer_id"),
+        Field::bigint("count"),
+        Field::bigint("__pgdog_having_0"),
+    ]);
+    let mut forwarded = Vec::new();
+    for _ in 0..2 {
+        forwarded.extend(multi_shard.handle_server_message(row_description.message())?);
+    }
+    for _ in 0..2 {
+        for (customer, count) in [(1_i64, 2_i64), (2, 1)] {
+            let mut row = DataRow::new();
+            row.add(customer).add(count).add(3_i64);
+            forwarded.extend(multi_shard.handle_server_message(row.message())?);
+        }
+    }
+    for _ in 0..2 {
+        forwarded.extend(
+            multi_shard.handle_server_message(CommandComplete::from_str("SELECT 2").message())?,
+        );
+    }
+    Ok(forwarded)
+}
+
+#[test]
+fn test_having_collects_merged_inputs_and_drops_hidden_columns() {
+    let route = having_route("count");
+    let mut multi_shard = MultiShard::new(2, &route);
+
+    let forwarded = send_having_shard_results(&mut multi_shard).unwrap();
+    let [client_description] = forwarded.as_slice() else {
+        panic!("expected only the row description to be forwarded")
+    };
+    let client_description = RowDescription::from_bytes(client_description.to_bytes()).unwrap();
+    assert_eq!(
+        client_description
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        ["customer_id", "count"]
+    );
+
+    // Every merged group is kept for the query engine to filter, with the
+    // merged counts (2 + 2 and 1 + 1) as the HAVING input.
+    let mut counts = Vec::new();
+    for _ in 0..2 {
+        let row =
+            DataRow::from_bytes(multi_shard.get_server_message().unwrap().to_bytes()).unwrap();
+        assert_eq!(row.len(), 2);
+        counts.push(row.get::<i64>(1, Format::Text).unwrap());
+    }
+    counts.sort();
+    assert_eq!(counts, [2, 4]);
+
+    let command_complete =
+        CommandComplete::from_bytes(multi_shard.get_server_message().unwrap().to_bytes()).unwrap();
+    assert_eq!(command_complete.rows(), Some(2));
+    assert!(multi_shard.get_server_message().is_none());
+
+    multi_shard.query_complete();
+    let inputs = multi_shard.take_having_inputs().unwrap();
+    assert_eq!(inputs.rows(), 2);
+    assert_eq!(inputs.columns().len(), 1);
+}
+
+#[test]
+fn test_having_evaluation_error_clears_buffer() {
+    let route = having_route("__pgdog_missing");
+    let mut multi_shard = MultiShard::new(2, &route);
+
+    let error = send_having_shard_results(&mut multi_shard).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::Aggregate(AggregateError::HavingColumnMissing(alias)) if alias == "__pgdog_missing"
+        ),
+        "{error}"
+    );
+    assert!(!multi_shard.buffer.can_take());
+}
+
+#[test]
+fn test_hidden_group_by_key_is_merged_then_dropped() {
+    // SELECT category FROM items GROUP BY category, region
+    let plan = ProjectionRewritePlan {
+        group_by: Some(Box::new(GroupByRewrite::new(
+            vec!["__pgdog_group_0".into()],
+            Aggregate::default().with_group_by(vec![0, 1]),
+        ))),
+        ..Default::default()
+    };
+    let mut route = Route::select(
+        ShardWithPriority::new_default_unset(Shard::All),
+        vec![],
+        Default::default(),
+        Default::default(),
+        None,
+    );
+    route.projection_rewrite_plan = Some(std::sync::Arc::new(plan));
+    let mut multi_shard = MultiShard::new(2, &route);
+
+    let row_description =
+        RowDescription::new(&[Field::text("category"), Field::text("__pgdog_group_0")]);
+    multi_shard
+        .handle_server_message(row_description.message())
+        .unwrap();
+    let client_description = multi_shard
+        .handle_server_message(row_description.message())
+        .unwrap()
+        .unwrap();
+    let client_description = RowDescription::from_bytes(client_description.to_bytes()).unwrap();
+    assert_eq!(client_description.fields.len(), 1);
+
+    for (category, region) in [("drinks", "eu"), ("drinks", "us"), ("drinks", "eu")] {
+        let mut row = DataRow::new();
+        row.add(category).add(region);
+        multi_shard.handle_server_message(row.message()).unwrap();
+    }
+    for _ in 0..2 {
+        multi_shard
+            .handle_server_message(CommandComplete::from_str("SELECT 2").message())
+            .unwrap();
+    }
+
+    // One row per (category, region), like Postgres.
+    for _ in 0..2 {
+        let message = multi_shard.get_server_message().unwrap();
+        let row = DataRow::from_bytes(message.to_bytes()).unwrap();
+        assert_eq!(row.len(), 1);
+        assert_eq!(row.get::<String>(0, Format::Text).unwrap(), "drinks");
+    }
+    let message = multi_shard.get_server_message().unwrap();
+    assert_eq!(
+        message.to_bytes(),
+        CommandComplete::from_str("SELECT 2").message().to_bytes()
+    );
+}
+
+#[test]
 fn test_rd_before_dr() {
     let mut multi_shard = MultiShard::new(
-        vec![0, 1, 2],
+        3,
         &Route::read(ShardWithPriority::new_default_unset(Shard::All)),
     );
     let rd = RowDescription::new(&[Field::bigint("id")]);
@@ -131,7 +388,7 @@ fn test_distinct_state_resets_between_requests() {
         Default::default(),
         Some(DistinctBy::Row),
     );
-    let mut multi_shard = MultiShard::new(vec![0, 1], &route);
+    let mut multi_shard = MultiShard::new(2, &route);
     let row_description = RowDescription::new(&[Field::bigint("id")]);
     let mut data_row = DataRow::new();
     data_row.add(1_i64);
@@ -163,7 +420,7 @@ fn test_distinct_state_resets_between_requests() {
             .get_server_message()
             .unwrap_or_else(|| panic!("request {request} should return CommandComplete"));
         let complete = CommandComplete::from_bytes(message.to_bytes()).unwrap();
-        assert_eq!(complete.rows().unwrap(), Some(1), "request {request}");
+        assert_eq!(complete.rows(), Some(1), "request {request}");
         assert!(multi_shard.get_server_message().is_none());
 
         multi_shard.query_complete();
@@ -173,7 +430,7 @@ fn test_distinct_state_resets_between_requests() {
 #[test]
 fn test_ready_for_query_error_preservation() {
     let route = Route::default();
-    let mut multi_shard = MultiShard::new(vec![0, 1], &route);
+    let mut multi_shard = MultiShard::new(2, &route);
 
     // Create ReadyForQuery messages - one with transaction error, one normal
     let rfq_error = ReadyForQuery::error();
@@ -201,7 +458,7 @@ fn test_ready_for_query_error_preservation() {
 fn test_omni_command_complete_not_summed() {
     // For omni-sharded tables, we should NOT sum row counts across shards.
     let route = Route::write(ShardWithPriority::new_table_omni(Shard::All)).with_omnisharded(true);
-    let mut multi_shard = MultiShard::new(vec![0, 1, 2], &route);
+    let mut multi_shard = MultiShard::new(3, &route);
 
     let backend1 = BackendPid::for_test(1);
     let backend2 = BackendPid::for_test(2);
@@ -233,14 +490,14 @@ fn test_omni_command_complete_not_summed() {
     let result = multi_shard.get_server_message();
     let cc = CommandComplete::from_bytes(result.unwrap().to_bytes()).unwrap();
     // Should be 5 (from one shard), not 15 (sum of all shards)
-    assert_eq!(cc.rows().unwrap(), Some(5));
+    assert_eq!(cc.rows(), Some(5));
 }
 
 #[test]
 fn test_omni_command_complete_uses_first_shard_row_count() {
     // For omni, we use the first shard's row count for consistency with DataRow behavior.
     let route = Route::write(ShardWithPriority::new_table_omni(Shard::All)).with_omnisharded(true);
-    let mut multi_shard = MultiShard::new(vec![0, 1], &route);
+    let mut multi_shard = MultiShard::new(2, &route);
 
     let backend1 = BackendPid::for_test(1);
     let backend2 = BackendPid::for_test(2);
@@ -266,14 +523,14 @@ fn test_omni_command_complete_uses_first_shard_row_count() {
     let result = multi_shard.get_server_message();
     let cc = CommandComplete::from_bytes(result.unwrap().to_bytes()).unwrap();
     // Should be 7 (from FIRST shard), not 9 (from last)
-    assert_eq!(cc.rows().unwrap(), Some(7));
+    assert_eq!(cc.rows(), Some(7));
 }
 
 #[test]
 fn test_omni_data_rows_only_from_first_server() {
     // For omni-sharded tables with RETURNING, only forward DataRows from the first server.
     let route = Route::write(ShardWithPriority::new_table_omni(Shard::All)).with_omnisharded(true);
-    let mut multi_shard = MultiShard::new(vec![0, 1], &route);
+    let mut multi_shard = MultiShard::new(2, &route);
 
     let backend1 = BackendPid::for_test(1);
     let backend2 = BackendPid::for_test(2);
@@ -319,7 +576,7 @@ fn test_omni_data_rows_only_from_first_server() {
 fn test_pipelined_describe_forwards_every_group() {
     for shards in [1, 2] {
         let mut multi_shard = MultiShard::new(
-            (0..shards).collect(),
+            shards,
             &Route::read(ShardWithPriority::new_default_unset(Shard::All)),
         );
 
@@ -351,7 +608,7 @@ fn test_pipelined_describe_forwards_every_group() {
 #[test]
 fn test_bind_result_formats_apply_per_statement() {
     let mut multi_shard = MultiShard::new(
-        vec![0, 1],
+        2,
         &Route::read(ShardWithPriority::new_default_unset(Shard::All)),
     );
 
@@ -384,12 +641,43 @@ fn test_bind_result_formats_apply_per_statement() {
     assert_eq!(multi_shard.decoder.get_format(0), Format::Text);
 }
 
+/// Rows are decoded with the columns PgDog asked for itself,
+/// and the client only sees the descriptions it asked for.
+#[test]
+fn test_descriptions_pgdog_asked_for_are_not_forwarded() {
+    let mut multi_shard = MultiShard::new(
+        2,
+        &Route::read(ShardWithPriority::new_default_unset(Shard::All)),
+    );
+    multi_shard.set_describes(VecDeque::from([
+        DescribedBy::Client,
+        DescribedBy::PgDog,
+        DescribedBy::PgDog,
+    ]));
+
+    let statement = RowDescription::new(&[Field::text("id")]);
+    let portal = RowDescription::new(&[Field::bigint("id")]);
+    let mut forwarded = vec![];
+
+    for message in [statement.message(), portal.message(), NoData.message()] {
+        for _ in 0..2 {
+            if let Some(message) = multi_shard.handle_server_message(message.clone()).unwrap() {
+                forwarded.push(message);
+            }
+        }
+    }
+
+    assert_eq!(forwarded, vec![statement.message()]);
+    assert_eq!(multi_shard.decoder.row_description(), &portal);
+    assert!(multi_shard.describes.is_empty());
+}
+
 /// A Bind that never completed is dropped at ReadyForQuery, so the next
 /// exchange cannot pop it and type its rows after the wrong statement.
 #[test]
 fn test_ready_for_query_drops_pending_binds() {
     let mut multi_shard = MultiShard::new(
-        vec![0, 1],
+        2,
         &Route::read(ShardWithPriority::new_default_unset(Shard::All)),
     );
 

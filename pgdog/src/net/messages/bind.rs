@@ -55,6 +55,14 @@ impl Parameter {
             data: Bytes::copy_from_slice(data),
         }
     }
+
+    // Takes `data` without copying the bytes.
+    pub(crate) fn from_bytes(data: Bytes) -> Self {
+        Self {
+            len: data.len() as i32,
+            data,
+        }
+    }
 }
 
 /// Parameter with encoded format.
@@ -204,8 +212,8 @@ impl Bind {
 
     /// Format the client asked each result column to be returned in.
     pub(crate) fn result_formats(&self) -> impl ExactSizeIterator<Item = Format> + '_ {
-        self.results.chunks_exact(2).map(|code| {
-            if i16::from_be_bytes([code[0], code[1]]) == 0 {
+        self.results.as_chunks::<2>().0.iter().map(|code| {
+            if i16::from_be_bytes(*code) == 0 {
                 Format::Text
             } else {
                 Format::Binary
@@ -264,6 +272,19 @@ impl Bind {
         me
     }
 
+    pub(crate) fn set_binary_results(&mut self) {
+        const BINARY_FOR_ALL_COLUMNS: &[u8] = &1i16.to_be_bytes();
+
+        self.results = Bytes::from_static(BINARY_FOR_ALL_COLUMNS);
+        self.original = None;
+    }
+
+    pub(crate) fn set_param(&mut self, index: usize, param: Parameter) -> Option<()> {
+        *self.params.get_mut(index)? = param;
+        self.original = None;
+        Some(())
+    }
+
     pub(crate) fn params_raw(&self) -> &[Parameter] {
         &self.params
     }
@@ -299,18 +320,6 @@ impl Bind {
 
         self.params.push(param);
         self.original = None;
-    }
-
-    /// Overwrite an existing parameter at the given index.
-    /// Returns `false` if the index is out of bounds.
-    pub(crate) fn set_param(&mut self, index: usize, param: Parameter) -> bool {
-        if let Some(slot) = self.params.get_mut(index) {
-            *slot = param;
-            self.original = None;
-            true
-        } else {
-            false
-        }
     }
 
     /// Get the effective format for new parameters.
@@ -551,20 +560,6 @@ mod test {
             }
             assert_eq!(msg.code(), c);
         }
-    }
-
-    #[test]
-    fn test_set_param() {
-        let mut bind = Bind::new_params("test", &[Parameter::new(b"10"), Parameter::new(b"5")]);
-        assert_eq!(bind.params_raw()[0].data.as_ref(), b"10");
-        assert_eq!(bind.params_raw()[1].data.as_ref(), b"5");
-
-        bind.set_param(0, Parameter::new(b"15"));
-        bind.set_param(1, Parameter::new(b"0"));
-
-        assert_eq!(bind.params_raw()[0].data.as_ref(), b"15");
-        assert_eq!(bind.params_raw()[1].data.as_ref(), b"0");
-        assert_eq!(bind.params_raw().len(), 2);
     }
 
     #[test]

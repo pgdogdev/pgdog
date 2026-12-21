@@ -65,6 +65,7 @@ impl From<DataRow> for Relation {
                 oid: value.get::<i32>(7, Format::Text).unwrap_or_default(),
                 parent_table_schema: non_empty(value.get_text(8)),
                 parent_table_name: non_empty(value.get_text(9)),
+                has_child_tables: value.get_text(10).as_deref() == Some("t"),
                 columns: IndexMap::new(),
             },
         }
@@ -114,6 +115,7 @@ impl Relation {
             oid: 0,
             parent_table_schema: None,
             parent_table_name: None,
+            has_child_tables: false,
             columns: columns.into_iter().map(|(k, v)| (k, v.into())).collect(),
         }
         .into()

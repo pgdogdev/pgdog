@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use super::frontend_pid::FrontendPid;
 
-use rand::Rng;
+use rand::RngExt;
 const LEGACY_SECRET_LEN: usize = std::mem::size_of::<i32>();
 const EXTENDED_SECRET_LEN: usize = 32;
 const MAX_SECRET_LEN: usize = 256;
@@ -140,7 +140,7 @@ impl FromBytes for BackendKeyData {
         let secret_len = usize::try_from(len)
             .ok()
             .and_then(|len| len.checked_sub(8))
-            .ok_or(Error::UnexpectedPayload)?;
+            .ok_or_else(|| Error::UnexpectedPayload)?;
         if secret_len == 0 || secret_len > MAX_SECRET_LEN || bytes.remaining() != 4 + secret_len {
             return Err(Error::UnexpectedPayload);
         }

@@ -4,7 +4,6 @@ use pg_raw_parse::nodes;
 impl QueryParser {
     pub(super) fn explain(
         &mut self,
-        cached_ast: &Ast,
         stmt: &nodes::ExplainStmt,
         context: &mut QueryParserContext,
     ) -> Result<Command, Error> {
@@ -19,7 +18,7 @@ impl QueryParser {
         }
 
         let result = match query {
-            Node::SelectStmt(stmt) => self.select(cached_ast, stmt, context),
+            Node::SelectStmt(stmt) => self.select(stmt, context),
             Node::InsertStmt(stmt) => self.insert(stmt.into(), context),
             Node::UpdateStmt(stmt) => self.update(stmt.into(), context),
             Node::DeleteStmt(stmt) => self.delete(stmt.into(), context),
@@ -54,10 +53,8 @@ mod tests {
     use crate::frontend::client::{QueryTimestamps, Sticky};
     use crate::frontend::router::parser::{AstContext, Cache};
     use crate::frontend::{BufferedQuery, ClientRequest, PreparedStatements, RouterContext};
-    use crate::net::{
-        Parameters,
-        messages::{Bind, Parse, Query, bind::Parameter},
-    };
+    use crate::net::messages::{Bind, Parse, Query, bind::Parameter};
+    use crate::parameters::ParameterStore;
     use bytes::Bytes;
     use std::sync::Once;
 
@@ -75,13 +72,15 @@ mod tests {
         enable_expanded_explain();
         let cluster = Cluster::new_test(&config());
         let mut stmts = PreparedStatements::default();
-        let params = Parameters::default();
+        let params = ParameterStore::default();
         let ast_ctx = AstContext::from_cluster(&cluster, &params, QueryTimestamps::default());
 
         let buffered = BufferedQuery::Query(Query::new(sql));
         let ast = Cache::get().query(&buffered, &ast_ctx, &mut stmts).unwrap();
         let mut buffer = ClientRequest::from(vec![Query::new(sql).into()]);
-        buffer.ast = Some(ast);
+        buffer.ast = Some(ast.ast);
+        buffer.cached = ast.cached;
+        buffer.routing_comment = Some(ast.comment);
 
         let ctx = RouterContext::new(&buffer, &cluster, &params, None, Sticky::new()).unwrap();
 
@@ -107,13 +106,15 @@ mod tests {
 
         let cluster = Cluster::new_test(&config());
         let mut stmts = PreparedStatements::default();
-        let params = Parameters::default();
+        let params = ParameterStore::default();
         let ast_ctx = AstContext::from_cluster(&cluster, &params, QueryTimestamps::default());
 
         let buffered = BufferedQuery::Prepared(Parse::new_anonymous(sql));
         let ast = Cache::get().query(&buffered, &ast_ctx, &mut stmts).unwrap();
         let mut buffer: ClientRequest = vec![parse_msg.into(), bind.into()].into();
-        buffer.ast = Some(ast);
+        buffer.ast = Some(ast.ast);
+        buffer.cached = ast.cached;
+        buffer.routing_comment = Some(ast.comment);
 
         let ctx = RouterContext::new(&buffer, &cluster, &params, None, Sticky::new()).unwrap();
 

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use crate::{
-    frontend::router::Route,
+    frontend::router::{Route, parser::DistinctBy},
     net::{
         BackendPid, Bind, Decoder, ReadyForQuery,
         messages::{
@@ -13,14 +13,20 @@ use crate::{
     },
 };
 
-use super::buffer::Buffer;
+use super::buffer::{Buffer, having::HavingInputs};
 
+mod binding;
+mod describe;
 mod error;
 #[cfg(test)]
 mod test;
+mod upgrade;
 mod validator;
 
+pub(crate) use binding::MultiBinding;
+use describe::DescribedBy;
 pub(crate) use error::Error;
+pub(crate) use upgrade::MultiShardUpgrade;
 use validator::Validator;
 
 #[derive(Default, Debug)]
@@ -51,10 +57,6 @@ pub(crate) struct MultiShard {
     shards: usize,
     /// Route the query is taking.
     route: Route,
-    /// Maps positional index in the servers vec to actual shard number.
-    /// When all shards are connected, this is `[0, 1, 2, ...]`.
-    /// When only a subset is connected (e.g. shards 0 and 2), this is `[0, 2]`.
-    shard_indices: Vec<usize>,
     /// In-flight request state.
     request_state: RequestState,
     /// Sorting/aggregate buffer.
@@ -65,38 +67,34 @@ pub(crate) struct MultiShard {
     validator: Validator,
     /// [`Bind`]s waiting for their [`crate::net::BindComplete`], in the order they were sent.
     bound_statements: VecDeque<Bind>,
+    /// Merged `HAVING` operands. The query engine takes them rather than
+    /// borrowing them, because it sends the filter query on this same
+    /// connection, and that request resets this state.
+    having_inputs: Option<HavingInputs>,
+    /// Who asked for each description the shards have yet to send, in the order they were sent.
+    describes: VecDeque<DescribedBy>,
 }
 
 impl MultiShard {
     /// New multi-shard state given the actual shard indices connected.
-    pub(super) fn new(shard_indices: Vec<usize>, route: &Route) -> Self {
-        let shards = shard_indices.len();
+    pub(super) fn new(shards: usize, route: &Route) -> Self {
         Self {
             shards,
-            shard_indices,
             route: route.clone(),
             ..Default::default()
         }
     }
 
-    /// Map a positional index to the actual shard number.
-    ///
-    /// These can diverge since we can connect to less shards than there
-    /// are in the config, while the query parser will produce shard numbers
-    /// relative to all configured shards.
-    ///
-    pub(super) fn shard_number(&self, position: usize) -> usize {
-        self.shard_indices
-            .get(position)
-            .copied()
-            .unwrap_or(position)
-    }
-
     /// Update multi-shard state.
     pub(super) fn update(&mut self, shards: usize, route: &Route) {
         self.reset();
+        self.having_inputs = None;
         self.shards = shards;
         self.route = route.clone();
+    }
+
+    pub(super) fn take_having_inputs(&mut self) -> Option<HavingInputs> {
+        self.having_inputs.take()
     }
 
     /// Update only the shards count without resetting message counters.
@@ -122,6 +120,7 @@ impl MultiShard {
         self.request_state = RequestState::default();
         self.buffer = Buffer::default();
         self.validator.reset();
+        self.describes.clear();
 
         // Intentionally does not reset:
         //  1. Route, to keep routing decision
@@ -152,7 +151,7 @@ impl MultiShard {
             'I' => self.handle_empty_query_response(message)?,
             'D' => self.handle_data_row(message)?,
             'G' => Self::handle_passthrough(message, &mut self.request_state.copy_in, self.shards),
-            'n' => Self::handle_passthrough(message, &mut self.request_state.no_data, self.shards),
+            'n' => self.handle_no_data(message),
             '1' => Self::handle_passthrough(
                 message,
                 &mut self.request_state.parse_complete,
@@ -201,6 +200,17 @@ impl MultiShard {
         self.bound_statements.push_back(bind.clone());
     }
 
+    /// See `Connection::set_binds`.
+    pub(super) fn set_binds<'a>(&mut self, binds: impl Iterator<Item = &'a Bind>) {
+        self.bound_statements.clear();
+        self.bound_statements.extend(binds.cloned());
+    }
+
+    /// Who asked for each description in the request we just sent.
+    fn set_describes(&mut self, describes: VecDeque<DescribedBy>) {
+        self.describes = describes;
+    }
+
     fn handle_ready_for_query(&mut self, message: Message) -> Result<Option<Message>, Error> {
         self.request_state.ready_for_query += 1;
 
@@ -235,7 +245,7 @@ impl MultiShard {
         let cc = CommandComplete::from_bytes(message.to_bytes())?;
 
         // DDL commands don't return rows.
-        let has_rows = if let Some(rows) = cc.rows()? {
+        let has_rows = if let Some(rows) = cc.rows() {
             if self.route.is_omnisharded() {
                 // Only use the first shard's row count for consistency with DataRow.
                 if self.request_state.command_complete_count == 0 {
@@ -259,17 +269,50 @@ impl MultiShard {
             self.buffer.mark_full();
 
             if !self.buffer.is_empty() {
-                self.buffer
-                    .aggregate(
-                        self.route.aggregate(),
-                        &self.decoder,
-                        self.route.aggregate_rewrite_plan(),
-                    )
-                    .map_err(Error::from)?;
+                // Helpers remain in the internal row through aggregation and
+                // sorting, then are removed before client-visible operations.
+                let plan = self.route.projection_rewrite_plan.as_deref();
+                // The client gets the first LIMIT + OFFSET groups, unless HAVING,
+                // DISTINCT ON or DISTINCT remove groups after they're sorted.
+                let drops_groups = plan
+                    .is_some_and(|plan| plan.having.is_some() || plan.distinct_on.is_some())
+                    || matches!(self.route.distinct(), Some(DistinctBy::Row));
+                let limit = self.route.limit();
+                let first = limit
+                    .limit
+                    .filter(|_| !drops_groups)
+                    .map(|count| count.saturating_add(limit.offset.unwrap_or(0)));
+                if let Err(err) = self.buffer.aggregate(
+                    self.route.aggregate(),
+                    &self.decoder,
+                    plan,
+                    first.map(|count| (count, self.route.order_by())),
+                ) {
+                    self.buffer.clear();
+                    return Err(err.into());
+                }
 
                 self.buffer.sort(self.route.order_by(), &self.decoder);
-                self.buffer.distinct(self.route.distinct(), &self.decoder);
-                self.buffer.limit(self.route.limit());
+                match self.buffer.having_inputs(plan, &self.decoder) {
+                    Ok(inputs) => self.having_inputs = inputs,
+                    Err(err) => {
+                        self.buffer.clear();
+                        return Err(err.into());
+                    }
+                }
+                // The DISTINCT ON key can be a helper column.
+                if let Some(distinct_on) = plan.and_then(|plan| plan.distinct_on.as_deref()) {
+                    self.buffer
+                        .distinct_on(distinct_on.columns(), &self.decoder);
+                }
+                self.buffer.drop_helper_columns(plan, &self.decoder);
+                // With HAVING, the query engine applies these to the groups that pass.
+                if self.having_inputs.is_none() {
+                    if matches!(self.route.distinct(), Some(DistinctBy::Row)) {
+                        self.buffer.distinct();
+                    }
+                    self.buffer.limit(self.route.limit());
+                }
             }
 
             if has_rows {
@@ -278,7 +321,7 @@ impl MultiShard {
                 } else {
                     self.request_state.rows
                 };
-                self.request_state.command_complete = Some(cc.rewrite(rows)?.message());
+                self.request_state.command_complete = Some(cc.rewrite(rows).message());
             } else {
                 return Ok(Some(cc.message()));
             }
@@ -310,12 +353,13 @@ impl MultiShard {
         {
             // Only send it to the client once all shards sent it,
             // so we don't get early requests from clients.
-            let plan = self.route.aggregate_rewrite_plan();
-            if plan.is_noop() {
-                forward = Some(message);
-            } else {
-                let client_rd = rd.drop_columns(plan.drop_columns());
-                forward = Some(client_rd.message());
+            if self.client_described() {
+                if let Some(plan) = self.route.projection_rewrite_plan.as_deref() {
+                    let client_rd = rd.drop_columns(plan.drop_columns(&rd));
+                    forward = Some(client_rd.message());
+                } else {
+                    forward = Some(message);
+                }
             }
 
             // The next statement describes a different result set.
@@ -323,6 +367,17 @@ impl MultiShard {
         }
 
         Ok(forward)
+    }
+
+    fn handle_no_data(&mut self, message: Message) -> Option<Message> {
+        let message =
+            Self::handle_passthrough(message, &mut self.request_state.no_data, self.shards)?;
+        self.client_described().then_some(message)
+    }
+
+    /// All shards sent the next description: did the client ask for it?
+    fn client_described(&mut self) -> bool {
+        self.describes.pop_front() != Some(DescribedBy::PgDog)
     }
 
     fn handle_empty_query_response(&mut self, message: Message) -> Result<Option<Message>, Error> {
@@ -346,8 +401,8 @@ impl MultiShard {
 
         if self.shards > 1 {
             // Validate data row consistency.
-            let data_row = DataRow::from_bytes(message.to_bytes())?;
-            self.validator.validate_data_row(&data_row)?;
+            let column_count = DataRow::column_count(message.as_bytes())?;
+            self.validator.validate_column_count(column_count)?;
         }
 
         // INVARIANT: omni dedup relies on Source::Backend carrying a
@@ -410,10 +465,19 @@ impl MultiShard {
     /// Return true if we need to buffer [`DataRow`] messages
     /// received from the servers because we need to post-process them.
     fn should_buffer(&self) -> bool {
+        Self::buffers(self.shards, &self.route)
+    }
+
+    fn buffers(shards: usize, route: &Route) -> bool {
         // 1. We are talking to more than one shard (cross-shard query)
         // 2. The route contains transformations we need to perform, e.g., aggregates, sorting, etc.
         // 3. The route does not concern omnisharded tables which have the same data on all shards
         //    anyway.
-        self.shards > 1 && self.route.requires_post_processing() && !self.route.is_omnisharded()
+        shards > 1 && route.requires_post_processing() && !route.is_omnisharded()
+    }
+
+    /// Box me up, Scotty.
+    pub(super) fn boxed(self) -> Box<Self> {
+        Box::new(self)
     }
 }

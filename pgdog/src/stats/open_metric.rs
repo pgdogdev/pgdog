@@ -3,20 +3,59 @@
 use std::ops::Deref;
 
 use crate::config::config;
+use pgdog_config::Role;
+use pgdog_util::SharedStr;
+
+/// OpenMetrics metric types.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MetricType {
+    #[default]
+    Gauge,
+    Counter,
+}
+
+impl std::fmt::Display for MetricType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gauge => write!(f, "gauge"),
+            Self::Counter => write!(f, "counter"),
+        }
+    }
+}
+
+/// OpenMetrics metric units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetricUnit {
+    Seconds,
+    #[allow(dead_code)] // used in tests
+    Connections,
+}
+
+impl std::fmt::Display for MetricUnit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Seconds => write!(f, "seconds"),
+            Self::Connections => write!(f, "connections"),
+        }
+    }
+}
 
 pub(crate) trait OpenMetric: Send + Sync {
-    fn name(&self) -> String;
+    fn name(&self) -> &'static str;
+
     /// Metric measurement.
-    fn measurements(&self) -> Vec<Measurement>;
+    fn measurements(&self) -> &[Measurement];
+
     /// Metric unit.
-    fn unit(&self) -> Option<String> {
+    fn unit(&self) -> Option<MetricUnit> {
         None
     }
 
-    fn metric_type(&self) -> String {
-        "gauge".into()
+    fn metric_type(&self) -> MetricType {
+        MetricType::Gauge
     }
-    fn help(&self) -> Option<String> {
+
+    fn help(&self) -> Option<&'static str> {
         None
     }
 }
@@ -58,13 +97,90 @@ impl From<u128> for MeasurementType {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum LabelValue {
+    SharedStr(SharedStr),
+    Number(i64),
+    Role(Role),
+}
+
+impl std::fmt::Display for LabelValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SharedStr(value) => value.fmt(f),
+            Self::Number(value) => value.fmt(f),
+            Self::Role(role) => role.fmt(f),
+        }
+    }
+}
+
+impl From<SharedStr> for LabelValue {
+    fn from(value: SharedStr) -> Self {
+        Self::SharedStr(value)
+    }
+}
+
+impl From<&str> for LabelValue {
+    fn from(value: &str) -> Self {
+        Self::SharedStr(value.into())
+    }
+}
+
+impl From<String> for LabelValue {
+    fn from(value: String) -> Self {
+        Self::SharedStr(value.into())
+    }
+}
+
+impl From<Role> for LabelValue {
+    fn from(value: Role) -> Self {
+        Self::Role(value)
+    }
+}
+
+macro_rules! impl_from_number {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl From<$ty> for LabelValue {
+                fn from(value: $ty) -> Self {
+                    Self::Number(value as i64)
+                }
+            }
+        )*
+    };
+}
+
+impl_from_number!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Label {
+    pub(crate) key: &'static str,
+    pub(crate) value: LabelValue,
+}
+
+impl Label {
+    pub(crate) fn new(key: &'static str, value: impl Into<LabelValue>) -> Self {
+        Self {
+            key,
+            value: value.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Measurement {
-    pub(crate) labels: Vec<(String, String)>,
+    pub(crate) labels: Vec<Label>,
     pub(crate) measurement: MeasurementType,
 }
 
 impl Measurement {
+    pub(crate) fn new(measurement: impl Into<MeasurementType>) -> Self {
+        Self {
+            labels: Vec::new(),
+            measurement: measurement.into(),
+        }
+    }
+
     pub(crate) fn render(&self, name: &str) -> String {
         let labels = if self.labels.is_empty() {
             "".into()
@@ -72,7 +188,7 @@ impl Measurement {
             let labels = self
                 .labels
                 .iter()
-                .map(|(name, value)| format!("{}=\"{}\"", name, value))
+                .map(|label| format!("{}=\"{}\"", label.key, label.value))
                 .collect::<Vec<_>>();
             format!("{{{}}}", labels.join(","))
         };
@@ -128,7 +244,7 @@ impl std::fmt::Display for Metric {
         }
 
         for measurement in self.measurements() {
-            writeln!(f, "{}{}", prefix, measurement.render(&name))?;
+            writeln!(f, "{}{}", prefix, measurement.render(name))?;
         }
         Ok(())
     }
@@ -142,29 +258,34 @@ mod test {
 
     #[test]
     fn test_prefix() {
-        struct TestMetric;
+        struct TestMetric {
+            measurement: Measurement,
+        }
 
         impl OpenMetric for TestMetric {
-            fn name(&self) -> String {
-                "test".into()
+            fn name(&self) -> &'static str {
+                "test"
             }
 
-            fn measurements(&self) -> Vec<Measurement> {
-                vec![Measurement {
-                    labels: vec![],
-                    measurement: MeasurementType::Integer(5),
-                }]
+            fn measurements(&self) -> &[Measurement] {
+                std::slice::from_ref(&self.measurement)
             }
         }
 
-        let render = Metric::new(TestMetric {}).to_string();
+        let metric = TestMetric {
+            measurement: Measurement::new(5i64),
+        };
+        let render = Metric::new(metric).to_string();
         assert_eq!(render.lines().last().unwrap(), "test 5");
 
         let mut cfg = ConfigAndUsers::default();
         cfg.config.general.openmetrics_namespace = Some("pgdog.".into());
         config::set(cfg).unwrap();
 
-        let render = Metric::new(TestMetric {}).to_string();
+        let metric = TestMetric {
+            measurement: Measurement::new(5i64),
+        };
+        let render = Metric::new(metric).to_string();
         assert_eq!(render.lines().next().unwrap(), "# TYPE pgdog.test gauge");
         assert_eq!(render.lines().last().unwrap(), "pgdog.test 5");
     }
@@ -173,8 +294,8 @@ mod test {
     fn measurement_render_formats_labels() {
         let measurement = Measurement {
             labels: vec![
-                ("role".into(), "primary".into()),
-                ("shard".into(), "0".into()),
+                Label::new("role", Role::Primary),
+                Label::new("shard", 0usize),
             ],
             measurement: MeasurementType::Integer(42),
         };

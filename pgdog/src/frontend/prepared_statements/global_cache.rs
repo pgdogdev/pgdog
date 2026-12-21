@@ -1,9 +1,6 @@
 use crate::{
-    frontend::{RewritePlan, router::parser::rewrite::statement::plan::GeneratedParam},
-    net::{
-        Prepare,
-        messages::{Parse, RowDescription},
-    },
+    frontend::router::parser::rewrite::statement::plan::BindParams,
+    net::{Prepare, messages::Parse},
     stats::memory::MemoryUsage,
 };
 use std::collections::hash_map::HashMap;
@@ -12,6 +9,10 @@ use bytes::Bytes;
 use fnv::FnvHashSet as HashSet;
 
 use super::*;
+
+fn cross_shard_variant_name(name: &str) -> String {
+    format!("{name}_cross_shard")
+}
 
 /// Global prepared statements cache.
 ///
@@ -22,14 +23,14 @@ use super::*;
 ///    Statements created by SQL `PREPARE` carry a key of their own, so they are
 ///    never handed to a second client.
 ///
-/// 2. Mapping between the global unique names and Parse & RowDescription messages
-///    used to prepare the statement on server connections and to decode
-///    results returned by executing those statements in a multi-shard context.
+/// 2. Mapping between the global unique names and Parse messages
+///    used to prepare the statement on server connections.
 ///
 #[derive(Default, Debug, Clone)]
 pub(crate) struct GlobalCache {
     statements: HashMap<CacheKey, CachedStmt>,
     names: HashMap<String, Statement>,
+    cross_shard_variants: HashMap<String, Statement>,
     unused: HashSet<Counter>,
     counter: Counter,
 }
@@ -38,12 +39,20 @@ impl MemoryUsage for GlobalCache {
     fn memory_usage(&self) -> usize {
         self.statements.memory_usage()
             + self.names.memory_usage()
+            + self.cross_shard_variants.memory_usage()
             + self.counter.memory_usage()
             + self.unused.capacity() * 1usize.memory_usage()
     }
 }
 
 impl GlobalCache {
+    pub(crate) fn existing_cross_shard_variant_name(&self, name: &str) -> Option<String> {
+        let variant_name = cross_shard_variant_name(name);
+        self.cross_shard_variants
+            .contains_key(&variant_name)
+            .then_some(variant_name)
+    }
+
     /// Record a Parse message with the global cache and return a globally unique
     /// name PgDog is using for that statement.
     ///
@@ -72,7 +81,6 @@ impl GlobalCache {
                 client_params: None,
             },
             cache_key: cache_key.clone(),
-            row_description: None,
         };
 
         self.insert_internal(&name, cache_key, statement);
@@ -89,12 +97,8 @@ impl GlobalCache {
         &mut self,
         original_query: Bytes,
         rewritten_query: Option<Bytes>,
-        // TODO: I think we should just pass `unique_ids` in here by itself.
-        //       Otherwise, it could be easily confused to want
-        //       to use `RewritePlan` for `offset_plan` too (which isn't possible; see comment below)
-        rewrite_plan: &RewritePlan,
         offset_plan: Option<OffsetPlan>,
-        generated_params: Vec<GeneratedParam>,
+        bind_params: BindParams,
     ) -> (bool, Prepare) {
         let cache_key = CacheKey::Simple {
             query: original_query.clone(),
@@ -117,14 +121,12 @@ impl GlobalCache {
         let statement = Statement {
             stmt: StatementType::Prepare(PreparedPlan {
                 prepare: prepare.clone(),
-                unique_ids: rewrite_plan.unique_ids,
                 // The reason this isn't using [`rewrite_plan.offset`] is that in `rewrite_single_prepared`,
                 // for `PrepareStmt`, we don't set `offset` on`RewritePlan` yet. We only attach `offset`
                 // to the plan for `ExecuteStmt`, and we need access to `OffsetPlan` for both here.
                 offset_plan,
-                generated_params,
+                bind_params,
             }),
-            row_description: None,
             cache_key: cache_key.clone(),
         };
 
@@ -140,20 +142,44 @@ impl GlobalCache {
         }
     }
 
+    /// Keep helper-bearing SQL separate from the base statement so direct
+    /// executions and client-visible metadata retain the original shape.
+    pub(crate) fn cross_shard_variant(&mut self, name: &str, query: &str) -> Option<String> {
+        if let Some(variant_name) = self.existing_cross_shard_variant_name(name) {
+            return Some(variant_name);
+        }
+        let client_params = self.client_params(name);
+        let variant_name = cross_shard_variant_name(name);
+
+        let mut parse = self.rewritten_parse(name)?;
+        parse.rename(&variant_name);
+        parse.set_query(query);
+        let cache_key = CacheKey::Extended {
+            query: parse.query_ref(),
+            data_types: parse.data_types_ref(),
+        };
+        self.cross_shard_variants.insert(
+            variant_name.clone(),
+            Statement {
+                stmt: StatementType::Parse {
+                    parse,
+                    rewrite: None,
+                    client_params,
+                },
+                cache_key,
+            },
+        );
+
+        Some(variant_name)
+    }
+
     /// Number of parameters the client's original statement has
     /// (if we re-write, we must catch and not send back the extra cols ParameterDescriptions)
     pub(crate) fn client_params(&self, name: &str) -> Option<u16> {
-        self.names.get(name).and_then(|stmt| stmt.client_params())
-    }
-
-    /// Client sent a Describe for a prepared statement and received a RowDescription.
-    /// We record the RowDescription for later use by the results decoder.
-    pub(crate) fn insert_row_description(&mut self, name: &str, row_description: RowDescription) {
-        if let Some(entry) = self.names.get_mut(name)
-            && entry.row_description.is_none()
-        {
-            entry.row_description = Some(row_description);
-        }
+        self.cross_shard_variants
+            .get(name)
+            .or_else(|| self.names.get(name))
+            .and_then(|stmt| stmt.client_params())
     }
 
     /// Get the Parse message for a globally unique prepared statement
@@ -180,8 +206,9 @@ impl GlobalCache {
     /// Used for preparing this statement on a server connection.
     ///
     pub(crate) fn rewritten_parse(&self, name: &str) -> Option<Parse> {
-        self.names
+        self.cross_shard_variants
             .get(name)
+            .or_else(|| self.names.get(name))
             .and_then(|p| p.rewritten_parse().clone().or(p.parse()))
     }
 
@@ -192,14 +219,6 @@ impl GlobalCache {
             .get(name)
             .map(|p| p.rewritten_parse().is_some())
             .unwrap_or_default()
-    }
-
-    /// Get the RowDescription message for the prepared statement.
-    ///
-    /// It can be used to decode results received from executing the prepared
-    /// statement.
-    pub(crate) fn row_description(&self, name: &str) -> Option<RowDescription> {
-        self.names.get(name).and_then(|p| p.row_description.clone())
     }
 
     /// Number of prepared statements in the local cache.
@@ -254,6 +273,18 @@ impl GlobalCache {
         // unused will hold the remaining elements that was not extracted above
         self.unused = unused;
 
+        // Shrink when the map is less than 25% full.
+        let shrink = self.statements.len() < self.statements.capacity() / 4;
+
+        // Give the allocator a chance to clean up,
+        // especially after large bursts of new statements.
+        if shrink {
+            self.unused.shrink_to_fit();
+            self.statements.shrink_to_fit();
+            self.cross_shard_variants.shrink_to_fit();
+            self.names.shrink_to_fit();
+        }
+
         removed
     }
 
@@ -271,6 +302,8 @@ impl GlobalCache {
     fn remove(&mut self, name: &str) {
         if let Some(stmt) = self.names.remove(name) {
             self.statements.remove(stmt.cache_key());
+            self.cross_shard_variants
+                .remove(&cross_shard_variant_name(name));
         }
     }
 
@@ -349,6 +382,57 @@ mod test {
     }
 
     #[test]
+    fn cross_shard_variant_is_owned_by_base_statement() {
+        let mut cache = GlobalCache::default();
+        let (_, base) = cache.insert(&Parse::named(
+            "client",
+            "SELECT AVG(value) FROM measurements",
+        ));
+
+        let variant = cache
+            .cross_shard_variant(
+                &base,
+                "SELECT AVG(value), COUNT(value) AS __pgdog_count_col0 FROM measurements",
+            )
+            .unwrap();
+        assert_eq!(variant, format!("{base}_cross_shard"));
+        assert_eq!(
+            cache.existing_cross_shard_variant_name(&base).as_deref(),
+            Some(variant.as_str())
+        );
+        assert_eq!(
+            cache.rewritten_parse(&base).unwrap().query(),
+            "SELECT AVG(value) FROM measurements"
+        );
+        assert!(
+            cache
+                .rewritten_parse(&variant)
+                .unwrap()
+                .query()
+                .contains("__pgdog_count_col0")
+        );
+        assert_eq!(cache.len(), 1, "variant is not a second logical statement");
+
+        cache.close(&base);
+        assert_eq!(cache.close_unused(0), 1);
+        assert!(cache.rewritten_parse(&variant).is_none());
+    }
+
+    #[test]
+    fn cross_shard_variant_preserves_client_parameter_count() {
+        let mut cache = GlobalCache::default();
+        let (_, base) = cache.insert(&Parse::named("client", "SELECT $1"));
+        cache.rewrite(&Parse::named(&base, "SELECT $1, $2::bigint"), 1);
+
+        let variant = cache
+            .cross_shard_variant(&base, "SELECT $1, $2::bigint")
+            .unwrap();
+
+        assert_eq!(cache.client_params(&base), Some(1));
+        assert_eq!(cache.client_params(&variant), Some(1));
+    }
+
+    #[test]
     fn test_prep_stmt_cache_close() {
         let mut cache = GlobalCache::default();
         let parse = Parse::named("test", "SELECT $1");
@@ -396,9 +480,8 @@ mod test {
         let query = Bytes::from("PREPARE __pgdog_template_name AS SELECT $1");
         let parse = Parse::named("client_stmt", "SELECT $1");
 
-        let (_, first) =
-            cache.insert_prepare(query.clone(), None, &RewritePlan::default(), None, vec![]);
-        let (_, second) = cache.insert_prepare(query, None, &RewritePlan::default(), None, vec![]);
+        let (_, first) = cache.insert_prepare(query.clone(), None, None, vec![].into());
+        let (_, second) = cache.insert_prepare(query, None, None, vec![].into());
 
         assert_eq!(first, second);
         assert_eq!(cache.len(), 1);

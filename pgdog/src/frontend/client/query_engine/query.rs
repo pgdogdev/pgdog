@@ -1,18 +1,21 @@
 use tracing::{info, trace};
 
 use crate::{
+    backend::Error as BackendError,
     frontend::{
         client::{TransactionType, transaction_type::Transaction},
         router::parser::{explain_trace::ExplainTrace, rewrite::statement::plan::RewriteResult},
     },
     net::{
-        DataRow, FromBytes, Message, Protocol, ProtocolMessage, Query, ReadyForQuery,
-        RowDescription, ToBytes, TransactionState,
+        DataRow, FromBytes, Message, ParseComplete, Protocol, ProtocolMessage, Query,
+        ReadyForQuery, RowDescription, ToBytes, TransactionState,
     },
+    parameters::is_session_identity,
     state::State,
-    util::safe_timeout,
+    util::safe_timeout_from,
 };
 
+use tokio::time::Instant;
 use tracing::{debug, error};
 
 use super::hooks::schema::schema_changed;
@@ -23,10 +26,16 @@ impl QueryEngine {
     pub(super) async fn execute(
         &mut self,
         context: &mut QueryEngineContext<'_>,
+        // FIXME(sage): `mut` only used to set the route on same shard insert split. Should be done
+        // earlier
+        client_request: &mut ClientRequest,
         query_planner: Option<RewriteResult>,
     ) -> Result<(), Error> {
         // Check that we're not in a transaction error state.
-        if !self.transaction_error_check(context).await? {
+        if !self
+            .transaction_error_check(context, client_request)
+            .await?
+        {
             return Ok(());
         }
 
@@ -38,35 +47,41 @@ impl QueryEngine {
 
         // Check if we need to do 2pc automatically
         // for single-statement writes.
-        self.two_pc_check(context);
+        self.two_pc_check(context, client_request)?;
 
-        // We need to run a query now.
-        if context.in_transaction() || context.client_request.route().is_lock_session() {
-            // Connect to one shard if not sharded or to all shards
-            // for a cross-shard transaction.
-            //
-            // We also do this for advisory locks. Otherwise, we'd be pinned to one shard,
-            // and if we get a hash for a different one next query around, we'd be stuck
-            // at a point where we would have to refuse it (thus, maintaining all
-            // connections gives us freedom to fix that)
-            if !self.connect_transaction(context).await? {
-                return Ok(());
-            }
-        } else if !self.connect(context, None).await? {
+        // Rewriter can tell us how many shards we need.
+        let rewrite_connect_route = query_planner
+            .as_ref()
+            .and_then(|rewrite| rewrite.connect_route())
+            .map(|mut route| {
+                route.label.clone_from(&client_request.route().label);
+                route
+            });
+
+        let connect_route = if let Some(ref rewrite_connect_route) = rewrite_connect_route {
+            rewrite_connect_route
+        } else {
+            client_request.route()
+        };
+
+        // Sync-only requests should only be sent to currently connected shards.
+        let connect = connect_route.needs_backend() && !client_request.is_sync_only();
+
+        if connect && !self.connect(context, connect_route).await? {
             return Ok(());
         }
 
         // Check we can run this query.
-        if !self.cross_shard_check(context).await? {
+        if !self.cross_shard_check(context, client_request).await? {
             return Ok(());
         }
 
         self.hooks.after_connected(context, &self.backend)?;
 
         // Set response format.
-        for msg in context.client_request.messages.iter() {
+        for msg in &client_request.messages {
             if let ProtocolMessage::Bind(bind) = msg {
-                self.backend.bind(bind)?
+                self.backend.bind(bind);
             }
         }
 
@@ -75,9 +90,10 @@ impl QueryEngine {
         let query_timeout = context.timeouts.query_timeout(&State::Active);
 
         let result = tokio::select! {
-            result = safe_timeout(
+            result = safe_timeout_from(
+                context.query_start,
                 query_timeout,
-                self.client_server_exchange(context, query_planner),
+                Box::pin(self.client_server_exchange(context, client_request, query_planner)),
             ) => {
                 result
             }
@@ -111,170 +127,181 @@ impl QueryEngine {
     async fn client_server_exchange(
         &mut self,
         context: &mut QueryEngineContext<'_>,
+        client_request: &mut ClientRequest,
         rewrite_result: Option<RewriteResult>,
     ) -> Result<(), Error> {
         match rewrite_result {
             Some(RewriteResult::InsertSplit(requests)) => {
-                Box::pin(multi_step::InsertMulti::from_engine(self, requests).execute(context))
+                Box::pin(
+                    multi_step::InsertMulti::from_engine(self, requests)
+                        .execute(context, client_request),
+                )
+                .await?;
+            }
+
+            Some(RewriteResult::Subquery(subquery)) => {
+                // We get to here when detecting a Subquery in a top-level statement; this isn't recursed.
+                // Thus, we should now fetch the Bind, if present, and pass it in (at the top-level),
+                // so that we can supply the very top level's Bind to all sub-levels.
+
+                match multi_step::SubqueryMulti::new(subquery, client_request)
+                    .execute(self, context)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(err @ multi_step::Error::Subquery(_)) => {
+                        if let Some(transaction) = context.transaction.as_mut() {
+                            transaction.set_error();
+                        }
+                        self.error_response(
+                            context,
+                            client_request,
+                            ErrorResponse::unsupported(&err),
+                        )
+                        .await?;
+                    }
+                    // If Postgres returns errors while we fetch rows (e.g., division by zero in the SELECT of a subquery), we return those errors to the client
+                    Err(multi_step::Error::Execution(error)) => {
+                        if let Some(transaction) = context.transaction.as_mut() {
+                            transaction.set_error();
+                        }
+
+                        if client_request
+                            .messages
+                            .iter()
+                            .any(|message| matches!(message, ProtocolMessage::Parse(_)))
+                        {
+                            let bytes_sent = context.stream.send(&ParseComplete).await?;
+                            self.stats.sent(bytes_sent);
+                        }
+
+                        self.error_response(context, client_request, *error).await?;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+
+            Some(RewriteResult::InPlace { .. }) | None
+                if let Some(plan) = client_request
+                    .route()
+                    .projection_rewrite_plan
+                    .as_ref()
+                    .filter(|plan| plan.having.is_some())
+                    .cloned() =>
+            {
+                Box::pin(multi_step::HavingMulti::new(self, plan).execute(context, client_request))
                     .await?;
             }
 
             Some(RewriteResult::InPlace { .. }) | None => {
                 self.backend
-                    .handle_client_request(context.client_request, &mut self.router, self.streaming)
+                    .handle_client_request(client_request, &mut self.router, self.streaming)
                     .await?;
 
                 while self.backend.has_more_messages()
                     && !self.backend.in_copy_mode()
                     && !self.streaming
                 {
-                    let message = self.read_server_message().await?;
-                    self.process_server_message(context, message).await?;
+                    match self.read_server_message().await {
+                        Ok(message) => self.process_server_message(context, message).await?,
+                        Err(err) => {
+                            if err.is_unsupported() {
+                                if let Some(transaction) = context.transaction.as_mut() {
+                                    transaction.set_error();
+                                }
+                                self.error_response(
+                                    context,
+                                    client_request,
+                                    ErrorResponse::unsupported(&err),
+                                )
+                                .await?;
+                                return Ok(());
+                            } else {
+                                return Err(err.into());
+                            }
+                        }
+                    }
                 }
             }
 
             Some(RewriteResult::ShardingKeyUpdate(sharding_key_update)) => {
-                Box::pin(multi_step::UpdateMulti::new(self, &sharding_key_update).execute(context))
-                    .await?;
+                Box::pin(
+                    multi_step::UpdateMulti::new(self, &sharding_key_update)
+                        .execute(context, client_request),
+                )
+                .await?;
             }
         }
 
         Ok(())
     }
 
-    pub(crate) async fn read_server_message(&mut self) -> Result<Message, Error> {
-        Ok(self.backend.read().await?)
+    pub(crate) async fn read_server_message(&mut self) -> Result<Message, BackendError> {
+        self.backend.read().await
     }
 
+    /// Handle a message received from Postgres.
     pub(crate) async fn process_server_message(
         &mut self,
         context: &mut QueryEngineContext<'_>,
         mut message: Message,
     ) -> Result<(), Error> {
         self.streaming = message.streaming();
-
         let code = message.code();
-        let payload = if code == 'T' {
-            Some(message.payload())
-        } else {
-            None
-        };
-        let has_more_messages = self.backend.has_more_messages();
 
-        if let Some(bytes) = payload
-            && let Some(state) = self.pending_explain.as_mut()
-        {
-            match RowDescription::from_bytes(bytes) {
-                Ok(row_description) => {
-                    state.capture_row_description(row_description);
+        match code {
+            'T' => {
+                if let Some(ref mut state) = self.pending_explain {
+                    if let Ok(rd) = RowDescription::from_bytes(message.payload()) {
+                        state.capture_row_description(rd);
+                    } else {
+                        state.annotated = true;
+                    }
                 }
-                _ => {
+            }
+
+            'D' => {
+                // N.B. Call this before self.cleanup_backend(), since `cleanup_backend()` resets
+                // the router and the command state.
+                self.handle_advisory_locks(&message);
+                self.result_row_counter += 1;
+            }
+
+            'C' => {
+                self.backend
+                    .statement_completed(self.router.command().route());
+                self.emit_explain_rows(context).await?;
+                self.result_row_counter = 0;
+            }
+
+            'E' => {
+                if matches!(self.router.command(), Command::Set { .. }) {
+                    self.set_failed();
+                }
+                self.result_row_counter = 0;
+                if let Some(ref mut state) = self.pending_explain {
                     state.annotated = true;
                 }
-            }
-        }
 
-        if code == 'C' {
-            self.emit_explain_rows(context).await?;
-        }
-
-        if code == 'E' {
-            if let Some(state) = self.pending_explain.as_mut() {
-                state.annotated = true;
+                self.pending_explain = None;
             }
-            self.pending_explain = None;
+
+            'Z' => {
+                // Before `handle_ready_for_query`, which resets the router.
+                self.record_sets(context.in_transaction());
+                let state = ReadyForQuery::from_bytes(message.to_bytes())?.state()?;
+                self.handle_ready_for_query(context, state, &mut message)
+                    .await?;
+            }
+
+            _ => (),
         }
 
         // Messages that we need to send to the client immediately.
         // ReadyForQuery (B) | CopyInResponse (B) | ErrorResponse(B) | NoticeResponse(B) | NotificationResponse (B)
         let flush = matches!(code, 'Z' | 'G' | 'E' | 'N' | 'A')
-            || !has_more_messages
+            || (!self.backend.has_more_messages() && !self.defer_flush)
             || message.streaming();
-
-        // Server finished executing a query.
-        // ReadyForQuery (B)
-        if code == 'Z' {
-            self.stats.query();
-
-            let mut two_pc_auto = false;
-            let state = ReadyForQuery::from_bytes(message.to_bytes())?.state()?;
-
-            match state {
-                TransactionState::Error => {
-                    let error_state = match context.transaction.map(|t| t.transaction_type()) {
-                        Some(TransactionType::ReadOnly) => {
-                            Some(Transaction::new(TransactionType::ErrorReadOnly))
-                        }
-                        Some(TransactionType::ReadWrite | TransactionType::Implicit) => {
-                            Some(Transaction::new(TransactionType::ErrorReadWrite))
-                        }
-                        _ => None,
-                    };
-                    context.transaction = error_state;
-                    if self.two_pc.auto() {
-                        self.end_two_pc(true).await?;
-                        // TODO: this records a 2pc transaction in client
-                        // stats anyway but not on the servers. Is this what we want?
-                        two_pc_auto = true;
-                    }
-                }
-
-                TransactionState::Idle => {
-                    context.transaction = None;
-                }
-
-                TransactionState::InTrasaction => {
-                    if self.two_pc.auto() {
-                        self.end_two_pc(false).await?;
-                        two_pc_auto = true;
-                    }
-                    match context.transaction.map(|t| t.transaction_type()) {
-                        // Query parser is disabled, so the server is responsible for telling us
-                        // we started a transaction.
-                        None => {
-                            context.transaction =
-                                Some(Transaction::new(TransactionType::ReadWrite));
-                        }
-
-                        // Restore transaction state after rollback to savepoint.
-                        Some(TransactionType::ErrorReadOnly) => {
-                            context.transaction = Some(Transaction::new(TransactionType::ReadOnly));
-                        }
-
-                        Some(TransactionType::ErrorReadWrite) => {
-                            context.transaction =
-                                Some(Transaction::new(TransactionType::ReadWrite));
-                        }
-
-                        _ => (),
-                    }
-                }
-            }
-
-            if two_pc_auto {
-                // In auto mode, 2pc transaction was started automatically
-                // without the client's knowledge. We need to return a regular RFQ
-                // message and close the transaction.
-                context.transaction = None;
-                message = ReadyForQuery::in_transaction(false).message();
-            }
-
-            self.stats.idle(context.in_transaction());
-            // N.B. Call this before self.cleanup_backend(), since `cleanup_backend()` resets
-            // the router and the command state.
-            self.advisory_locks
-                .merge(self.router.command().route().advisory_locks());
-
-            if let Some(change) = self.router.command().route().temp_table_change.as_ref() {
-                self.temp_tables.update(change, context.in_transaction());
-            }
-
-            self.check_lock();
-
-            if !context.in_transaction() {
-                self.stats.transaction(two_pc_auto);
-            }
-        }
 
         self.stats.sent(message.len());
 
@@ -283,10 +310,21 @@ impl QueryEngine {
 
         // Pipelined requests only return
         // one ReadyForQuery message.
-        let drop_message = message.code() == 'Z'
+        let mut drop_message = message.code() == 'Z'
             && !context.pipeline.is_done()
             && context.pipeline.is_simple()
             && !context.in_error(); // On error, pipeline is done executing.
+
+        // TODO(jkaczman): these constants can go in a new crate (waiting to rebase off main for the whole stack first)
+        const BIND_COMPLETE_CODE: char = '2';
+        const PARSE_COMPLETE_CODE: char = '1';
+        const NO_DATA_CODE: char = 'n';
+        let not_allowed = &[BIND_COMPLETE_CODE, PARSE_COMPLETE_CODE, NO_DATA_CODE];
+
+        drop_message = drop_message
+            || (context.drop_extended_parse_and_bind
+                && (not_allowed.iter().find(|e| message.code() == **e).is_some()));
+
         if !drop_message {
             trace!("{:#?} >>> {:?}", message, context.stream.peer_addr());
 
@@ -297,10 +335,101 @@ impl QueryEngine {
             }
         }
 
-        if code == 'Z' {
-            self.pending_explain = None;
-        }
         self.hooks.on_server_message(context, &message)?;
+
+        Ok(())
+    }
+
+    async fn handle_ready_for_query(
+        &mut self,
+        context: &mut QueryEngineContext<'_>,
+        state: TransactionState,
+        message: &mut Message,
+    ) -> Result<(), Error> {
+        let now = self
+            .backend
+            .take_last_query_exec_time()
+            .filter(|ready_for_query_at| *ready_for_query_at >= context.query_start)
+            .unwrap_or_else(Instant::now);
+
+        self.pending_explain = None;
+        self.stats.query(now);
+
+        let mut two_pc_auto = false;
+
+        match state {
+            TransactionState::Error => {
+                if let Some(transaction) = context.transaction.as_mut() {
+                    transaction.set_error();
+                }
+                if self.two_pc.auto() {
+                    self.end_two_pc(true).await?;
+                    // TODO: this records a 2pc transaction in client
+                    // stats anyway but not on the servers. Is this what we want?
+                    two_pc_auto = true;
+                }
+            }
+
+            TransactionState::Idle => {
+                context.transaction = None;
+                self.backend.end_transaction();
+            }
+
+            TransactionState::InTransaction => {
+                if self.two_pc.auto() {
+                    self.end_two_pc(false).await?;
+                    two_pc_auto = true;
+                }
+                match context.transaction.map(|t| t.transaction_type()) {
+                    // Query parser is disabled, so the server is responsible for telling us
+                    // we started a transaction.
+                    None => {
+                        context.transaction = Some(Transaction::started_at(
+                            TransactionType::ReadWrite,
+                            context.statement_start.time(),
+                        ));
+                    }
+
+                    // Restore transaction state after rollback to savepoint.
+                    Some(TransactionType::ErrorReadOnly) => {
+                        context.transaction = Some(Transaction::started_at(
+                            TransactionType::ReadOnly,
+                            context.statement_start.time(),
+                        ));
+                    }
+
+                    Some(TransactionType::ErrorReadWrite) => {
+                        context.transaction = Some(Transaction::started_at(
+                            TransactionType::ReadWrite,
+                            context.statement_start.time(),
+                        ));
+                    }
+
+                    _ => (),
+                }
+            }
+        }
+
+        if two_pc_auto {
+            // In auto mode, 2pc transaction was started automatically
+            // without the client's knowledge. We need to return a regular RFQ
+            // message and close the transaction.
+            *message = ReadyForQuery::in_transaction(false).message();
+            context.transaction = None;
+        }
+
+        self.stats.idle(context.in_transaction());
+
+        if let Some(change) = self.router.command().route().temp_table_change.as_ref() {
+            self.temp_tables.update(change, context.in_transaction());
+        }
+
+        // In case the advisory lock was inside a INSERT/UPDATE CTE which didn't return a row.
+        self.handle_advisory_locks(message);
+
+        if !context.in_transaction() {
+            self.stats.transaction(two_pc_auto, now);
+        }
 
         Ok(())
     }
@@ -331,6 +460,25 @@ impl QueryEngine {
         }
 
         Ok(())
+    }
+
+    /// The server ran the client's SETs, so record them on the server.
+    /// The next client is then synced against what the server actually has.
+    fn record_sets(&mut self, in_transaction: bool) {
+        if let Command::Set { params, .. } = self.router.command() {
+            for param in params {
+                self.backend.record_set(param, in_transaction);
+            }
+        }
+    }
+
+    /// A SET failed. Earlier SETs in the same request may have been rolled back,
+    /// or applied on some shards only, so the recorded state can't be trusted.
+    /// Reset the server when it goes back to the pool.
+    #[cold]
+    #[inline(never)]
+    fn set_failed(&mut self) {
+        self.backend.mark_dirty();
     }
 
     pub(super) async fn cleanup_backend(
@@ -371,9 +519,13 @@ impl QueryEngine {
             // Update client params with values
             // sent from the server using ParameterStatus(B) messages.
             if !changed_params.is_empty() {
-                for (name, value) in changed_params.iter() {
+                // The client's own SET statements are the source of truth for its identity.
+                for (name, value) in changed_params
+                    .iter()
+                    .filter(|(name, _)| !is_session_identity(name.as_str()))
+                {
                     debug!("setting client's \"{}\" to {}", name, value);
-                    context.params.insert(name.clone(), value.clone());
+                    context.params.set(name, value.clone());
                 }
                 self.comms.update_params(context.params);
             }
@@ -386,6 +538,7 @@ impl QueryEngine {
     async fn cross_shard_check(
         &mut self,
         context: &mut QueryEngineContext<'_>,
+        client_request: &ClientRequest,
     ) -> Result<bool, Error> {
         // Admin database queries are not checked.
         if context.admin {
@@ -410,7 +563,7 @@ impl QueryEngine {
         if !cross_shard_disabled {
             return Ok(true);
         }
-        let query_is_cross_shard = context.client_request.route().is_cross_shard();
+        let query_is_cross_shard = client_request.route().is_cross_shard();
 
         // The query is direct-to-shard, we're good.
         if !query_is_cross_shard {
@@ -418,7 +571,7 @@ impl QueryEngine {
         }
 
         let connected_shards = self.backend.connected_servers();
-        let is_executable = context.client_request.is_executable();
+        let is_executable = client_request.is_executable();
 
         // This is a Parse-only request, so it's safe
         // to route it to any shard - it won't do any damage
@@ -434,9 +587,10 @@ impl QueryEngine {
         // until client disconnects. We don't want this check to trigger on queries that we think
         // should be cross-shard (e.g. BEGIN, COMMIT) but aren't really.
         if connected_shards == 0 || connected_shards > 1 {
-            let query = context.client_request.query()?;
+            let query = client_request.query()?;
             self.error_response(
                 context,
+                client_request,
                 ErrorResponse::cross_shard_disabled(query.as_ref().map(|q| q.query())),
             )
             .await?;
@@ -451,7 +605,11 @@ impl QueryEngine {
         Ok(true)
     }
 
-    fn two_pc_check(&mut self, context: &mut QueryEngineContext<'_>) {
+    fn two_pc_check(
+        &mut self,
+        context: &mut QueryEngineContext<'_>,
+        client_request: &ClientRequest,
+    ) -> Result<(), Error> {
         let enabled = self
             .backend
             .cluster()
@@ -459,36 +617,37 @@ impl QueryEngine {
             .unwrap_or_default();
 
         if enabled
-            && context.client_request.route().should_2pc()
-            && self.begin_stmt.is_none()
-            && context.client_request.is_executable()
+            && client_request.route().should_2pc()
+            && !self.backend.in_buffered_transaction()
+            && client_request.is_executable()
             && !context.in_transaction()
         {
             debug!("[2pc] enabling automatic transaction");
             self.two_pc.set_auto();
-            self.begin_stmt = Some(BufferedQuery::Query(Query::new("BEGIN")));
+            self.backend
+                .start_transaction(false, BufferedQuery::Query(Query::new("BEGIN")))?;
         }
+
+        Ok(())
     }
 
     async fn transaction_error_check(
         &mut self,
         context: &mut QueryEngineContext<'_>,
+        client_request: &ClientRequest,
     ) -> Result<bool, Error> {
-        let shards = match self.backend.shards() {
-            Ok(shards) => shards,
-            _ => {
-                return Ok(true);
-            }
-        };
-        if shards > 1 // This check only matters for cross-shard queries
-            && context.in_error()
+        if context.in_error()
             && !context.rollback
-            && context.client_request.is_executable()
-            && !context.client_request.route().rollback_savepoint()
+            && client_request.is_executable()
+            && !client_request.route().rollback_savepoint()
+            && client_request
+                .ast
+                .as_ref()
+                .is_some_and(|ast| ast.ast.stmts().next().is_some())
         {
             let error = ErrorResponse::in_failed_transaction();
 
-            self.error_response(context, error).await?;
+            self.send_error_response(context, error).await?;
 
             Ok(false)
         } else {
@@ -499,18 +658,25 @@ impl QueryEngine {
     pub(super) async fn error_response(
         &mut self,
         context: &mut QueryEngineContext<'_>,
+        client_request: &ClientRequest,
         mut error: ErrorResponse,
     ) -> Result<(), Error> {
-        error!("{:?} [{:?}]", error.message, context.stream.peer_addr());
-
         // Attach query context.
         if error.detail.is_none() {
-            let query = context
-                .client_request
-                .query()?
-                .map(|q| q.query().to_owned());
+            let query = client_request.query()?.map(|q| q.query().to_owned());
             error.detail = Some(query.unwrap_or_default());
         }
+
+        self.send_error_response(context, error).await
+    }
+
+    /// Send an error without adding fields to PostgreSQL-compatible responses.
+    pub(super) async fn send_error_response(
+        &mut self,
+        context: &mut QueryEngineContext<'_>,
+        error: ErrorResponse,
+    ) -> Result<(), Error> {
+        error!("{:?} [{:?}]", error.message, context.stream.peer_addr());
 
         self.hooks.on_engine_error(context, &error)?;
 

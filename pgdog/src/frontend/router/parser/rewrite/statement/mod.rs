@@ -3,28 +3,34 @@
 use crate::backend::schema::Schema;
 use crate::config::config;
 use crate::frontend::PreparedStatements;
-use crate::frontend::router::parser::rewrite::statement::plan::GeneratedParam;
+use crate::frontend::router::parser::rewrite::statement::plan::{BindParam, BindParams};
 use crate::net::parameter::ParameterValue;
 use crate::{backend::ShardingSchema, frontend::client::QueryTimestamps};
 use pg_raw_parse::{Node, NodeMut, make, nodes, transform, walk};
 
 pub(crate) mod aggregate;
 pub(crate) mod auto_id;
+pub(crate) mod distinct_on;
 pub(crate) mod error;
+pub(crate) mod group_by;
+mod having;
 pub(crate) mod insert;
+pub(crate) mod insert_split_plan;
 pub(crate) mod nextval;
 pub(crate) mod non_deterministic_funcs;
 pub(crate) mod offset;
+pub(crate) mod order_by;
 pub(crate) mod plan;
+pub(crate) mod projection;
 pub(crate) mod simple_prepared;
+pub(crate) mod subquery;
 pub(crate) mod unique_id;
 pub(crate) mod update;
 
 pub(crate) use error::Error;
-pub(crate) use insert::InsertSplit;
 use pgdog_config::RewriteMode;
 //use pgdog_config::RewriteMode;
-use plan::GeneratedId;
+pub(crate) use insert_split_plan::InsertSplitRewriteResult;
 pub(crate) use plan::RewritePlan;
 pub(crate) use simple_prepared::PrepareExecute;
 pub(crate) use update::*;
@@ -78,6 +84,8 @@ pub(crate) struct StatementRewrite<'a> {
     timezone: Option<&'a ParameterValue>,
     /// Statement, and transaction DateTime<Utc> relevant to the current Query (if not being cached)
     query_timestamps: QueryTimestamps,
+    /// `ClientRequest::aliases_of_fetched_rows`
+    aliases_of_fetched_rows: &'a [String],
 }
 
 impl<'a> StatementRewrite<'a> {
@@ -97,7 +105,16 @@ impl<'a> StatementRewrite<'a> {
             search_path: ctx.search_path,
             timezone: ctx.timezone,
             query_timestamps: ctx.query_timestamps,
+            aliases_of_fetched_rows: &[],
         }
+    }
+
+    pub(crate) fn with_aliases_of_fetched_rows(
+        mut self,
+        aliases_of_fetched_rows: &'a [String],
+    ) -> Self {
+        self.aliases_of_fetched_rows = aliases_of_fetched_rows;
+        self
     }
 
     /// Maybe rewrite the statement and produce a rewrite plan
@@ -125,12 +142,21 @@ impl<'a> StatementRewrite<'a> {
             _ => return Ok(plan),
         };
 
+        let mut param_count = 0;
         if let Some(parameterized_stmt) = parameterized_stmt {
             walk::walk(parameterized_stmt, |node| {
                 if let Node::ParamRef(param) = node {
-                    plan.params = plan.params.max(param.number as u16)
+                    param_count = param_count.max(param.number as u16)
                 }
             });
+        }
+        plan.bind_params = BindParams::Original { param_count };
+
+        // INVARIANT: This is done **BEFORE** inject_auto_id to allow inject_auto_id to know if we're going to be
+        // re-writing a subquery. If we are, then special behavior is done in inject_auto_id.
+        // If this is moved to be after inject_auto_id, it will break.
+        if config().config.rewrite.subqueries == RewriteMode::Rewrite {
+            plan.subqueries = self.plan_subquery(stmt.stmt())?;
         }
 
         // Inject pgdog.unique_id() for missing BIGINT primary keys.
@@ -149,21 +175,13 @@ impl<'a> StatementRewrite<'a> {
         }
 
         // Track the next parameter number to use
-        let mut next_param = plan.params as i32 + 1;
         let mut err = None;
         transform::transform_node(
             stmt.stmt_mut(),
             &mut transform::TransformClosure::new(|node| match node.as_ref() {
                 Node::FuncCall(func) if Self::is_unique_id(func) => {
-                    match Self::unique_id_value(mem, self.extended, &mut next_param) {
+                    match Self::unique_id_value(mem, self.extended, &mut plan.bind_params) {
                         Ok(replacement) => {
-                            plan.unique_ids += 1;
-                            if self.extended {
-                                plan.generated_params.push(GeneratedParam {
-                                    param_num: (next_param - 1) as u16,
-                                    generated_id: GeneratedId::UniqueId,
-                                });
-                            }
                             self.rewritten = true;
                             node.replace(replacement);
                         }
@@ -175,7 +193,7 @@ impl<'a> StatementRewrite<'a> {
                 }
                 node_ref
                     if let Some(replacement) =
-                        self.rewrite_sequence(node_ref, mem, &mut next_param, &mut plan) =>
+                        self.rewrite_sequence(node_ref, mem, &mut plan.bind_params) =>
                 {
                     node.replace(replacement);
                     None
@@ -187,8 +205,7 @@ impl<'a> StatementRewrite<'a> {
             return Err(err);
         }
 
-        if let NodeMut::SelectStmt(mut select) = stmt.stmt_mut() {
-            self.rewrite_aggregates(&mut select, mem, &mut plan, self.db_schema)?;
+        if let NodeMut::SelectStmt(select) = stmt.stmt_mut() {
             self.limit_offset(&select, &mut plan);
         }
 
@@ -199,17 +216,21 @@ impl<'a> StatementRewrite<'a> {
 
         if nd_function_rewrite {
             match stmt.stmt_mut() {
-                NodeMut::InsertStmt(_) => {
-                    self.rewrite_nd_functions(stmt.stmt_mut(), mem, &mut next_param, &mut plan)?;
+                NodeMut::InsertStmt(_)
+                | NodeMut::SelectStmt(_)
+                | NodeMut::UpdateStmt(_)
+                | NodeMut::DeleteStmt(_) => {
+                    self.rewrite_nd_functions(stmt.stmt_mut(), mem, &mut plan.bind_params)?;
                 }
                 NodeMut::PrepareStmt(mut prepare) => {
-                    if matches!(prepare.query_mut(), NodeMut::InsertStmt(_)) {
-                        self.rewrite_nd_functions(
-                            prepare.query_mut(),
-                            mem,
-                            &mut next_param,
-                            &mut plan,
-                        )?;
+                    if matches!(
+                        prepare.query_mut(),
+                        NodeMut::InsertStmt(_)
+                            | NodeMut::SelectStmt(_)
+                            | NodeMut::UpdateStmt(_)
+                            | NodeMut::DeleteStmt(_)
+                    ) {
+                        self.rewrite_nd_functions(prepare.query_mut(), mem, &mut plan.bind_params)?;
                     }
                 }
                 _ => {}

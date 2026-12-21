@@ -13,6 +13,7 @@ use crate::{
         messages::{ParameterDescription, RowDescription, parse::Parse},
     },
     state::State,
+    util::LruHasher,
 };
 use crate::{net::ErrorResponse, util::time::deadline};
 use parking_lot::RwLock;
@@ -81,9 +82,9 @@ pub(super) enum HandleResult {
     Drop,
     Forward,
     Rewrite(ProtocolMessage),
-    Prepend(Prepare),
+    Prepend(Box<Prepare>),
     PrependRewrite {
-        prepend: Prepare,
+        prepend: Box<Prepare>,
         rewrite: ProtocolMessage,
     },
     PrependProtocolMessage(ProtocolMessage),
@@ -97,12 +98,10 @@ pub(super) enum HandleResult {
 #[derive(Debug)]
 pub(crate) struct PreparedStatements {
     global_cache: Arc<RwLock<GlobalCache>>,
-    local_cache: LruCache<String, LocalStatement>,
+    local_cache: LruCache<String, LocalStatement, LruHasher>,
     state: ProtocolState,
     // Prepared statements being prepared now on the connection.
     parses: VecDeque<String>,
-    // Describes being executed now on the connection.
-    describes: VecDeque<String>,
     // Statement names of every statement Describe sent (to match each ParameterDescription to its statement)
     parameter_describes: VecDeque<String>,
     config: PreparedStatementsConfig,
@@ -125,10 +124,9 @@ impl PreparedStatements {
     pub(crate) fn new(oids: Arc<Oids>) -> Self {
         Self {
             global_cache: frontend::PreparedStatements::global(),
-            local_cache: LruCache::unbounded(),
+            local_cache: LruCache::unbounded_with_hasher(Default::default()),
             state: ProtocolState::default(),
             parses: VecDeque::new(),
-            describes: VecDeque::new(),
             parameter_describes: VecDeque::new(),
             config: PreparedStatementsConfig::default(),
             memory_used: 0,
@@ -192,11 +190,11 @@ impl PreparedStatements {
                                 let mut bind = bind.clone();
                                 bind.anonymize();
                                 return Ok(HandleResult::PrependRewrite {
-                                    prepend: message,
+                                    prepend: Box::new(message),
                                     rewrite: ProtocolMessage::Bind(bind),
                                 });
                             } else {
-                                return Ok(HandleResult::Prepend(message));
+                                return Ok(HandleResult::Prepend(Box::new(message)));
                             }
                         }
 
@@ -233,28 +231,21 @@ impl PreparedStatements {
                             self.state.add(ExecutionCode::DescriptionOrNothing); // T
 
                             if self.config.level.rewrite_anonymous() {
-                                // Save the RowDescription because
-                                // we don't actually save prepared statements in the server
-                                // anymore so they can be different every time.
-                                self.describes.push_back(describe.statement().to_string());
-
                                 message.anonymize();
                                 let mut describe = describe.clone();
                                 describe.anonymize();
                                 return Ok(HandleResult::PrependRewrite {
-                                    prepend: message,
+                                    prepend: Box::new(message),
                                     rewrite: ProtocolMessage::Describe(describe),
                                 });
                             } else {
-                                return Ok(HandleResult::Prepend(message));
+                                return Ok(HandleResult::Prepend(Box::new(message)));
                             }
                         }
 
                         None => {
                             self.state.add(ExecutionCode::DescriptionOrNothing); // t
-                            self.state.add(ExecutionCode::DescriptionOrNothing);
-                            // T
-                            self.describes.push_back(describe.statement().to_string());
+                            self.state.add(ExecutionCode::DescriptionOrNothing); // T
                             if self.config.level.rewrite_anonymous() {
                                 let mut describe = describe.clone();
                                 describe.anonymize();
@@ -415,25 +406,11 @@ impl PreparedStatements {
                 // Backend ignored any subsequent extended commands.
                 // These prepared statements have not been prepared, even if they
                 // are syntactically valid.
-                self.describes.clear();
                 self.parameter_describes.clear();
                 self.parses.clear();
             }
 
-            'T' => {
-                let maybe_row_description = self.parse_and_rewrite_row_description(message)?;
-                if let Some(describe) = self.describes.pop_front() {
-                    let row_description = maybe_row_description
-                        .map(Ok)
-                        .unwrap_or_else(|| RowDescription::from_bytes(message.payload()))?;
-                    self.add_row_description(&describe, row_description);
-                };
-            }
-
-            // No data for DELETEs
-            'n' => {
-                self.describes.pop_front();
-            }
+            'T' => self.rewrite_row_description(message)?,
 
             '1' | 'C' => {
                 if let Some(name) = self.parses.pop_front() {
@@ -484,7 +461,7 @@ impl PreparedStatements {
 
     /// Extended protocol is in sync.
     pub(crate) fn done(&self) -> bool {
-        self.state.done() && self.parses.is_empty() && self.describes.is_empty()
+        self.state.done() && self.parses.is_empty()
     }
 
     /// The server connection has more messages to send
@@ -574,14 +551,6 @@ impl PreparedStatements {
             })
     }
 
-    /// Handle a Describe message, storing the RowDescription for the
-    /// statement in the global cache.
-    fn add_row_description(&self, name: &str, row_description: RowDescription) {
-        self.global_cache
-            .write()
-            .insert_row_description(name, row_description);
-    }
-
     /// Remove statement from local cache.
     ///
     /// This should only be done when a statement has been closed,
@@ -650,11 +619,8 @@ impl PreparedStatements {
     }
 
     /// Rewrite the given RowDescription Message to have the canonical set of
-    /// OIDs. Returns the parsed RowDescription if parsing occurred
-    fn parse_and_rewrite_row_description(
-        &self,
-        message: &mut Message,
-    ) -> Result<Option<RowDescription>, Error> {
+    /// OIDs.
+    fn rewrite_row_description(&self, message: &mut Message) -> Result<(), Error> {
         // RowDescription is emitted during cluster startup, so we can't
         // require OIDs to be loaded.
         let empty_mapping = Default::default();
@@ -665,10 +631,8 @@ impl PreparedStatements {
             if row_description.rewrite_data_types(mappings) {
                 message.replace_payload(row_description.to_bytes());
             }
-            Ok(Some(row_description))
-        } else {
-            Ok(None)
         }
+        Ok(())
     }
 
     /// Rewrite the ParameterDescription for `statement` to hide any parameters the rewrite engine added.
@@ -979,6 +943,31 @@ pub(crate) mod test {
         );
 
         assert_eq!(describe_parameters(&mut ps, &name, vec![23, 25]), vec![23]);
+    }
+
+    #[test]
+    fn parameter_description_hides_rewrite_params_for_cross_shard_variant() {
+        let mut ps = new_extended();
+        let base = insert_global("param_desc_variant", "SELECT $1 AS param_desc_variant");
+        let variant = {
+            let global = FrontendPreparedStatements::global();
+            let mut cache = global.write();
+            cache.rewrite(
+                &Parse::named(&base, "SELECT $1 AS param_desc_variant, $2::text"),
+                1,
+            );
+            cache
+                .cross_shard_variant(
+                    &base,
+                    "SELECT $1 AS param_desc_variant, $2::text, 1 AS __pgdog_order_col0",
+                )
+                .unwrap()
+        };
+
+        assert_eq!(
+            describe_parameters(&mut ps, &variant, vec![23, 25]),
+            vec![23]
+        );
     }
 
     #[test]

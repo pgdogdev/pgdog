@@ -4,7 +4,7 @@
 //! into idempotent prepared statements.
 //!
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt::Display,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -20,7 +20,10 @@ use super::super::{
     Error, TableValidationError, TableValidationErrorKind, ensure_validation, publisher::Table,
 };
 use super::StreamContext;
-use super::{PipelinedConnection, connect_primary};
+use super::{
+    PipelinedConnection, connect_primary, pipeline::ProgressCheck,
+    replication_origin::ReplicationOrigin,
+};
 use crate::net::messages::replication::logical::tuple_data::{Identifier, TupleData};
 use crate::net::messages::replication::logical::update::Update as XLogUpdate;
 use crate::{
@@ -96,6 +99,10 @@ pub(crate) struct StreamSubscriber {
     /// Destination cluster.
     cluster: Cluster,
 
+    /// Origins on the destination shards, one per shard, created by the
+    /// caller and bound again on every connect.
+    origins: Vec<ReplicationOrigin>,
+
     // Relation markers sent by the publisher.
     // Happens once per connection.
     relations: HashMap<Oid, Relation>,
@@ -108,22 +115,28 @@ pub(crate) struct StreamSubscriber {
     // Mapping of table keys to their oid.
     keys: HashMap<Key, Oid>,
 
-    // LSNs for each table
-    table_lsns: HashMap<Oid, i64>,
-
-    // Tables changed in the current transaction. We advance their replay
-    // watermark on commit so equal-LSN rows in the same transaction are not skipped.
-    changed_tables: HashSet<Oid>,
+    // Watermark of each table: changes of transactions that begin at or before
+    // it are skipped. Starts at the table copy point and is raised to every
+    // confirmed commit, so an already applied transaction is not applied again.
+    table_lsns: HashMap<Oid, u64>,
 
     // Pipelined connections to shards. DML is pushed without waiting per event;
     // a background task per connection reads responses and reconciles them.
     connections: Vec<PipelinedConnection>,
-
+    /// Shards that received changes or statements in the current transaction.
+    /// Only they commit it and record it in their replication origin.
+    changed_shards: Vec<bool>,
+    /// Source LSN recorded in the origin of each destination shard and
+    /// flushed to disk.
+    applied_lsns: Vec<u64>,
+    /// Source LSN of the last commit sent to the shards. Commits up to it
+    /// that are not confirmed yet are in flight.
+    sent_lsn: u64,
     // Last commit LSN acked to Postgres. Reported in status updates; never
     // advances mid-transaction so KeepAlive replies can't skip an open transaction.
-    committed_lsn: i64,
+    committed_lsn: u64,
     // Working position in the stream (advances on Begin for deduplication).
-    lsn: i64,
+    lsn: u64,
     lsn_changed: bool,
     in_transaction: bool,
 
@@ -135,14 +148,20 @@ pub(crate) struct StreamSubscriber {
 }
 
 impl StreamSubscriber {
-    pub(crate) fn new(cluster: &Cluster, tables: Vec<Table>) -> Self {
+    pub(crate) fn new(
+        cluster: &Cluster,
+        tables: Vec<Table>,
+        origins: Vec<ReplicationOrigin>,
+    ) -> Self {
         let cluster = cluster.logical_stream();
+        let applied_lsns = vec![0; origins.len()];
         Self {
             cluster,
+            origins,
             relations: HashMap::new(),
             statements: HashMap::new(),
             table_lsns: HashMap::new(),
-            changed_tables: HashSet::new(),
+            sent_lsn: 0,
             tables: tables
                 .into_iter()
                 .map(|table| {
@@ -156,6 +175,8 @@ impl StreamSubscriber {
                 })
                 .collect(),
             connections: vec![],
+            changed_shards: vec![],
+            applied_lsns,
             committed_lsn: 0,
             lsn: 0, // Unknown,
             bytes_sharded: 0,
@@ -165,6 +186,19 @@ impl StreamSubscriber {
             keys: HashMap::default(),
             missed_rows: MissedRows::default(),
         }
+    }
+
+    /// Are there commits sent to the shards but not confirmed to the source yet?
+    pub(crate) fn has_in_flight(&self) -> bool {
+        self.committed_lsn < self.sent_lsn
+    }
+
+    /// Bind the origin of `shard` to `server` and read what it already has.
+    async fn setup_origin(&mut self, shard: usize, server: &mut Server) -> Result<(), Error> {
+        let origin = &self.origins[shard];
+        origin.setup_session(server).await?;
+        self.applied_lsns[shard] = origin.progress(server, true).await?.lsn;
+        Ok(())
     }
 
     // Connect to all the shards.
@@ -179,8 +213,12 @@ impl StreamSubscriber {
         for shard in self.cluster.shards() {
             conns.push(connect_primary(shard).await?);
         }
+        for (shard, server) in conns.iter_mut().enumerate() {
+            self.setup_origin(shard, server).await?;
+        }
 
-        // Transaction control statements.
+        // Transaction control statements, and the statement that records
+        // the source commit in the replication origin.
         //
         // TODO: Figure out if we need to use them?
         for server in &mut conns {
@@ -188,9 +226,17 @@ impl StreamSubscriber {
             let commit = Parse::named("__pgdog_repl_commit", "COMMIT");
 
             server
-                .send(&vec![begin.clone().into(), commit.clone().into(), Sync.into()].into())
+                .send(
+                    &vec![
+                        begin.into(),
+                        commit.into(),
+                        ReplicationOrigin::xact_setup_parse().into(),
+                        Sync.into(),
+                    ]
+                    .into(),
+                )
                 .await?;
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let msg = server.read().await?;
                 trace!("[{}] --> {:?}", server.addr(), msg);
                 match msg.code() {
@@ -220,9 +266,15 @@ impl StreamSubscriber {
         }
 
         // Hand each connection to its background pipelining task.
+        self.changed_shards = vec![false; conns.len()];
+        let check = ProgressCheck::builder()
+            .retry_attempts(self.cluster.resharding_replication_retry_max_attempts())
+            .retry_delay(self.cluster.resharding_replication_retry_min_delay())
+            .build();
         self.connections = conns
             .into_iter()
-            .map(PipelinedConnection::new)
+            .zip(&self.origins)
+            .map(|(server, origin)| PipelinedConnection::new(server, origin.clone(), check))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(())
@@ -251,9 +303,12 @@ impl StreamSubscriber {
                 Shard::Multi(multi) => multi.contains(&shard),
                 _ => true,
             };
-            if !target {
+            // The transaction is already on this shard: its commit, at
+            // `self.lsn`, comes before the last commit the origin recorded.
+            if !target || self.lsn < self.applied_lsns[shard] {
                 continue;
             }
+            self.changed_shards[shard] = true;
             if let Some(previous) = pending.replace(shard) {
                 self.connections[previous]
                     .execute(bind.clone(), is_direct)
@@ -289,8 +344,6 @@ impl StreamSubscriber {
             }
         }
 
-        self.mark_table_changed(insert.oid);
-
         Ok(())
     }
 
@@ -300,7 +353,6 @@ impl StreamSubscriber {
         }
 
         if !self.statements.contains_key(&update.oid) {
-            self.mark_table_changed(update.oid);
             return Ok(());
         }
 
@@ -337,7 +389,6 @@ impl StreamSubscriber {
                 // REPLICA IDENTITY FULL: old row is fully materialised.
                 // If every NEW column is unchanged-TOAST there is nothing to do.
                 if update.new.all_toasted() {
-                    self.mark_table_changed(update.oid);
                     return Ok(());
                 }
                 self.update_full_identity(update.oid, update).await
@@ -362,8 +413,11 @@ impl StreamSubscriber {
                 schema: r.namespace.clone(),
                 name: r.name.clone(),
             })
-            .ok_or(Error::MissingKey)?;
-        self.tables.get(&key).cloned().ok_or(Error::MissingKey)
+            .ok_or_else(|| Error::MissingKey)?;
+        self.tables
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| Error::MissingKey)
     }
 
     /// Fast-path UPDATE (DEFAULT/INDEX): no unchanged-TOAST columns — bind every
@@ -381,7 +435,6 @@ impl StreamSubscriber {
             let (shard, bind) = ctx.into_parts();
             self.send(&shard, bind).await?;
         }
-        self.mark_table_changed(oid);
         Ok(())
     }
 
@@ -394,8 +447,7 @@ impl StreamSubscriber {
 
         if present.no_non_identity_present() {
             // All non-identity columns are unchanged-TOAST — destination already
-            // has every value. No-op; still advance the watermark.
-            self.mark_table_changed(oid);
+            // has every value. No-op.
             return Ok(());
         }
 
@@ -408,7 +460,6 @@ impl StreamSubscriber {
             let (shard, bind) = ctx.into_parts();
             self.send(&shard, bind).await?;
         }
-        self.mark_table_changed(oid);
         Ok(())
     }
 
@@ -438,6 +489,11 @@ impl StreamSubscriber {
     /// not in a transaction).
     async fn prepare_statements(&mut self, parses: &[Parse]) -> Result<(), Error> {
         let in_txn = self.in_transaction;
+        if in_txn {
+            // make sure during transaction we'll send the Sync message
+            // to all shards.
+            self.changed_shards.fill(true);
+        }
         for server in &self.connections {
             for p in parses {
                 debug!("preparing \"{}\" [{}]", p.query(), server.addr());
@@ -500,7 +556,7 @@ impl StreamSubscriber {
 
         self.statements
             .get_mut(&oid)
-            .ok_or(Error::MissingKey)?
+            .ok_or_else(|| Error::MissingKey)?
             .update_shapes
             .insert(present.clone(), stmt.clone());
         Ok(stmt)
@@ -523,7 +579,7 @@ impl StreamSubscriber {
         };
 
         let (update_parse, delete_parse, insert_parse) = {
-            let stmts = self.statements.get(&oid).ok_or(Error::MissingKey)?;
+            let stmts = self.statements.get(&oid).ok_or_else(|| Error::MissingKey)?;
             (
                 stmts.update.parse().clone(),
                 stmts.delete.parse().clone(),
@@ -546,7 +602,6 @@ impl StreamSubscriber {
 
             let insert_bind = complete_new.to_bind(insert_parse.name());
             self.send(&new_shard, insert_bind).await?;
-            self.mark_table_changed(oid);
             return Ok(());
         }
 
@@ -557,7 +612,6 @@ impl StreamSubscriber {
             // Slow path: at least one unchanged-TOAST (`'u'`) column in new.
             let present = NonIdentityColumnsPresence::from_tuple(&update.new, &table)?;
             if present.no_non_identity_present() {
-                self.mark_table_changed(oid);
                 return Ok(());
             }
             let partial_new = update.partial_new();
@@ -572,7 +626,6 @@ impl StreamSubscriber {
         let bind =
             XLogUpdate::full_identity_bind_tuple(&where_tuple, &set_tuple).to_bind(parse.name());
         self.send(&new_shard, bind).await?;
-        self.mark_table_changed(oid);
         Ok(())
     }
 
@@ -584,7 +637,6 @@ impl StreamSubscriber {
         // Extract statement info upfront to release the shared borrow before
         // async calls and the subsequent &mut self borrows in send().
         let Some(stmts) = self.statements.get(&delete.oid) else {
-            self.mark_table_changed(delete.oid);
             return Ok(());
         };
         let full_identity = stmts.full_identity;
@@ -607,8 +659,7 @@ impl StreamSubscriber {
             old
         } else {
             let Some(key) = delete.key_non_null() else {
-                // No key columns present — nothing to send, watermark still advances.
-                self.mark_table_changed(oid);
+                // No key columns present — nothing to send.
                 return Ok(());
             };
             key
@@ -618,15 +669,12 @@ impl StreamSubscriber {
         let bind = tuple.to_bind(delete_parse.name());
 
         self.send(&shard, bind).await?;
-
-        self.mark_table_changed(oid);
         Ok(())
     }
 
     pub(crate) fn lsn_applied(&self, oid: &Oid) -> bool {
         if let Some(table_lsn) = self.table_lsns.get(oid) {
-            // Don't apply change if the table has already been copied or replayed
-            // through this transaction boundary.
+            // Don't apply change if the table copy or a confirmed commit already has it.
             if self.lsn <= *table_lsn {
                 return true;
             }
@@ -635,45 +683,17 @@ impl StreamSubscriber {
         false
     }
 
-    fn mark_table_changed(&mut self, oid: Oid) {
-        if self.in_transaction {
-            self.changed_tables.insert(oid);
-        } else {
-            self.table_lsns.insert(oid, self.lsn);
-        }
-    }
-
     // Handle Commit message.
-    //
-    // Two-phase to preserve "all shards commit or none do":
-    //   1. Drain every shard — wait until all outstanding DML has been acked
-    //      and confirm none errored. A `?` here (an errored shard) returns before
-    //      any shard is `Sync`ed, so `handle()` drops every connection and Postgres
-    //      rolls back the open implicit transactions cluster-wide.
-    //   2. Only once every shard is drained and clean, send `Sync` to commit.
-    //
-    // NOTE: phase 2 is not atomic across shards. If an earlier shard's `Sync`
-    // commits and a later shard's `Sync` fails (e.g. a deferred constraint that
-    // only fires at COMMIT), the earlier shard is already durable and cannot be
-    // rolled back. Phase 1 narrows this window to commit-time-only failures.
-    // TODO: use 2PC (see the `two_pc` path) for true cross-shard atomicity.
     async fn commit(&mut self, commit: XLogCommit) -> Result<(), Error> {
-        // Phase 1: drain outstanding DML without committing.
-        for server in &self.connections {
-            server.drain_acks().await?;
+        for (shard, conn) in self.connections.iter().enumerate() {
+            // commit only shards that were changed
+            if self.changed_shards[shard] {
+                conn.commit(ReplicationOrigin::xact_setup_bind(&commit), commit.end_lsn)
+                    .await?;
+            }
         }
-
-        // Phase 2: every shard is clean — commit each one.
-        for server in &self.connections {
-            server.sync_and_drain().await?;
-        }
-
-        let transaction_lsn = self.lsn;
-        for oid in self.changed_tables.drain() {
-            self.table_lsns.insert(oid, transaction_lsn);
-        }
-
-        self.set_current_lsn(commit.end_lsn);
+        self.changed_shards.fill(false);
+        self.sent_lsn = commit.end_lsn;
 
         Ok(())
     }
@@ -705,7 +725,7 @@ impl StreamSubscriber {
             // Partition child tables target the parent on the destination shard,
             // we don't need to prepare the same statement per child.
             if let Some(oid) = self.keys.get(&dest_key) {
-                let statements = self.statements.get(oid).ok_or(Error::MissingKey)?;
+                let statements = self.statements.get(oid).ok_or_else(|| Error::MissingKey)?;
                 self.statements.insert(relation.oid, statements.clone());
 
                 debug!("queries for table {} already prepared", dest_key);
@@ -784,7 +804,18 @@ impl StreamSubscriber {
             }
 
             // Only record tables we expect to stream changes for.
-            self.table_lsns.insert(relation.oid, table.lsn.lsn);
+            //
+            // table.lsn represents every change UP TO the table LSN (not AT)
+            // E.g., if it's at 100, we have 1-99
+            //
+            // This `table_lsns` map is what we check in the `lsn_applied()` method, where we
+            // SKIP changes AT or below. If we stored 100, it would skip 100 (losing the change)
+            // So, we store one less (99)
+            //
+            // Saturate at zero because LSNs are unsigned.
+            let copied = table.lsn.lsn.saturating_sub(1);
+            let watermark = self.table_lsns.entry(relation.oid).or_insert(copied);
+            *watermark = (*watermark).max(copied);
             self.relations.insert(relation.oid, relation);
         }
 
@@ -795,10 +826,10 @@ impl StreamSubscriber {
     /// transaction on each shard. Caches are repopulated from Relation messages on re-delivery.
     pub(crate) async fn reconnect(&mut self) -> Result<(), Error> {
         self.connections.clear();
+        self.sent_lsn = self.committed_lsn;
         self.relations.clear();
         self.statements.clear();
         self.keys.clear();
-        self.changed_tables.clear();
         self.in_transaction = false;
         self.connect().await
     }
@@ -808,12 +839,7 @@ impl StreamSubscriber {
     /// that may have buffered stale handshake responses.
     pub(crate) fn reset_connections(&mut self) {
         self.connections.clear();
-    }
-
-    fn capture_missed_rows(&mut self) {
-        for conn in &self.connections {
-            self.missed_rows.merge(conn.take_missed_rows());
-        }
+        self.sent_lsn = self.committed_lsn;
     }
 
     /// `docs/REPLICATION.md` → "Error rollback".
@@ -824,15 +850,53 @@ impl StreamSubscriber {
                 // Drop sockets → backend FATAL → implicit transaction rolled back.
                 // `Sync` would commit Rust-side errors. See docs/REPLICATION.md.
                 self.connections.clear();
+                self.sent_lsn = self.committed_lsn;
                 // Per-session state — repopulated from Relation messages on reconnect.
                 self.relations.clear();
                 self.statements.clear();
                 self.keys.clear();
-                self.changed_tables.clear();
                 self.in_transaction = false;
                 Err(err)
             }
         }
+    }
+
+    /// Check if the lsn was flushed on all destination shards to later point
+    /// than [`Self::sent_lsn`]. Returns true if all the seen updates are
+    /// durable, false otherwise.
+    pub(crate) async fn check_confirmed_sent_lsn(&mut self) -> Result<bool, Error> {
+        for conn in &self.connections {
+            if let Some(err) = conn.take_error() {
+                return Err(err);
+            }
+        }
+
+        let confirmed = self
+            .connections
+            .iter()
+            .filter_map(PipelinedConnection::durable_lsn_progress)
+            .fold(self.sent_lsn, u64::min);
+
+        if confirmed <= self.committed_lsn {
+            return Ok(false);
+        }
+
+        for conn in &self.connections {
+            self.missed_rows
+                .merge(conn.take_confirmed_missed(confirmed));
+        }
+        // Update watermark on every table - the table is either before
+        // shared watermark and it will be updated, or after
+        // and it will use the current value.
+        // After all tables synchronized all the tables will be updated
+        // here at once.
+        // PERF: we probably don't need to update it after all tables synced..
+        for watermark in self.table_lsns.values_mut() {
+            *watermark = (*watermark).max(confirmed - 1);
+        }
+        self.set_committed_lsn(confirmed);
+
+        Ok(true)
     }
 
     async fn handle_inner(&mut self, data: CopyData) -> Result<Option<StatusUpdate>, Error> {
@@ -861,13 +925,12 @@ impl StreamSubscriber {
                 }
                 XLogPayload::Commit(commit) => {
                     self.commit(commit).await?;
-                    self.capture_missed_rows();
                     status_update = Some(self.status_update());
                     self.in_transaction = false;
                 }
                 XLogPayload::Relation(relation) => self.relation(relation).await?,
                 XLogPayload::Begin(begin) => {
-                    self.changed_tables.clear();
+                    self.changed_shards.fill(false);
                     self.set_working_lsn(begin.final_transaction_lsn);
                     self.in_transaction = true;
                 }
@@ -901,22 +964,34 @@ impl StreamSubscriber {
     }
 
     /// Advance both LSN fields. Call after commit and on publisher init.
-    pub(crate) fn set_current_lsn(&mut self, lsn: i64) -> bool {
+    pub(crate) fn set_current_lsn(&mut self, lsn: u64) -> bool {
         self.lsn_changed = lsn != self.lsn;
         self.lsn = lsn;
         self.committed_lsn = lsn;
         self.lsn_changed
     }
 
+    fn set_committed_lsn(&mut self, lsn: u64) {
+        self.committed_lsn = lsn;
+        if lsn > self.lsn {
+            self.lsn_changed = true;
+            self.lsn = lsn;
+        }
+    }
+
     /// Advance working LSN only. Used on Begin; does not move the ack pointer.
-    fn set_working_lsn(&mut self, lsn: i64) {
+    fn set_working_lsn(&mut self, lsn: u64) {
         self.lsn_changed = lsn != self.lsn;
         self.lsn = lsn;
     }
 
     /// Get current LSN.
-    pub(crate) fn lsn(&self) -> i64 {
+    pub(crate) fn lsn(&self) -> u64 {
         self.lsn
+    }
+
+    pub(crate) fn committed_lsn(&self) -> u64 {
+        self.committed_lsn
     }
 
     /// Whether we are inside a transaction.
@@ -963,20 +1038,45 @@ impl StreamSubscriber {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{begin_copy_data, commit_copy_data};
+    use super::super::tests::{begin_copy_data, commit_copy_data, test_origins};
     use super::*;
     use crate::config::config;
 
-    fn make_subscriber() -> StreamSubscriber {
+    async fn make_subscriber() -> StreamSubscriber {
         let cluster = Cluster::new_test(&config());
-        StreamSubscriber::new(&cluster, vec![])
+        StreamSubscriber::new(&cluster, vec![], test_origins(&cluster).await)
+    }
+
+    #[tokio::test]
+    async fn unsigned_lsn_progress() {
+        let cluster = Cluster::new_test(&config());
+        let mut sub = StreamSubscriber::new(&cluster, vec![], vec![]);
+        let oid = Oid(42);
+        sub.table_lsns.insert(oid, 0);
+        assert!(sub.lsn_applied(&oid));
+        sub.set_working_lsn(1);
+        assert!(!sub.lsn_applied(&oid));
+        sub.set_current_lsn((1 << 63) - 1);
+        sub.set_committed_lsn(1 << 63);
+        assert_eq!(sub.lsn(), 1 << 63);
+        assert_eq!(sub.committed_lsn(), 1 << 63);
+        assert_eq!(sub.status_update().last_applied, 1 << 63);
+
+        sub.sent_lsn = u64::MAX;
+        assert!(sub.has_in_flight());
+        assert!(sub.check_confirmed_sent_lsn().await.expect("confirm LSN"));
+        assert_eq!(sub.status_update().last_applied, u64::MAX);
+        assert!(!sub.has_in_flight());
+        assert!(!sub.lsn_applied(&oid));
+        sub.set_working_lsn(u64::MAX - 1);
+        assert!(sub.lsn_applied(&oid));
     }
 
     #[tokio::test]
     async fn apply_begin_no_status_update() {
         let cluster = Cluster::new_test(&config());
         cluster.launch();
-        let mut stream = StreamSubscriber::new(&cluster, vec![]);
+        let mut stream = StreamSubscriber::new(&cluster, vec![], test_origins(&cluster).await);
         stream.connect().await.unwrap();
 
         let result = stream.handle(begin_copy_data(1)).await;
@@ -992,7 +1092,7 @@ mod tests {
     async fn apply_commit_emits_status_update() {
         let cluster = Cluster::new_test(&config());
         cluster.launch();
-        let mut stream = StreamSubscriber::new(&cluster, vec![]);
+        let mut stream = StreamSubscriber::new(&cluster, vec![], test_origins(&cluster).await);
         stream.connect().await.unwrap();
 
         let result = stream.handle(commit_copy_data(1)).await;
@@ -1004,48 +1104,41 @@ mod tests {
         cluster.shutdown();
     }
 
-    #[test]
-    fn lsn_gating_is_inclusive_at_copy_boundary() {
-        let mut sub = make_subscriber();
-        let oid = Oid(42);
-
-        sub.table_lsns.insert(oid, 100);
-        sub.set_current_lsn(100);
-
-        assert!(sub.lsn_applied(&oid));
-    }
-
     #[tokio::test]
     async fn table_watermarks_advance_on_commit() {
-        let mut sub = make_subscriber();
+        let mut sub = make_subscriber().await;
+        sub.connect().await.unwrap();
         let oid = Oid(42);
 
         sub.table_lsns.insert(oid, 50);
-        sub.in_transaction = true;
-        sub.set_current_lsn(100);
-        sub.mark_table_changed(oid);
+        sub.handle(begin_copy_data(100)).await.unwrap();
 
         // Rows from the current transaction must remain eligible until commit.
         assert!(!sub.lsn_applied(&oid));
 
-        sub.commit(XLogCommit {
-            flags: 0,
-            commit_lsn: 0,
-            end_lsn: 200,
-            commit_timestamp: 0,
-        })
-        .await
-        .unwrap();
+        sub.handle(commit_copy_data(200)).await.unwrap();
+        assert_eq!(sub.table_lsns.get(&oid), Some(&50));
 
-        assert_eq!(sub.table_lsns.get(&oid), Some(&100));
-        assert_eq!(sub.lsn(), 200);
-        assert!(sub.changed_tables.is_empty());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sub.committed_lsn() < 200 {
+            assert!(std::time::Instant::now() < deadline);
+            sub.check_confirmed_sent_lsn().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // The confirmed transaction is skipped if it arrives again.
+        sub.handle(begin_copy_data(100)).await.unwrap();
+        assert!(sub.lsn_applied(&oid));
+
+        // A transaction that begins exactly at the confirmed LSN is not confirmed.
+        sub.handle(begin_copy_data(200)).await.unwrap();
+        assert!(!sub.lsn_applied(&oid));
     }
 
     /// Begin message sets in_transaction and records the LSN.
     #[tokio::test]
     async fn begin_sets_transaction_state() {
-        let mut sub = make_subscriber();
+        let mut sub = make_subscriber().await;
         assert!(!sub.in_transaction());
         assert_eq!(sub.lsn(), 0);
 
@@ -1058,9 +1151,9 @@ mod tests {
     }
 
     /// set_current_lsn returns true only when the LSN changes.
-    #[test]
-    fn lsn_changed_tracking() {
-        let mut sub = make_subscriber();
+    #[tokio::test]
+    async fn lsn_changed_tracking() {
+        let mut sub = make_subscriber().await;
 
         assert!(sub.set_current_lsn(100));
         assert!(sub.lsn_changed);

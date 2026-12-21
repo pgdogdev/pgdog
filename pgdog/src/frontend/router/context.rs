@@ -5,9 +5,8 @@ use crate::{
     frontend::{
         BufferedQuery, ClientRequest,
         client::Sticky,
-        router::{Ast, parser::StatementParameters, sharding::ResolvedLookups},
+        router::{Ast, RoutingComment, parser::StatementParameters, sharding::ResolvedLookups},
     },
-    net::Parameters,
 };
 
 #[derive(Debug, Clone)]
@@ -32,21 +31,27 @@ pub(crate) struct RouterContext<'a> {
     pub(super) sticky: Sticky,
     /// AST.
     pub(super) ast: Option<&'a Ast>,
+    /// Was the AST loaded from the cache?
+    pub(super) cached: bool,
+    /// Routing comment on the original query
+    pub(super) comment: Option<&'a RoutingComment>,
     /// Schema.
-    pub(super) schema: Schema,
+    pub(super) schema: &'a Schema,
     /// Sharding key translations resolved for this statement. Routing
     /// reads these before the lookup cache, so a second routing pass
     /// after resolving lookups can't miss.
     pub(super) resolved_lookups: ResolvedLookups,
     /// Using extended protocol.
     pub(super) extended: bool,
+    /// `ClientRequest::aliases_of_fetched_rows`
+    pub(super) aliases_of_fetched_rows: &'a [String],
 }
 
 impl<'a> RouterContext<'a> {
     pub(crate) fn new(
         buffer: &'a ClientRequest,
         cluster: &'a Cluster,
-        params: &'a Parameters,
+        params: impl Into<ParameterHints<'a>>,
         transaction: Option<Transaction>,
         sticky: Sticky,
     ) -> Result<Self, Error> {
@@ -60,7 +65,7 @@ impl<'a> RouterContext<'a> {
                 .map(|query| query.extended())
                 .unwrap_or_default(),
             bind,
-            parameter_hints: ParameterHints::from(params),
+            parameter_hints: params.into(),
             cluster,
             transaction,
             copy_mode,
@@ -68,9 +73,12 @@ impl<'a> RouterContext<'a> {
             two_pc: cluster.two_pc_enabled(),
             sticky,
             query,
-            ast: buffer.ast.as_ref(),
-            schema: cluster.schema(),
+            ast: buffer.ast.as_deref(),
+            cached: buffer.cached,
+            comment: buffer.routing_comment.as_deref(),
+            schema: cluster.loaded_schema(),
             resolved_lookups: ResolvedLookups::default(),
+            aliases_of_fetched_rows: &buffer.aliases_of_fetched_rows,
         })
     }
 

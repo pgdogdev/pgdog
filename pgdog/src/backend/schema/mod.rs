@@ -15,8 +15,8 @@ use tracing::info;
 pub(crate) use cache::SchemaCache;
 pub(crate) use relation::Relation;
 
-use super::{Cluster, Error, Server, pool::Request};
-use crate::frontend::router::parser::Table;
+use super::{Cluster, Error, Server, ShardedTables, pool::LbRequest};
+use crate::frontend::router::parser::{Column, Table};
 use crate::net::parameter::ParameterValue;
 use sync::ShardConfig;
 
@@ -122,7 +122,10 @@ impl Schema {
         Ok(())
     }
 
-    async fn install_server(server: &mut Server) -> Result<(), Error> {
+    async fn install_server(
+        server: &mut Server,
+        sharded_tables: &ShardedTables,
+    ) -> Result<(), Error> {
         Self::setup(server).await?;
         let schema = Self::load(server).await?;
 
@@ -148,19 +151,27 @@ impl Schema {
         );
 
         for table in tables {
-            for column in table.columns().iter().filter(|column| {
-                column.1.is_primary_key // Only primary keys.
-                    && matches!(column.1.data_type.as_str(), "bigint" | "int8") // Only BIGINT.
-                // Only the ones that rely on a sequence.
+            for column in table.columns().values().filter(|column| {
+                column.is_primary_key
+                    && column.is_bigint()
+                    && !column.is_generated
+                    && (column.column_default.is_empty() || column.has_sequence_default()) // Schema sync strips identity declarations, leaving an empty default.
+                    && sharded_tables
+                        .sharding_key(Column {
+                            name: &column.column_name,
+                            table: Some(&column.table_name),
+                            schema: Some(&column.table_schema),
+                        })
+                        .is_none()
             }) {
                 info!(
                     "[schema] creating sharded sequence for \"{}\".\"{}\".\"{}\"",
-                    column.1.table_schema, column.1.table_name, column.1.column_name,
+                    column.table_schema, column.table_name, column.column_name,
                 );
 
                 let query = format!(
                     "SELECT pgdog.install_sharded_sequence('{}', '{}', '{}')",
-                    column.1.table_schema, column.1.table_name, column.1.column_name,
+                    column.table_schema, column.table_name, column.column_name,
                 );
 
                 server.execute_checked(&query).await?;
@@ -175,9 +186,9 @@ impl Schema {
     /// Install PgDog-specific functions and triggers.
     pub(crate) async fn install(cluster: &Cluster) -> Result<(), Error> {
         let shards = cluster.shards();
-        let sharded_tables = cluster.sharded_tables().tables();
+        let sharded_tables = cluster.sharded_tables();
 
-        if sharded_tables.is_empty() {
+        if sharded_tables.tables().is_empty() {
             return Ok(());
         }
 
@@ -185,8 +196,8 @@ impl Schema {
         ShardConfig::sync_all(cluster).await?;
 
         for shard in shards {
-            let mut server = shard.primary(&Request::default()).await?;
-            Self::install_server(&mut server).await?;
+            let mut server = shard.primary(&LbRequest::default()).await?;
+            Self::install_server(&mut server, sharded_tables).await?;
         }
 
         Ok(())
@@ -215,15 +226,27 @@ impl Schema {
         None
     }
 
+    pub(crate) fn is_ordinary_table_without_parent_or_child_tables(
+        &self,
+        table: Table<'_>,
+        user: &str,
+        search_path: Option<&ParameterValue>,
+    ) -> bool {
+        let Some(relation) = self.table(table, user, search_path) else {
+            return false;
+        };
+
+        relation.type_ == "table"
+            && relation.parent_table_name.is_none()
+            && !relation.has_child_tables
+    }
+
     fn resolve_search_path<'a>(
         &'a self,
         user: &'a str,
         search_path: Option<&'a ParameterValue>,
     ) -> Vec<&'a str> {
-        let path: &[String] = match search_path {
-            Some(ParameterValue::Tuple(overriden)) => overriden.as_slice(),
-            _ => &self.inner.search_path,
-        };
+        let path = search_path.map_or(self.inner.search_path.as_slice(), ParameterValue::as_slice);
 
         path.iter()
             .map(|p| if p == "$user" { user } else { p.as_str() })
@@ -391,6 +414,40 @@ mod test {
     }
 
     #[test]
+    fn test_resolve_search_path_override_single_schema() {
+        let schema = Schema::from_parts(vec!["$user".into(), "public".into()], HashMap::new());
+
+        let override_path = ParameterValue::String("custom".into());
+        let resolved = schema.resolve_search_path("alice", Some(&override_path));
+        assert_eq!(resolved, vec!["custom"]);
+    }
+
+    #[test]
+    fn test_table_single_schema_search_path() {
+        let relations: HashMap<(String, String), Relation> = HashMap::from([
+            (
+                ("tenant_b".into(), "users".into()),
+                Relation::test_table("tenant_b", "users", IndexMap::new()),
+            ),
+            (
+                ("public".into(), "users".into()),
+                Relation::test_table("public", "users", IndexMap::new()),
+            ),
+        ]);
+        let schema = Schema::from_parts(vec!["$user".into(), "public".into()], relations);
+
+        let table = Table {
+            name: "users",
+            schema: None,
+            alias: None,
+        };
+
+        let search_path = ParameterValue::String("tenant_b".into());
+        let result = schema.table(table, "alice", Some(&search_path));
+        assert_eq!(result.unwrap().schema(), "tenant_b");
+    }
+
+    #[test]
     fn test_resolve_search_path_override_with_user() {
         let schema = Schema::from_parts(vec!["public".into()], HashMap::new());
 
@@ -517,7 +574,12 @@ mod test {
 
     #[tokio::test]
     async fn test_identity_column() {
+        use crate::backend::ShardedTables;
+        use crate::frontend::router::sharding::ShardedTable;
+        use pgdog_config::OmnishardedTable;
+
         let mut server = test_server().await;
+        server.execute_checked("BEGIN").await.unwrap();
         // Drop and recreate the schema so the test is repeatable.
         server
             .execute_checked("DROP SCHEMA IF EXISTS pgdog_schema_test CASCADE")
@@ -531,7 +593,34 @@ mod test {
             .execute_checked(include_str!("test_schema.sql"))
             .await
             .unwrap();
-        Schema::install_server(&mut server).await.unwrap();
+        let sharded_tables = ShardedTables::new(
+            vec![
+                ShardedTable {
+                    column: "tenant_id".into(),
+                    ..Default::default()
+                },
+                ShardedTable {
+                    schema: Some("other_schema".into()),
+                    column: "id".into(),
+                    ..Default::default()
+                },
+                ShardedTable {
+                    name: Some("always_identity_pk".into()),
+                    schema: Some("pgdog_schema_test".into()),
+                    column: "id".into(),
+                    ..Default::default()
+                },
+            ],
+            vec![OmnishardedTable {
+                name: "omni_pk".into(),
+                ..Default::default()
+            }],
+            false,
+            Default::default(),
+        );
+        Schema::install_server(&mut server, &sharded_tables)
+            .await
+            .unwrap();
 
         // Verify the partitioned parents had identity dropped and a sharded
         // sequence default installed. Children inherit the default from the
@@ -567,6 +656,69 @@ mod test {
                 default.first(),
             );
         }
+
+        let defaults = server
+            .fetch_all::<String>(
+                "SELECT COALESCE(column_default, '') FROM information_schema.columns
+                 WHERE table_schema = 'pgdog_schema_test' AND table_name = 'compound_identity_pk'
+                 ORDER BY ordinal_position",
+            )
+            .await
+            .expect("load defaults for the composite key");
+        assert_eq!(
+            defaults.first().map(String::as_str),
+            Some(""),
+            "tenant_id should have no default",
+        );
+        assert!(
+            defaults.get(1).is_some_and(|default| {
+                // postgres doesn't show pgdog. if schema is queried with search_path = pgdog,
+                // so the assertion handles this no matter which server connection we are using.
+                default.starts_with("next_id_seq(") || default.starts_with("pgdog.next_id_seq(")
+            }),
+            "expected a sharded sequence default for id, got {defaults:?}",
+        );
+
+        let identity = server
+            .fetch_all::<String>(
+                "SELECT is_identity FROM information_schema.columns
+                 WHERE table_schema = 'pgdog_schema_test' AND table_name = 'always_identity_pk'
+                 AND column_name = 'id'",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            identity,
+            ["YES"],
+            "setup should preserve the sharding key's identity"
+        );
+
+        server
+            .execute_checked(
+                "DELETE FROM pgdog.config; INSERT INTO pgdog.config (shard, shards) VALUES (0, 1)",
+            )
+            .await
+            .unwrap();
+        let ids = server
+            .fetch_all::<i64>(
+                "INSERT INTO pgdog_schema_test.compound_identity_pk (tenant_id)
+                 VALUES (1) RETURNING id",
+            )
+            .await
+            .expect("generate an id for a schema-synced table");
+        assert_eq!(ids, [1]);
+        let omni_ids = server
+            .fetch_all::<i64>(
+                "INSERT INTO pgdog_schema_test.omni_pk DEFAULT VALUES RETURNING tenant_id",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            omni_ids,
+            [1],
+            "the sharding rule should not apply to the omnisharded table"
+        );
+        server.execute_checked("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]

@@ -14,10 +14,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, trace, warn};
 
 use super::super::Error;
-use super::super::ee::{replication_slot_create, replication_slot_error, replication_slot_update};
+use super::super::subscriber::{connect_address, connect_resharding};
 use crate::config::config;
 use crate::{
-    backend::{ConnectReason, Server, ServerOptions, pool::Address},
+    backend::{Server, ServerOptions, pool::Address},
     frontend::client::query_engine::two_pc,
     net::{
         CopyData, CopyDone, DataRow, ErrorResponse, Format, FromBytes, Protocol, Query, ToBytes,
@@ -120,6 +120,10 @@ impl<K> Deref for ReplicationSlot<K> {
     }
 }
 
+pub(crate) fn permanent_slot_name(base: &str, shard: usize) -> String {
+    format!("{base}_{shard}")
+}
+
 impl ReplicationSlot<Permanent> {
     /// Create new [`Permanent`] slot that should be managed explicitly.
     pub(crate) fn new_permanent(
@@ -129,7 +133,7 @@ impl ReplicationSlot<Permanent> {
         shard: usize,
     ) -> Self {
         let name = name.unwrap_or(format!("__pgdog_repl_{}", random_string(18).to_lowercase()));
-        let name = format!("{}_{}", name, shard);
+        let name = permanent_slot_name(&name, shard);
 
         Self::wrap(ReplicationSlotInner {
             address: address.clone(),
@@ -147,15 +151,27 @@ impl ReplicationSlot<Permanent> {
         self.create_permanent().await
     }
 
+    /// Refresh the tracked LSN from the confirmed flush LSN on the backend.
+    pub(crate) async fn reload(&self) -> Result<(), Error> {
+        let mut server = self.connect().await?;
+        self.inner.update_lsn(&mut server).await?;
+
+        Ok(())
+    }
+
     pub(crate) async fn verify_exists(&self) -> Result<(), Error> {
         let mut server = self.connect().await?;
-        let lsn = self.confirmed_lsn(&mut server).await?;
+        if self.inner.fetch_wal_status(&mut server).await? == "lost" {
+            return Err(Error::ReplicationSlotWalLost(self.name.clone()));
+        }
+        self.inner.update_lsn(&mut server).await?;
         self.mark_existing();
-        self.set_lsn(lsn);
 
         info!(
             "using existing replication slot \"{}\" at lsn {} [{}]",
-            self.name, lsn, self.address
+            self.name,
+            self.lsn(),
+            self.address
         );
 
         Ok(())
@@ -163,7 +179,10 @@ impl ReplicationSlot<Permanent> {
 
     pub(crate) async fn reuse_or_create(&self) -> Result<(), Error> {
         match self.verify_exists().await {
-            Err(Error::MissingReplicationSlot(_)) => self.create().await,
+            Err(Error::MissingReplicationSlot(_)) => {
+                self.mark_owned();
+                self.create().await
+            }
             result => result,
         }
     }
@@ -172,32 +191,14 @@ impl ReplicationSlot<Permanent> {
         let _permit = self.acquire()?;
         let mut server = self.connect_for_creation().await?;
 
-        let lsn = self
-            .execute_creation(&mut server, &self.create_slot_query())
+        self.execute_creation(&mut server, &self.create_slot_query())
             .await?;
-        self.set_lsn(lsn);
 
         Ok(())
     }
 
-    async fn confirmed_lsn(&self, server: &mut Server) -> Result<Lsn, Error> {
-        let existing_slot = format!(
-            "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = '{}'",
-            self.name
-        );
-
-        let existing: Option<DataRow> = server.fetch_all(existing_slot).await?.pop();
-        let confirmed = existing
-            .and_then(|slot| slot.get::<String>(0, Format::Text))
-            .ok_or_else(|| Error::MissingReplicationSlot(self.name.clone()))?;
-
-        Ok(Lsn::from_str(&confirmed)?)
-    }
-
     fn acquire(&self) -> Result<OwnedSemaphorePermit, Error> {
-        self.inner
-            .available
-            .clone()
+        Arc::clone(&self.inner.available)
             .try_acquire_owned()
             .map_err(|_| Error::SlotInUse(self.name.clone()))
     }
@@ -216,7 +217,7 @@ impl ReplicationSlot<Permanent> {
         let permit = self.acquire()?;
         let mut server = self.connect().await?;
 
-        let lsn = self.confirmed_lsn(&mut server).await?;
+        let lsn = self.update_lsn(&mut server).await?;
 
         info!(
             "replication slot \"{}\" opened at confirmed flush lsn {} [{}]",
@@ -224,7 +225,7 @@ impl ReplicationSlot<Permanent> {
         );
 
         Ok(ReplicationSlotGuard {
-            stream: self.stream(server, lsn),
+            stream: self.stream(server),
             _permit: permit,
         })
     }
@@ -288,9 +289,9 @@ impl ReplicationSlot<Temporary> {
             r#"CREATE_REPLICATION_SLOT "{}" TEMPORARY LOGICAL "pgoutput" (SNAPSHOT 'use')"#,
             self.name
         );
-        let lsn = self.execute_creation(&mut server, &create_slot).await?;
+        self.execute_creation(&mut server, &create_slot).await?;
 
-        Ok(self.stream(server, lsn))
+        Ok(self.stream(server))
     }
 }
 
@@ -307,7 +308,6 @@ impl<K> ReplicationSlot<K> {
         let inner = Arc::new(inner);
 
         ReplicationSlots::register(&inner);
-        replication_slot_create(&inner.stats());
 
         Self {
             inner,
@@ -335,12 +335,12 @@ impl<K> ReplicationSlot<K> {
         Ok(server)
     }
 
-    async fn execute_creation(&self, server: &mut Server, query: &str) -> Result<Lsn, Error> {
+    async fn execute_creation(&self, server: &mut Server, query: &str) -> Result<(), Error> {
         let mut result = server.fetch_all::<DataRow>(query).await?;
-        let result = result.pop().ok_or(Error::MissingData)?;
+        let result = result.pop().ok_or_else(|| Error::MissingData)?;
         let lsn = result
             .get::<String>(1, Format::Text)
-            .ok_or(Error::MissingData)?;
+            .ok_or_else(|| Error::MissingData)?;
         let lsn = Lsn::from_str(&lsn)?;
 
         info!(
@@ -348,18 +348,18 @@ impl<K> ReplicationSlot<K> {
             self.name, lsn, self.address,
         );
 
-        Ok(lsn)
+        self.set_lsn(lsn);
+
+        Ok(())
     }
 
     async fn connect(&self) -> Result<Server, Error> {
         connect_replication(&self.address).await
     }
 
-    fn stream(&self, server: Server, lsn: Lsn) -> ReplicationSlotStream {
-        self.inner.set_lsn(lsn);
-
+    fn stream(&self, server: Server) -> ReplicationSlotStream {
         ReplicationSlotStream {
-            slot: self.inner.clone(),
+            slot: Arc::clone(&self.inner),
             stopped: false,
             server,
             meta_server: None,
@@ -429,14 +429,19 @@ impl ReplicationSlotInner {
         self.remove_on_drop.store(false, Ordering::Release);
     }
 
-    /// Whether the slot was already on the backend, so this process reused
-    /// it instead of creating it.
+    /// Whether cleanup must keep the slot: it was on the backend before the
+    /// run, so the run does not own it.
     pub(crate) fn existing(&self) -> bool {
         self.existing.load(Ordering::Acquire)
     }
 
-    fn mark_existing(&self) {
+    pub(crate) fn mark_existing(&self) {
         self.existing.store(true, Ordering::Release);
+    }
+
+    /// This run creates the slot, so cleanup may drop it.
+    pub(crate) fn mark_owned(&self) {
+        self.existing.store(false, Ordering::Release);
     }
 
     fn status_key(&self) -> String {
@@ -453,7 +458,11 @@ impl ReplicationSlotInner {
             temporary: self.temporary,
             existing: self.existing(),
             lag: status.lag,
-            address: self.address.clone().into(),
+            address: pgdog_stats::Address {
+                host: self.address.host.to_string(),
+                port: self.address.port,
+                database_name: self.address.database_name.clone(),
+            },
             last_transaction: status.last_transaction,
             task_id: status.task_id,
         }
@@ -467,34 +476,85 @@ impl ReplicationSlotInner {
         self.status.lock().lsn = lsn;
     }
 
+    async fn fetch_lag(&self, server: &mut Server) -> Result<ReplicationLag, Error> {
+        let query = format!(
+            "SELECT pg_current_wal_lsn()::text, confirmed_flush_lsn::text \
+             FROM pg_replication_slots \
+             WHERE slot_name = '{}'",
+            self.name
+        );
+        let row = server.fetch_all::<DataRow>(query).await?.pop();
+        let confirmed = row
+            .as_ref()
+            .and_then(|row| row.get::<String>(1, Format::Text))
+            .ok_or_else(|| Error::MissingReplicationSlot(self.name.clone()))?;
+        let current = row
+            .and_then(|row| row.get::<String>(0, Format::Text))
+            .ok_or_else(|| Error::MissingData)?;
+
+        Ok(ReplicationLag {
+            current_lsn: Lsn::from_str(&current)?,
+            confirmed_lsn: Lsn::from_str(&confirmed)?,
+        })
+    }
+
+    async fn fetch_wal_status(&self, server: &mut Server) -> Result<String, Error> {
+        let query = format!(
+            "SELECT coalesce(wal_status, '') \
+             FROM pg_replication_slots \
+             WHERE slot_name = '{}'",
+            self.name
+        );
+        server
+            .fetch_all::<DataRow>(query)
+            .await?
+            .pop()
+            .and_then(|row| row.get::<String>(0, Format::Text))
+            .ok_or_else(|| Error::MissingReplicationSlot(self.name.clone()))
+    }
+
+    async fn update_lsn(&self, server: &mut Server) -> Result<Lsn, Error> {
+        let lsn = self.fetch_lag(server).await?.confirmed_lsn;
+
+        self.set_lsn(lsn);
+
+        Ok(lsn)
+    }
+
     fn advance_lsn(&self, lsn: Lsn) {
-        {
-            let mut status = self.status.lock();
-            status.lsn = lsn;
-            status.last_transaction = Some(SystemTime::now());
-        }
-        replication_slot_update(&self.stats());
+        let mut status = self.status.lock();
+        status.lsn = lsn;
+        status.last_transaction = Some(SystemTime::now());
     }
 
     pub(crate) fn set_task_id(&self, task_id: TaskId) {
         self.status.lock().task_id = Some(task_id);
-        replication_slot_update(&self.stats());
     }
 
     fn set_lag(&self, lag: i64) {
         self.status.lock().lag = lag;
-        replication_slot_update(&self.stats());
     }
 }
 
 async fn connect_replication(address: &Address) -> Result<Server, Error> {
-    Ok(Box::pin(Server::connect(
+    connect_resharding(
         address,
         ServerOptions::new_replication(),
-        ConnectReason::Resharding,
         Default::default(),
-    ))
-    .await?)
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReplicationLag {
+    pub(crate) current_lsn: Lsn,
+    pub(crate) confirmed_lsn: Lsn,
+}
+
+impl ReplicationLag {
+    pub(crate) fn lag(&self) -> i64 {
+        self.current_lsn.distance_bytes(&self.confirmed_lsn)
+    }
 }
 
 /// Slot stream to manage update
@@ -521,26 +581,20 @@ impl ReplicationSlotStream {
     }
 
     /// Get or create a separate server connection for meta commands.
-    async fn meta_server(&mut self) -> Result<&mut Server, Error> {
-        if self.meta_server.is_none() {
-            self.meta_server = Some(
-                Server::connect(
-                    &self.slot.address,
-                    ServerOptions::default(),
-                    ConnectReason::Resharding,
-                    Default::default(),
-                )
-                .await?,
-            );
+    async fn meta_server<'a>(
+        meta_server: &'a mut Option<Server>,
+        address: &Address,
+    ) -> Result<&'a mut Server, Error> {
+        if meta_server.is_none() {
+            *meta_server = Some(connect_address(address).await?);
         }
-        Ok(self
-            .meta_server
+        Ok(meta_server
             .as_mut()
             .expect("metadata connection is established"))
     }
 
-    /// Replication lag in bytes for this slot.
-    pub(crate) async fn replication_lag(&mut self) -> Result<i64, Error> {
+    /// Replication lag in bytes for this slot, and the source WAL position it was measured at.
+    pub(crate) async fn replication_lag(&mut self) -> Result<ReplicationLag, Error> {
         let lag = self.query_replication_lag().await;
 
         if lag.is_err() {
@@ -550,20 +604,11 @@ impl ReplicationSlotStream {
         lag
     }
 
-    async fn query_replication_lag(&mut self) -> Result<i64, Error> {
-        let query = format!(
-            "SELECT pg_current_wal_lsn() - confirmed_flush_lsn \
-             FROM pg_replication_slots \
-             WHERE slot_name = '{}'",
-            self.slot.name
-        );
-        let mut lag: Vec<i64> = self.meta_server().await?.fetch_all(&query).await?;
+    async fn query_replication_lag(&mut self) -> Result<ReplicationLag, Error> {
+        let server = Self::meta_server(&mut self.meta_server, &self.slot.address).await?;
+        let lag = self.slot.fetch_lag(server).await?;
 
-        let lag = lag
-            .pop()
-            .ok_or(Error::MissingReplicationSlot(self.slot.name.clone()))?;
-
-        self.slot.set_lag(lag);
+        self.slot.set_lag(lag.lag());
 
         Ok(lag)
     }
@@ -628,8 +673,6 @@ impl ReplicationSlotStream {
                 }
                 'E' => {
                     let error = ErrorResponse::from_bytes(message.to_bytes())?;
-                    replication_slot_error(&self.slot.stats(), &error);
-
                     return Err(error.into());
                 }
                 c => return Err(Error::OutOfSync(c)),
@@ -653,7 +696,7 @@ impl ReplicationSlotStream {
             self.server().addr()
         );
 
-        let lsn = Lsn::from_i64(status_update.last_flushed);
+        let lsn = Lsn::from_u64(status_update.last_flushed);
         self.slot.advance_lsn(lsn);
 
         self.server()
@@ -794,7 +837,7 @@ mod test {
             .await
             .unwrap();
         let lsn = Lsn::from_str(&result[0]).unwrap();
-        let lsn_2 = Lsn::from_i64(lsn.lsn);
+        let lsn_2 = Lsn::from_u64(lsn.lsn);
         assert_eq!(lsn.to_string(), result[0]);
         assert_eq!(lsn, lsn_2);
     }

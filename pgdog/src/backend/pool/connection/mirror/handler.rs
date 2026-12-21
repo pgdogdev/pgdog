@@ -213,7 +213,7 @@ mod tests {
                 exposure,
                 ..Default::default()
             },
-            stats.clone(),
+            Arc::clone(&stats),
         );
         (handler, stats, rx)
     }
@@ -444,7 +444,7 @@ mod tests {
                 exposure: 1.0,
                 ..Default::default()
             },
-            stats.clone(),
+            Arc::clone(&stats),
         );
 
         // Fill the channel
@@ -486,18 +486,17 @@ mod tests {
                 level,
                 ..Default::default()
             },
-            stats.clone(),
+            Arc::clone(&stats),
         );
         (handler, stats, rx)
     }
 
     fn request_with_ast(query: &str) -> ClientRequest {
         use crate::frontend::router::Ast;
-        let ast = Ast::new_record(query).unwrap();
-        ClientRequest {
-            ast: Some(ast),
-            ..Default::default()
-        }
+        let ast = Ast::parse(query).unwrap();
+        let mut client_request = ClientRequest::default();
+        client_request.ast = Some(Arc::new(ast));
+        client_request
     }
 
     #[test]

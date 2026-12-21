@@ -1,10 +1,11 @@
 use crate::{
-    backend::pool::{Connection, Request},
+    backend::pool::{Connection, LbRequest},
     config::config,
     frontend::{
-        BufferedQuery, Client, ClientComms, Command, DiscardTarget, Error, Router, RouterContext,
-        Stats,
+        BufferedQuery, Client, ClientComms, ClientRequest, Command, DiscardTarget, Error, Router,
+        RouterContext, Stats, UnlistenTarget,
         client::query_engine::{hooks::QueryEngineHooks, route_query::ClusterCheck},
+        prepared_statements::Error as PreparedStatementError,
         router::{Route, parser::Shard},
     },
     net::{ErrorResponse, Message, Parameters},
@@ -20,6 +21,7 @@ pub(crate) mod deallocate;
 pub(crate) mod discard;
 pub(crate) mod end_transaction;
 pub(crate) mod fake;
+pub(crate) mod healthcheck;
 pub(crate) mod hooks;
 pub(crate) mod incomplete_requests;
 pub(crate) mod internal_values;
@@ -54,17 +56,18 @@ pub(in crate::frontend) use temp_table::TempTableChange;
 use temp_table::TempTables;
 use two_pc::TwoPc;
 pub(crate) use two_pc::phase::TwoPcPhase;
+pub(crate) use two_pc::*;
 
 /// Implements the entire client/server message exchange.
 /// State here is preserved between requests.
 #[derive(Debug)]
 pub(crate) struct QueryEngine {
-    begin_stmt: Option<BufferedQuery>,
     router: Router,
     comms: ClientComms,
     stats: Stats,
     backend: Connection,
     streaming: bool,
+    defer_flush: bool,
     two_pc: TwoPc,
     notify_buffer: NotifyBuffer,
     pending_explain: Option<ExplainResponseState>,
@@ -75,6 +78,8 @@ pub(crate) struct QueryEngine {
     // or disconnect.
     manual_lock: bool,
     temp_tables: TempTables,
+    // Count how many rows we received from the query we are currently executing.
+    result_row_counter: usize,
 }
 
 impl QueryEngine {
@@ -95,14 +100,15 @@ impl QueryEngine {
             hooks: QueryEngineHooks::new(),
             stats: Stats::default(),
             streaming: bool::default(),
+            defer_flush: false,
             two_pc: TwoPc::default(),
             notify_buffer: NotifyBuffer::default(),
             pending_explain: None,
-            begin_stmt: None,
             router: Router::default(),
             advisory_locks: AdvisoryLocks::default(),
             manual_lock: false,
             temp_tables: Default::default(),
+            result_row_counter: 0,
         })
     }
 
@@ -115,6 +121,10 @@ impl QueryEngine {
         self.backend.cancellation_token()
     }
 
+    pub(crate) fn cluster_reloads(&self) -> usize {
+        self.backend.cluster_reloads()
+    }
+
     /// Wait for an async message from the backend.
     pub(crate) async fn read_backend(&mut self) -> Result<Message, Error> {
         Ok(self.backend.read().await?)
@@ -122,7 +132,7 @@ impl QueryEngine {
 
     /// Client can safely disconnect (no active backend connection or pending transaction).
     pub(crate) fn can_disconnect(&self) -> bool {
-        self.begin_stmt.is_none() && self.backend.done()
+        !self.backend.in_buffered_transaction() && self.backend.done()
     }
 
     /// Current state.
@@ -134,46 +144,65 @@ impl QueryEngine {
     pub(crate) async fn handle(
         &mut self,
         context: &mut QueryEngineContext<'_>,
+        client_request: &mut ClientRequest,
     ) -> Result<QueryEngineResult, Error> {
-        if let Some(result) = Self::check_extended_pipeline_rewrite(context.client_request)? {
+        if let Some(result) = Self::check_extended_pipeline_rewrite(client_request)? {
             return Ok(result);
         }
 
         self.stats
-            .received(context.client_request.total_message_len());
+            .received(client_request.total_message_len(), context.query_start);
         self.set_state(State::Active); // Client is active.
 
-        if self.in_extended_pipeline_error(context) {
+        if self.discard_until_sync(client_request) {
+            self.update_stats(context);
             return Ok(QueryEngineResult::Done(context.transaction()));
         }
 
-        log_query_stdout(context);
+        log_query_stdout(context, client_request);
 
         // Rewrite prepared statements.
-        self.rewrite_extended(context)?;
-
-        if let ClusterCheck::Offline = self.cluster_check(context).await? {
-            return Ok(QueryEngineResult::Done(context.transaction()));
-        }
-
-        // Rewrite statement if necessary.
-        let rewrite_result = match self.parse_and_rewrite(context).await {
-            Ok(rewrite_result) => rewrite_result,
-            Err(e) => {
-                self.error_response(context, ErrorResponse::syntax(e.to_string()))
+        if let Err(error) = self.rewrite_extended(context, &mut client_request.messages) {
+            if let PreparedStatementError::MissingStatement(name) = &error {
+                self.send_error_response(context, ErrorResponse::missing_prepared_statement(name))
                     .await?;
                 return Ok(QueryEngineResult::Done(context.transaction()));
             }
-        };
+            return Err(error.into());
+        }
+
+        if let ClusterCheck::Offline = self.cluster_check(context, client_request).await? {
+            return Ok(QueryEngineResult::Done(context.transaction()));
+        }
+
+        if let Err(e) = self.parse_request(context, client_request) {
+            self.error_response(
+                context,
+                client_request,
+                ErrorResponse::syntax(e.to_string()),
+            )
+            .await?;
+            return Ok(QueryEngineResult::Done(context.transaction()));
+        }
+
+        // Queue up request to mirrors, if any.
+        // Do this before sending query to actual server
+        // to have accurate timings between queries.
+        self.backend.mirror(client_request);
+
+        let rewrite_result = self.rewrite_request(context, client_request).await?;
 
         // Intercept commands we don't have to forward to a server.
-        if self.intercept_incomplete(context).await? {
+        if self.intercept_incomplete(context, client_request).await? {
             self.update_stats(context);
             return Ok(QueryEngineResult::Done(context.transaction()));
         }
 
         // Route transaction to the right servers.
-        if !self.route_query(context, rewrite_result.as_ref()).await? {
+        if !self
+            .route_query(context, client_request, rewrite_result.as_ref())
+            .await?
+        {
             self.update_stats(context);
             debug!("query has nowhere to go");
             return Ok(QueryEngineResult::Done(context.transaction()));
@@ -181,23 +210,17 @@ impl QueryEngine {
 
         self.hooks.before_execution(context)?;
 
-        // Queue up request to mirrors, if any.
-        // Do this before sending query to actual server
-        // to have accurate timings between queries.
-        self.backend.mirror(context.client_request);
-
         self.pending_explain = None;
 
         // Check if we need to lock the backend in-place.
         // This is here because ROLLBACK and COMMIT
         // can be handled by a separate path than [`QueryEngine::execute`],
         // e.g., if using two-phase commit.
-        self.check_lock();
+        self.sync_lock();
 
         let command = self.router.command();
 
-        if let Some(trace) = context
-            .client_request
+        if let Some(trace) = client_request
             .route // Admin commands don't have a route.
             .as_mut()
             .and_then(|route| route.take_explain())
@@ -215,74 +238,102 @@ impl QueryEngine {
             Command::StartTransaction {
                 query,
                 transaction_type,
-                extended,
                 ..
             } => {
-                self.start_transaction(context, query.clone(), *transaction_type, *extended)
-                    .await?
+                self.start_transaction(
+                    context,
+                    client_request,
+                    query.as_ref().clone(),
+                    *transaction_type,
+                )
+                .await?
             }
-            Command::CommitTransaction { extended } => {
-                if self.backend.connected() || *extended {
-                    let extended = *extended;
-                    let transaction_route =
-                        self.transaction_route(context.client_request.route())?;
-                    context.client_request.route = Some(transaction_route.clone());
+            Command::CommitTransaction { .. } => {
+                if self.backend.connected() {
+                    // Transaction control statements should be excluded from cross-shard checks.
                     context.cross_shard_disabled = Some(false);
-                    self.end_connected(context, false, extended).await?;
+                    self.end_connected(context, client_request, false).await?;
                 } else {
-                    self.end_not_connected(context, false, *extended).await?
+                    self.end_not_connected(context, client_request, false)
+                        .await?
                 }
 
-                if context.params.commit() {
+                if client_request.is_executable() && context.params.commit() {
                     self.comms.update_params(context.params);
                 }
             }
-            Command::RollbackTransaction { extended } => {
-                if self.backend.connected() || *extended {
-                    let extended = *extended;
-                    let transaction_route =
-                        self.transaction_route(context.client_request.route())?;
-                    context.client_request.route = Some(transaction_route.clone());
+            Command::RollbackTransaction { .. } => {
+                if self.backend.connected() {
+                    // Transaction control statements should be excluded from cross-shard checks.
                     context.cross_shard_disabled = Some(false);
-                    self.end_connected(context, true, extended).await?;
+                    self.end_connected(context, client_request, true).await?;
                 } else {
-                    self.end_not_connected(context, true, *extended).await?
+                    self.end_not_connected(context, client_request, true)
+                        .await?
                 }
 
-                context.params.rollback();
+                if client_request.is_executable() {
+                    context.params.rollback();
+                }
             }
-            Command::Query(_) => self.execute(context, rewrite_result).await?,
+            Command::Query(_) if client_request.is_healthcheck() => {
+                self.healthcheck(context, client_request).await?
+            }
+            Command::Query(_) => {
+                self.execute(context, client_request, rewrite_result)
+                    .await?
+            }
             Command::Listen { .. } | Command::Notify { .. } | Command::Unlisten(_)
                 if self.backend.session_mode() =>
             {
-                self.execute(context, rewrite_result).await?
+                self.execute(context, client_request, rewrite_result)
+                    .await?
             }
             Command::Listen { channel, shard } => {
-                self.listen(context, &channel.clone(), shard.clone())
-                    .await?
+                self.listen(
+                    context,
+                    &client_request.messages,
+                    &channel.clone(),
+                    shard.clone(),
+                )
+                .await?
             }
             Command::Notify {
                 channel,
                 payload,
                 shard,
             } => {
-                self.notify(context, &channel.clone(), &payload.clone(), &shard.clone())
+                self.notify(
+                    context,
+                    &client_request.messages,
+                    &channel.clone(),
+                    &payload.clone(),
+                    &shard.clone(),
+                )
+                .await?
+            }
+            Command::Unlisten(target) => {
+                self.unlisten(context, &client_request.messages, &target.clone())
                     .await?
             }
-            Command::Unlisten(channel) => self.unlisten(context, &channel.clone()).await?,
             Command::Set {
                 params, set_config, ..
             } => {
                 let params = params.clone();
-                self.set(context, &params, *set_config).await?;
+                self.set(context, client_request, &params, *set_config)
+                    .await?;
             }
             Command::ResetAll => {
-                self.reset_all(context).await?;
+                self.reset_all(context, client_request).await?;
             }
-            Command::Copy(_) => self.execute(context, rewrite_result).await?,
+            Command::Copy { .. } => {
+                self.execute(context, client_request, rewrite_result)
+                    .await?
+            }
             Command::Deallocate => self.deallocate(context).await?,
             Command::Discard { target, extended } => {
-                self.discard(context, *target, *extended).await?
+                self.discard(context, client_request, *target, *extended)
+                    .await?
             }
             Command::Split(queries) => return Ok(Self::build_simple_split(queries)),
         }

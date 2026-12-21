@@ -16,11 +16,11 @@ use crate::backend::databases::User;
 use crate::backend::pool::lb::ban::Ban;
 use crate::backend::pub_sub::listener::Listener;
 use crate::backend::schema::SchemaCache;
-use crate::config::{LoadBalancingStrategy, ReadWriteSplit, Role};
+use crate::config::{LoadBalancerConfig, LoadBalancingStrategy, ReadWriteSplit, Role};
 use crate::net::Parameters;
 use crate::net::messages::FrontendPid;
 
-use super::{Error, Guard, LoadBalancer, Pool, PoolConfig, Request};
+use super::{Error, Guard, LbRequest, LoadBalancer, Pool, PoolConfig};
 
 pub(crate) mod failover_signal;
 pub(crate) mod monitor;
@@ -44,6 +44,8 @@ pub(super) struct ShardConfig<'a> {
     pub(super) lb_strategy: LoadBalancingStrategy,
     /// Primary/replica read/write split strategy.
     pub(super) rw_split: ReadWriteSplit,
+    /// Load balancer settings.
+    pub(super) load_balancer: LoadBalancerConfig,
     /// Cluster identifier (user/database).
     pub(super) identifier: Arc<User>,
     /// LSN check interval
@@ -79,18 +81,18 @@ impl Shard {
     }
 
     /// Get connection to the primary database.
-    pub(crate) async fn primary(&self, request: &Request) -> Result<Guard, Error> {
+    pub(crate) async fn primary(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
         self.lb.get_primary(request).await
     }
 
     /// Get connection to one of the replica databases, using the configured
     /// load balancing algorithm.
-    pub(crate) async fn replica(&self, request: &Request) -> Result<Guard, Error> {
+    pub(crate) async fn replica(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
         self.lb.get(request).await
     }
 
     /// Get connection to primary if configured, otherwise replica.
-    pub(crate) async fn primary_or_replica(&self, request: &Request) -> Result<Guard, Error> {
+    pub(crate) async fn primary_or_replica(&self, request: &LbRequest<'_>) -> Result<Guard, Error> {
         match self.primary(request).await {
             Ok(primary) => Ok(primary),
             _ => self.replica(request).await,
@@ -143,10 +145,9 @@ impl Shard {
     }
 
     /// Fetch schema from the shard. This does not use the
-    /// cache and returns the freshed schema available.
-    ///
+    /// cache and returns the freshest schema available.
     pub(crate) async fn fetch_schema(&self) -> Result<Schema, crate::backend::Error> {
-        let mut server = self.primary_or_replica(&Request::default()).await?;
+        let mut server = self.primary_or_replica(&LbRequest::default()).await?;
         let schema = Schema::load(&mut server).await?;
 
         info!(
@@ -274,6 +275,10 @@ impl Shard {
         self.schema.get().cloned().unwrap_or_default()
     }
 
+    pub(crate) fn loaded_schema(&self) -> Option<&Schema> {
+        self.schema.get()
+    }
+
     /// Re-detect primary/replica roles and re-build
     /// the shard routing logic.
     pub(crate) fn redetect_roles(&self) -> bool {
@@ -281,7 +286,7 @@ impl Shard {
     }
 
     /// Get parameters from first available connection pool.
-    pub(crate) async fn params(&self, request: &Request) -> Result<&Parameters, Error> {
+    pub(crate) async fn params(&self, request: &LbRequest<'_>) -> Result<&Arc<Parameters>, Error> {
         self.lb.params(request).await
     }
 
@@ -360,6 +365,7 @@ impl ShardInner {
             replicas,
             lb_strategy,
             rw_split,
+            load_balancer,
             identifier,
             lsn_check_interval,
             pub_sub_enabled,
@@ -367,7 +373,14 @@ impl ShardInner {
         } = shard;
         let oids = schema_cache.oids(&identifier.database, number);
         let primary = primary.map(|config| Pool::with_oid_mapping(config, Arc::clone(&oids)));
-        let lb = LoadBalancer::new(&primary, replicas, lb_strategy, rw_split, Arc::clone(&oids));
+        let lb = LoadBalancer::new(
+            &primary,
+            replicas,
+            load_balancer,
+            lb_strategy,
+            rw_split,
+            Arc::clone(&oids),
+        );
         let comms = Arc::new(ShardComms {
             shutdown: CancellationToken::new(),
             lsn_check_interval,
@@ -429,7 +442,7 @@ mod test {
         for _ in 0..25 {
             let replica_id = shard.lb.targets[0].pool.id();
 
-            let conn = shard.replica(&Request::default()).await.unwrap();
+            let conn = shard.replica(&LbRequest::default()).await.unwrap();
             assert_eq!(conn.pool.id(), replica_id);
         }
 
@@ -465,7 +478,7 @@ mod test {
         let mut ids = BTreeSet::new();
 
         for _ in 0..25 {
-            let conn = shard.replica(&Request::default()).await.unwrap();
+            let conn = shard.replica(&LbRequest::default()).await.unwrap();
             ids.insert(conn.pool.id());
         }
 

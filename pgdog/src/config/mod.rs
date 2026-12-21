@@ -23,10 +23,11 @@ pub(crate) use general::General;
 pub(crate) use memory::*;
 pub(crate) use networking::{MultiTenant, TlsVerifyMode};
 pub(crate) use overrides::Overrides;
+pub(crate) use pgdog_config::LoadBalancer as LoadBalancerConfig;
 use pgdog_config::LookupResult;
 pub(crate) use pgdog_config::auth::AuthType;
 pub(crate) use pgdog_config::{
-    LoadBalancingStrategy, ReadWriteSplit, ReadWriteStrategy, ServerTls,
+    LabelFallback, LoadBalancingStrategy, LsnFallback, ReadWriteSplit, ReadWriteStrategy, ServerTls,
 };
 pub(crate) use pooling::{ConnectionRecovery, PoolerMode, PreparedStatementsLevel};
 pub(crate) use rewrite::RewriteMode;
@@ -48,8 +49,13 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use once_cell::sync::Lazy;
 
-static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> =
-    Lazy::new(|| ArcSwap::from_pointee(ConfigAndUsers::default()));
+static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> = Lazy::new(|| {
+    #[cfg(not(test))]
+    let config = ConfigAndUsers::default();
+    #[cfg(test)]
+    let config = ConfigAndUsers::new_test();
+    ArcSwap::from_pointee(config)
+});
 
 static LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
@@ -254,7 +260,7 @@ pub(crate) fn load_test_with_pooler_mode(pooler_mode: PoolerMode) {
 fn load_test_with_user_and_pooler_mode(user: &str, pooler_mode: PoolerMode, role: Role) {
     use crate::backend::databases::init;
 
-    let mut config = ConfigAndUsers::default();
+    let mut config = ConfigAndUsers::new_test();
     config.config.databases = vec![Database {
         name: "pgdog".into(),
         host: "127.0.0.1".into(),
@@ -279,7 +285,7 @@ fn load_test_with_user_and_pooler_mode(user: &str, pooler_mode: PoolerMode, role
 pub(crate) fn load_test_replicas() {
     use crate::backend::databases::init;
 
-    let mut config = ConfigAndUsers::default();
+    let mut config = ConfigAndUsers::new_test();
     config.config.databases = vec![
         Database {
             name: "pgdog".into(),
@@ -321,12 +327,12 @@ pub(crate) fn load_test_sharded_3() {
 }
 
 #[cfg(test)]
-fn load_test_sharded_n(num_shards: usize) {
+pub(crate) fn load_test_sharded_n(num_shards: usize) {
     use pgdog_config::{OmnishardedTables, ShardedSchema, ShardedTableConfig};
 
     use crate::backend::databases::init;
 
-    let mut config = ConfigAndUsers::default();
+    let mut config = ConfigAndUsers::new_test();
     config.config.general.min_pool_size = 0;
     config.config.databases = (0..num_shards)
         .flat_map(|shard| {
@@ -547,5 +553,91 @@ hasher = "sha1"
         let config = config_with_query("SELECT parent FROM tenants WHERE x = $2");
         let err = validate_lookup_queries(&config).unwrap_err();
         assert!(err.to_string().contains("$1"));
+    }
+}
+
+#[cfg(test)]
+mod strict_parse_tests {
+    use pgdog_config::core::parse_toml;
+
+    use super::*;
+
+    const CONFIG: &str = r#"
+[general]
+port = 6433
+
+[[databases]]
+name = "prod"
+host = "127.0.0.1"
+tls_verify = "disabled"
+pool_size_primary = 5
+"#;
+
+    const USERS: &str = r#"
+[[users]]
+name = "alice"
+database = "prod"
+password = "secret"
+pool_size_primary = 5
+"#;
+
+    #[test]
+    fn known_flattened_fields_report_nothing() {
+        let usual: Config = toml::from_str(CONFIG).unwrap();
+        let strict = parse_toml::<Config>(CONFIG).unwrap();
+        assert_eq!(strict.value, usual);
+        assert_eq!(
+            strict.value.databases[0].tls.tls_verify,
+            Some(TlsVerifyMode::Disabled)
+        );
+        assert_eq!(
+            strict.value.databases[0].role_config.pool_size_primary,
+            Some(5)
+        );
+        assert!(strict.unknown_fields.is_empty());
+
+        let usual: Users = toml::from_str(USERS).unwrap();
+        let strict = parse_toml::<Users>(USERS).unwrap();
+        assert_eq!(strict.value, usual);
+        assert_eq!(strict.value.users[0].role_config.pool_size_primary, Some(5));
+        assert!(strict.unknown_fields.is_empty());
+    }
+
+    #[test]
+    fn unknown_config_fields_are_reported() {
+        let cases = [
+            (
+                "unknown_top_level",
+                format!("unknown_top_level = 1\n{CONFIG}"),
+            ),
+            (
+                "unknown_section",
+                format!("{CONFIG}\n[unknown_section]\nkey = 1\n"),
+            ),
+            (
+                "general.unknown_general",
+                CONFIG.replace("port = 6433", "port = 6433\nunknown_general = 1"),
+            ),
+            (
+                "databases.0.unknown_database",
+                format!("{CONFIG}unknown_database = 1\n"),
+            ),
+        ];
+
+        for (path, config) in cases {
+            let usual: Config = toml::from_str(&config).unwrap();
+            let strict = parse_toml::<Config>(&config).unwrap();
+            assert_eq!(strict.value, usual, "{path}");
+            assert_eq!(strict.unknown_fields, [path]);
+        }
+    }
+
+    #[test]
+    fn unknown_users_fields_are_reported() {
+        let users = format!("{USERS}unknown_user = 1\n");
+        let usual: Users = toml::from_str(&users).unwrap();
+        let strict = parse_toml::<Users>(&users).unwrap();
+        assert_eq!(strict.value, usual);
+        assert_eq!(strict.unknown_fields, ["users.0.unknown_user"]);
     }
 }
