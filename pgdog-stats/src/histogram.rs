@@ -9,9 +9,6 @@ use serde::{Deserialize, Serialize};
 /// Maximum number of explicit bucket bounds. Caps series cardinality.
 pub const MAX_BUCKETS: usize = 20;
 
-/// Default bucket bounds, in milliseconds (100µs to 30s).
-pub const DEFAULT_BOUNDS_MS: [f64; 12] = General::DEFAULT_QUERY_TIME_BUCKETS;
-
 /// Process-wide bucket bounds, set once at startup.
 static BOUNDS: OnceLock<Bounds> = OnceLock::new();
 
@@ -22,7 +19,7 @@ pub fn set_bounds(bounds: Bounds) -> Result<(), &'static Bounds> {
         .map_err(|_| BOUNDS.get().expect("a failed set means BOUNDS is full"))
 }
 
-/// Process-wide bucket bounds, defaulting to [`DEFAULT_BOUNDS_MS`].
+/// Process-wide bucket bounds, defaulting to [`General::DEFAULT_QUERY_TIME_BUCKETS`].
 pub fn bounds() -> &'static Bounds {
     BOUNDS.get_or_init(Bounds::default)
 }
@@ -103,7 +100,8 @@ impl Bounds {
 
     /// The built-in bounds.
     fn defaults() -> Self {
-        Self::try_from_millis(&DEFAULT_BOUNDS_MS).expect("DEFAULT_BOUNDS_MS is a valid ladder")
+        Self::try_from_millis(&General::DEFAULT_QUERY_TIME_BUCKETS)
+            .expect("default query time buckets are a valid ladder")
     }
 
     /// Upper bounds, ascending.
@@ -112,13 +110,8 @@ impl Bounds {
     }
 
     /// Number of explicit bounds, excluding the implicit `+Inf` bucket.
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.len
-    }
-
-    /// No explicit bounds are configured.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// Upper bounds in seconds, the base unit used when exporting metrics.
@@ -152,7 +145,7 @@ impl Histogram {
 
     /// Record a sample against explicit bounds.
     #[inline]
-    pub fn observe_with(&mut self, sample: Duration, bounds: &Bounds) {
+    pub(super) fn observe_with(&mut self, sample: Duration, bounds: &Bounds) {
         let index = bounds.index_of(sample);
         let index = if index < bounds.len() {
             index
@@ -173,11 +166,6 @@ impl Histogram {
     /// Sum of all observed samples.
     pub fn sum(&self) -> Duration {
         self.sum
-    }
-
-    /// No samples have been observed.
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
     }
 
     /// Per-bucket counts for `bounds`, `+Inf` last (length `bounds.len() + 1`).
@@ -228,8 +216,11 @@ mod test {
     #[test]
     fn the_default_ladder_is_usable() {
         // `Bounds::defaults` panics otherwise.
-        assert!(Bounds::try_from_millis(&DEFAULT_BOUNDS_MS).is_ok());
-        assert_eq!(Bounds::default().len(), DEFAULT_BOUNDS_MS.len());
+        assert!(Bounds::try_from_millis(&General::DEFAULT_QUERY_TIME_BUCKETS).is_ok());
+        assert_eq!(
+            Bounds::default().len(),
+            General::DEFAULT_QUERY_TIME_BUCKETS.len()
+        );
     }
 
     #[test]
@@ -335,7 +326,6 @@ mod test {
         let histogram = Histogram::default();
 
         assert_eq!(histogram.buckets(&bounds).len(), bounds.len() + 1);
-        assert!(histogram.is_empty());
     }
 
     #[test]
