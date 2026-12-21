@@ -105,9 +105,14 @@ impl Inner {
     ///   cleared, and when the first **unmarked** statement is found, it's evicted.
     ///
     /// The memory budget (`byte_limit`) is enforced after the insert by evicting
-    /// plain least-recently-used entries; a single statement larger than the
-    /// budget is evicted right away, so it's parsed but never cached.
+    /// entries with the same CLOCK policy; a single statement larger than the
+    /// budget is never inserted, so it's parsed but not cached.
     fn insert(&mut self, query: SharedStr, ast: Arc<Ast>) {
+        let size = ast.stats.memory_allocated;
+        if self.byte_limit > 0 && size > self.byte_limit {
+            // Inserting it would evict everything else and still be over budget.
+            return;
+        }
         if let Some(old) = self.queries.pop(&query) {
             self.bytes = self.bytes.saturating_sub(old.size);
         } else if self.queries.len() == self.queries.cap().get() {
@@ -121,16 +126,26 @@ impl Inner {
                 self.bytes = self.bytes.saturating_sub(evicted.size);
             }
         }
-        self.bytes = self.bytes.saturating_add(ast.stats.memory_allocated);
+        self.bytes = self.bytes.saturating_add(size);
         self.queries.put(query, Entry::new(ast));
         self.enforce();
     }
 
-    /// Evict least-recently-used entries while over the memory budget.
+    /// Evict least-recently-used entries while over the memory budget,
+    /// giving a second chance to entries that were hit since (CLOCK).
     fn enforce(&mut self) {
         while self.byte_limit > 0 && self.bytes > self.byte_limit {
-            match self.queries.pop_lru() {
-                Some((_, evicted)) => self.bytes = self.bytes.saturating_sub(evicted.size),
+            match self.queries.peek_lru() {
+                Some((oldest, entry)) if entry.ast.used.swap(false, Ordering::Relaxed) => {
+                    let oldest = oldest.clone();
+                    self.queries.promote(&oldest);
+                }
+                Some((oldest, _)) => {
+                    let oldest = oldest.clone();
+                    if let Some(evicted) = self.queries.pop(&oldest) {
+                        self.bytes = self.bytes.saturating_sub(evicted.size);
+                    }
+                }
                 None => break,
             }
         }
@@ -197,12 +212,14 @@ impl Cache {
     pub(crate) fn configure(count: usize, bytes: usize, idle_timeout_ms: usize) {
         let mut guard = CACHE.inner.write();
         if count == 0 {
-            let old = std::mem::replace(
-                &mut guard.queries,
-                LruCache::unbounded_with_hasher(Default::default()),
-            );
-            for (k, v) in old {
-                guard.queries.put(k, v);
+            if guard.queries.cap().get() != usize::MAX {
+                let old = std::mem::replace(
+                    &mut guard.queries,
+                    LruCache::unbounded_with_hasher(Default::default()),
+                );
+                for (k, v) in old {
+                    guard.queries.put(k, v);
+                }
             }
         } else {
             guard.queries.resize(count.try_into().unwrap());
@@ -483,6 +500,10 @@ mod test {
 mod tests {
     use super::*;
 
+    /// Tests below reconfigure the process-wide cache; serialize them.
+    static TEST_CACHE_LOCK: Lazy<parking_lot::Mutex<()>> =
+        Lazy::new(|| parking_lot::Mutex::new(()));
+
     fn ast(size: usize) -> Arc<Ast> {
         let mut parsed = Ast::parse("SELECT 1").expect("parse");
         parsed.stats.memory_allocated = size;
@@ -624,6 +645,7 @@ mod tests {
 
     #[test]
     fn configure_applies_limits_to_global_cache() {
+        let _test_lock = TEST_CACHE_LOCK.lock();
         // The cache is a process-wide singleton, so save the live limits and
         // put them back at the end; assertions on entry counts are `<=` since
         // other tests may share the cache.
@@ -660,7 +682,7 @@ mod tests {
         }
 
         Cache::configure(
-            count.min(usize::MAX / 2),
+            count,
             bytes,
             idle.map(|d| d.as_millis() as usize).unwrap_or(0),
         );
@@ -670,11 +692,60 @@ mod tests {
                 guard.idle_timeout, idle,
                 "restored, including the None branch"
             );
+            assert_eq!(guard.queries.cap().get(), count, "count limit restored");
             for key in &keys {
                 if let Some(entry) = guard.queries.pop(key) {
                     guard.bytes = guard.bytes.saturating_sub(entry.size);
                 }
             }
         }
+    }
+
+    #[test]
+    fn configure_zero_count_is_unbounded() {
+        let _test_lock = TEST_CACHE_LOCK.lock();
+        Cache::configure(3, 0, 0);
+        Cache::configure(0, 0, 0);
+        {
+            let guard = CACHE.inner.read();
+            assert_eq!(
+                guard.queries.cap().get(),
+                usize::MAX,
+                "count = 0 disables the count limit"
+            );
+        }
+        Cache::configure(1_000, 0, 0);
+        {
+            let guard = CACHE.inner.read();
+            assert_eq!(guard.queries.cap().get(), 1_000);
+        }
+    }
+
+    #[test]
+    fn oversized_entry_is_not_inserted() {
+        let mut c = inner(None, 25, None);
+        c.insert("a".into(), ast(10));
+        c.insert("big".into(), ast(100));
+        assert_eq!(c.queries.len(), 1, "oversized entry is not inserted");
+        assert!(c.queries.peek("a").is_some(), "smaller entries survive");
+        assert_eq!(c.bytes, 10);
+    }
+
+    #[test]
+    fn byte_limit_eviction_gives_a_second_chance() {
+        let mut c = inner(None, 20, None);
+        c.insert("a".into(), ast(10));
+        c.insert("b".into(), ast(10));
+        // Hit "a" without touching the LRU order: it's marked as used
+        // but stays at the eviction end of the list.
+        if let Some(entry) = c.queries.peek("a") {
+            entry.ast.record_hit();
+        }
+        c.insert("c".into(), ast(10));
+        assert!(
+            c.queries.peek("a").is_some(),
+            "hot entry survives the byte-limit eviction"
+        );
+        assert!(c.queries.peek("b").is_none(), "cold entry is evicted");
     }
 }
