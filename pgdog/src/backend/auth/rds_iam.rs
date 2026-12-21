@@ -135,9 +135,26 @@ pub(crate) async fn token(addr: Address) -> Result<(String, SystemTime), Error> 
             ))
         })?;
 
-    // RDS IAM tokens are valid for 15 minutes.
-    let expires_at = SystemTime::now() + Duration::from_secs(900);
-    Ok((token, expires_at))
+    Ok((token, expires_at()))
+}
+
+// RDS IAM tokens are valid for 15 minutes.
+pub(crate) fn expires_at() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(900)
+}
+
+/// The `host:port` an RDS IAM token was signed for.
+///
+/// A token is a presigned URL without its scheme, e.g.
+/// `mydb.abc.us-east-1.rds.amazonaws.com:5432/?Action=connect&DBUser=...`,
+/// and RDS accepts it only on that endpoint.
+pub(crate) fn token_endpoint(token: &str) -> Option<(&str, u16)> {
+    let (endpoint, _) = token.split_once(['/', '?'])?;
+    let (host, port) = endpoint.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port.parse().ok()?))
 }
 
 #[cfg(test)]
@@ -147,6 +164,35 @@ mod tests {
     use super::*;
     use crate::config::ServerAuth;
     use crate::test_utils::set_env_var;
+
+    #[test]
+    fn test_token_endpoint() {
+        assert_eq!(
+            token_endpoint(
+                "mydb.abc.us-east-1.rds.amazonaws.com:5432/?Action=connect&DBUser=app&X-Amz-Expires=900"
+            ),
+            Some(("mydb.abc.us-east-1.rds.amazonaws.com", 5432))
+        );
+        assert_eq!(token_endpoint("not a token"), None);
+        assert_eq!(token_endpoint(":5432/?Action=connect"), None);
+        assert_eq!(token_endpoint("host:notaport/?Action=connect"), None);
+        assert_eq!(token_endpoint("eyJhbGciOiJSUzI1NiJ9.e30.sig"), None);
+    }
+
+    /// AWS SDKs differ in how they write the token's URL: the Rust and Python
+    /// SDKs put a `/` between the endpoint and the query string, while the Go
+    /// SDK (aws-sdk-go-v2's `rdsauth.BuildAuthToken`) doesn't. Both are valid
+    /// tokens for the same endpoint.
+    #[test]
+    fn test_token_endpoint_without_slash_before_query() {
+        let go_sdk_token = "mydb.abc.us-east-1.rds.amazonaws.com:5432?Action=connect&DBUser=app";
+        assert_eq!(
+            token_endpoint(go_sdk_token),
+            Some(("mydb.abc.us-east-1.rds.amazonaws.com", 5432))
+        );
+        assert_eq!(token_endpoint(":5432?Action=connect"), None);
+        assert_eq!(token_endpoint("host:notaport?Action=connect"), None);
+    }
 
     fn make_addr() -> Address {
         Address {

@@ -4,20 +4,26 @@ use itertools::*;
 use pg_raw_parse::{Node, make, nodes};
 
 use super::{AggregateHelper, HelperKind};
-use crate::frontend::router::parser::rewrite::statement::projection::ProjectionRewritePlan;
+use crate::frontend::router::parser::rewrite::statement::projection::{
+    Positions, ProjectionRewritePlan,
+};
 
-/// Query rewrite engine. Currently supports injecting helper aggregates for AVG and
-/// variance-related functions that require additional helper aggregates when run
+/// Query rewrite engine. Injects the helper aggregates that AVG, the
+/// variance-related functions and `COUNT(DISTINCT ...)` need to be merged
 /// across shards.
 #[derive(Default)]
 pub(crate) struct AggregatesRewrite;
 
 impl AggregatesRewrite {
     /// Rewrite a SELECT query in-place, adding helper aggregates when necessary.
+    ///
+    /// `disjoint_distinct` has the `DISTINCT` aggregates over the sharding
+    /// key. Shards never share a key, so they merge without a helper.
     pub(crate) fn rewrite_select<'a>(
         select: &mut nodes::SelectStmtMut<'a, '_>,
         mem: make::MemoryToken<'a>,
         aggregate: &Aggregate,
+        disjoint_distinct: Positions,
     ) -> ProjectionRewritePlan {
         let mut plan = ProjectionRewritePlan::default();
 
@@ -34,7 +40,11 @@ impl AggregatesRewrite {
                     panic!("Previously parsed function was not a FuncCall");
                 };
 
-                Self::helper_specs(func_call, target.function(), mem)
+                // Shards can share these values, so PgDog has to see them.
+                let shared_distinct =
+                    target.is_distinct() && !disjoint_distinct.contains(target.column());
+
+                Self::helper_specs(func_call, target.function(), shared_distinct, mem)
                     .into_iter()
                     .map(move |spec| (target, spec))
             })
@@ -99,14 +109,32 @@ impl AggregatesRewrite {
     fn helper_specs<'a>(
         func_call: &nodes::FuncCall,
         function: &AggregateFunction,
+        shared_distinct: bool,
         mem: make::MemoryToken<'a>,
     ) -> Vec<HelperSpec<'a>> {
         match function {
-            AggregateFunction::Avg => {
+            // Each shard returns its distinct values, and PgDog computes the
+            // aggregate over their union.
+            AggregateFunction::Count | AggregateFunction::Sum | AggregateFunction::Avg
+                if shared_distinct =>
+            {
                 vec![HelperSpec {
-                    func: Self::copy_and_rename_function(func_call, "count", mem),
-                    kind: HelperKind::Count,
+                    func: Self::copy_and_rename_function(func_call, "array_agg", mem),
+                    kind: HelperKind::DistinctValues,
                 }]
+            }
+            // PgDog adds up the shards' sums and counts, and divides once.
+            AggregateFunction::Avg => {
+                vec![
+                    HelperSpec {
+                        func: Self::copy_and_rename_function(func_call, "count", mem),
+                        kind: HelperKind::Count,
+                    },
+                    HelperSpec {
+                        func: Self::copy_and_rename_function(func_call, "sum", mem),
+                        kind: HelperKind::Sum,
+                    },
+                ]
             }
             AggregateFunction::StddevSamp
             | AggregateFunction::StddevPop
@@ -131,7 +159,11 @@ impl AggregatesRewrite {
             AggregateFunction::Count
             | AggregateFunction::Sum
             | AggregateFunction::Max
-            | AggregateFunction::Min => Vec::new(),
+            | AggregateFunction::Min
+            | AggregateFunction::BoolAnd
+            | AggregateFunction::BoolOr
+            | AggregateFunction::BitAnd
+            | AggregateFunction::BitOr => Vec::new(),
             // We'll error later
             AggregateFunction::Unrecognized(_) => Vec::new(),
         }
@@ -175,10 +207,54 @@ mod tests {
                 &mut stmt.as_mut(),
                 mem,
                 &aggregate,
+                Positions::default(),
             ));
             stmt
         });
         (select, plan.unwrap())
+    }
+
+    #[test]
+    fn rewrite_engine_projects_distinct_values() {
+        let sql = "SELECT COUNT(DISTINCT price) FILTER (WHERE price > 0), COUNT(DISTINCT id), \
+                   SUM(DISTINCT price), AVG(DISTINCT price) FROM menu";
+        let ast = pg_raw_parse::parse(sql).unwrap();
+        let Node::SelectStmt(stmt) = ast.stmts().next().unwrap() else {
+            unreachable!("not a select");
+        };
+
+        // `id` is the sharding key: no shard has another shard's ids.
+        let mut plan = None;
+        let select = make::owned(|mem| {
+            let mut stmt = mem.make_unique(stmt);
+            let aggregate = Aggregate::parse(&stmt, &Default::default());
+            plan = Some(AggregatesRewrite::rewrite_select(
+                &mut stmt.as_mut(),
+                mem,
+                &aggregate,
+                Positions::from_iter([1]),
+            ));
+            stmt
+        });
+
+        assert_eq!(
+            pg_raw_parse::deparse(&*select).unwrap().as_str(),
+            "SELECT count(DISTINCT price) FILTER (WHERE price > 0), count(DISTINCT id), \
+             sum(DISTINCT price), avg(DISTINCT price), \
+             array_agg(DISTINCT price) FILTER (WHERE price > 0) AS __pgdog_distinct_col0, \
+             array_agg(DISTINCT price) AS __pgdog_distinct_col2, \
+             array_agg(DISTINCT price) AS __pgdog_distinct_col3 FROM menu"
+        );
+        assert_eq!(
+            plan.unwrap().aggregate_helpers,
+            // The values are all `avg` needs: no count helper is added for it.
+            [0, 2, 3].map(|column| AggregateHelper {
+                target_column: column,
+                distinct: true,
+                kind: HelperKind::DistinctValues,
+                alias: format!("__pgdog_distinct_col{column}"),
+            })
+        );
     }
 
     #[test]
@@ -192,27 +268,46 @@ mod tests {
     fn rewrite_engine_adds_helper() {
         let (ast, plan) = rewrite("SELECT AVG(price) FROM menu");
         assert!(!plan.is_noop());
-        assert_eq!(plan.aggregate_helpers.len(), 1);
-        let helper = &plan.aggregate_helpers[0];
-        assert_eq!(helper.target_column, 0);
-        assert_eq!(helper.alias, "__pgdog_count_col0");
-        assert!(!helper.distinct);
-        assert!(matches!(helper.kind, HelperKind::Count));
+        let helpers = plan
+            .aggregate_helpers
+            .iter()
+            .map(|helper| {
+                (
+                    helper.target_column,
+                    helper.alias.as_str(),
+                    helper.kind,
+                    helper.distinct,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            helpers,
+            [
+                (0, "__pgdog_count_col0", HelperKind::Count, false),
+                (0, "__pgdog_sum_col0", HelperKind::Sum, false),
+            ]
+        );
 
         let aggregate = Aggregate::parse(&ast, &Default::default());
-        assert_eq!(aggregate.targets().len(), 2);
-        assert!(
-            aggregate
-                .targets()
-                .iter()
-                .any(|target| matches!(target.function(), AggregateFunction::Count))
+        let functions = aggregate
+            .targets()
+            .iter()
+            .map(|target| target.function().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            functions,
+            [
+                AggregateFunction::Avg,
+                AggregateFunction::Count,
+                AggregateFunction::Sum
+            ]
         );
     }
 
     #[test]
     fn rewrite_engine_handles_mismatched_pair() {
         let (ast, plan) = rewrite("SELECT COUNT(price::numeric), AVG(price) FROM menu");
-        assert_eq!(plan.aggregate_helpers.len(), 1);
+        assert_eq!(plan.aggregate_helpers.len(), 2);
         let helper = &plan.aggregate_helpers[0];
         assert_eq!(helper.target_column, 1);
         assert_eq!(helper.alias, "__pgdog_count_col1");
@@ -220,7 +315,7 @@ mod tests {
         assert!(matches!(helper.kind, HelperKind::Count));
 
         let aggregate = Aggregate::parse(&ast, &Default::default());
-        assert_eq!(aggregate.targets().len(), 3);
+        assert_eq!(aggregate.targets().len(), 4);
         assert!(
             aggregate
                 .targets()
@@ -234,20 +329,23 @@ mod tests {
     #[test]
     fn rewrite_engine_multiple_avg_helpers() {
         let (ast, plan) = rewrite("SELECT AVG(price), AVG(discount) FROM menu");
-        assert_eq!(plan.aggregate_helpers.len(), 2);
-
-        let helper_price = &plan.aggregate_helpers[0];
-        assert_eq!(helper_price.target_column, 0);
-        assert_eq!(helper_price.alias, "__pgdog_count_col0");
-        assert!(matches!(helper_price.kind, HelperKind::Count));
-
-        let helper_discount = &plan.aggregate_helpers[1];
-        assert_eq!(helper_discount.target_column, 1);
-        assert_eq!(helper_discount.alias, "__pgdog_count_col1");
-        assert!(matches!(helper_discount.kind, HelperKind::Count));
+        let aliases = plan
+            .aggregate_helpers
+            .iter()
+            .map(|helper| (helper.target_column, helper.alias.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            aliases,
+            [
+                (0, "__pgdog_count_col0"),
+                (0, "__pgdog_sum_col0"),
+                (1, "__pgdog_count_col1"),
+                (1, "__pgdog_sum_col1"),
+            ]
+        );
 
         let aggregate = Aggregate::parse(&ast, &Default::default());
-        assert_eq!(aggregate.targets().len(), 4);
+        assert_eq!(aggregate.targets().len(), 6);
         assert_eq!(
             aggregate
                 .targets()

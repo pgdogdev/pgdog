@@ -115,10 +115,13 @@ async fn fetch_server_cert_der()
     }
 
     let verifier = Arc::new(AllowAllVerifier);
-    let config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
+    .with_no_client_auth();
 
     let connector = TlsConnector::from(Arc::new(config));
     let tls_stream = connector
@@ -129,10 +132,11 @@ async fn fetch_server_cert_der()
         .await?;
 
     let (_, connection) = tls_stream.get_ref();
+    #[allow(clippy::unnecessary_lazy_evaluations)]
     let presented = connection
         .peer_certificates()
         .and_then(|certs| certs.first())
-        .ok_or("server did not present a certificate")?;
+        .ok_or_else(|| "server did not present a certificate")?;
 
     Ok(presented.clone().into_owned())
 }

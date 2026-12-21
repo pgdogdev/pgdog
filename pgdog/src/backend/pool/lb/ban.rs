@@ -299,9 +299,9 @@ mod tests {
         let ban_clone3 = ban.clone();
 
         let success_count = Arc::new(AtomicUsize::new(0));
-        let success1 = success_count.clone();
-        let success2 = success_count.clone();
-        let success3 = success_count.clone();
+        let success1 = Arc::clone(&success_count);
+        let success2 = Arc::clone(&success_count);
+        let success3 = Arc::clone(&success_count);
 
         let h1 = thread::spawn(move || {
             if ban_clone1.ban(Error::ServerError, Duration::from_secs(1)) {
@@ -361,9 +361,9 @@ mod tests {
         let ban_clone3 = ban.clone();
 
         let unban_count = Arc::new(AtomicUsize::new(0));
-        let count1 = unban_count.clone();
-        let count2 = unban_count.clone();
-        let count3 = unban_count.clone();
+        let count1 = Arc::clone(&unban_count);
+        let count2 = Arc::clone(&unban_count);
+        let count3 = Arc::clone(&unban_count);
 
         let h1 = thread::spawn(move || {
             let now = Instant::now();

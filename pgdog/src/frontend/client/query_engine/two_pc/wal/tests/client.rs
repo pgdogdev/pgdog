@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use crate::backend::pool::Request;
+use crate::backend::pool::LbRequest;
 use crate::backend::{Cluster, databases::databases};
 use crate::config;
 use crate::frontend::client::query_engine::TwoPcPhase;
@@ -29,7 +29,7 @@ impl TwoPcTestClient {
         let mut conns = vec![];
 
         for shard in self.cluster.shards() {
-            conns.push(shard.primary(&Request::default()).await.unwrap());
+            conns.push(shard.primary(&LbRequest::default()).await.unwrap());
         }
 
         let txn = TwoPcTransaction::new();
@@ -117,7 +117,7 @@ impl TwoPcTestClient {
         let mut transactions = HashSet::new();
 
         for shard in self.cluster.shards() {
-            let mut server = shard.primary(&Request::default()).await.unwrap();
+            let mut server = shard.primary(&LbRequest::default()).await.unwrap();
             let records: Vec<DataRow> = server
                 .fetch_all("SELECT gid FROM pg_prepared_xacts")
                 .await
@@ -135,6 +135,9 @@ impl TwoPcTestClient {
     }
 
     pub(super) async fn recover(&self) -> Manager {
+        if let Some(wal) = self.manager.wal() {
+            wal.shutdown();
+        }
         let manager = Manager::init();
         manager
             .enable_wal(
@@ -146,6 +149,15 @@ impl TwoPcTestClient {
             .await
             .unwrap();
         manager
+    }
+
+    pub(super) async fn rotate_wal(&self) {
+        self.manager
+            .wal()
+            .expect("WAL is enabled")
+            .rotate()
+            .await
+            .expect("rotate WAL segment");
     }
 
     pub(super) async fn shutdown(&self) {

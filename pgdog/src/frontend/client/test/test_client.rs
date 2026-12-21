@@ -1,9 +1,8 @@
 use std::{fmt::Debug, ops::Deref};
-use tokio_util::sync::CancellationToken;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use pgdog_config::RewriteMode;
-use rand::{Rng, rng};
+use rand::{RngExt, rng};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -75,7 +74,7 @@ pub(crate) async fn send_message(conn: &mut TcpStream, message: impl Protocol) {
 pub(crate) async fn read_until(
     conn: &mut TcpStream,
     code: char,
-) -> Result<Vec<Message>, ErrorResponse> {
+) -> Result<Vec<Message>, Box<ErrorResponse>> {
     let mut result = vec![];
     loop {
         let message = read_message(conn).await;
@@ -87,7 +86,7 @@ pub(crate) async fn read_until(
 
         if message.code() == 'E' && code != 'E' {
             let error = ErrorResponse::try_from(message).unwrap();
-            return Err(error);
+            return Err(Box::new(error));
         }
     }
 
@@ -250,16 +249,17 @@ impl TestClient {
 
     /// Process a request.
     pub(crate) async fn try_process(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        self.client
-            .buffer(self.engine.stats().state, &CancellationToken::new())
-            .await?;
+        self.client.buffer(self.engine.stats().state).await?;
         self.client.client_messages(&mut self.engine).await?;
 
         Ok(())
     }
 
     /// Read all messages until an expected last message.
-    pub(crate) async fn read_until(&mut self, code: char) -> Result<Vec<Message>, ErrorResponse> {
+    pub(crate) async fn read_until(
+        &mut self,
+        code: char,
+    ) -> Result<Vec<Message>, Box<ErrorResponse>> {
         read_until(&mut self.conn, code).await
     }
 

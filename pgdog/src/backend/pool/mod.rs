@@ -1,11 +1,13 @@
 //! Manage connections to the servers.
 
 pub(crate) mod address;
+pub(crate) mod cancel;
 pub(crate) mod cleanup;
 pub(crate) mod cluster;
 pub(crate) mod cluster_metrics;
 pub(crate) mod comms;
 pub(crate) mod connection;
+pub(crate) mod connection_creation;
 pub(crate) mod dns_cache;
 pub(crate) mod ee;
 pub(crate) mod error;
@@ -36,7 +38,7 @@ pub(crate) use error::Error;
 pub(super) use failover_signal::ClusterFailoverSignalWatcher;
 pub(crate) use guard::Guard;
 pub(crate) use healthcheck::Healtcheck;
-pub(crate) use lb::LoadBalancer;
+pub(crate) use lb::{LbRequest, LoadBalancer};
 pub(crate) use lsn_monitor::LsnStats;
 pub(crate) use monitor::Monitor;
 pub(crate) use password::Password;
@@ -49,7 +51,9 @@ pub(crate) use stats::Stats;
 
 pub use pgdog_config::pool::PoolConfig as Config;
 
+use cancel::CancelGuard;
 use comms::Comms;
+use connection_creation::ConnectionArgs;
 use inner::Inner;
 use shard::ShardConfig;
 use taken::Taken;

@@ -84,11 +84,6 @@ impl Comms {
         &self.global.tracker
     }
 
-    /// Get number of connected clients.
-    pub(crate) fn len(&self) -> usize {
-        self.global.clients.len()
-    }
-
     /// New client connected.
     pub(crate) fn connect(&self, key: BackendKeyData, addr: SocketAddr, params: &Parameters) {
         let pid = FrontendPid::from(&key);

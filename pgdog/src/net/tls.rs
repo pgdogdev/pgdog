@@ -56,6 +56,27 @@ impl Deref for TlsListener {
 static ACCEPTOR: ArcSwapOption<TlsListener> = ArcSwapOption::const_empty();
 static ACCEPTOR_BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+static CRYPTO_PROVIDER: Lazy<Arc<rustls::crypto::CryptoProvider>> =
+    Lazy::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::clone(&CRYPTO_PROVIDER)
+}
+
+fn server_config_builder()
+-> Result<rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>, Error> {
+    Ok(
+        rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()?,
+    )
+}
+
+fn client_config_builder()
+-> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, Error> {
+    Ok(ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?)
+}
+
 /// Upstream TLS client configs, keyed by the settings that produced them.
 /// Databases can override the global TLS settings, so several configs can be
 /// live at once (e.g., a different client certificate per server).
@@ -218,7 +239,7 @@ pub(crate) fn tls_server_end_point(cert: &CertificateDer<'_>) -> Option<Vec<u8>>
     Some(digest(algorithm, cert.as_ref()).as_ref().to_vec())
 }
 
-/// Extract the hostname identity from the peer's TLS certificate, if present.
+/// Extract the identity from the peer's TLS certificate, if present.
 pub(crate) fn peer_identity(conn: &ServerConnection) -> Option<String> {
     identity_from_certs(conn.peer_certificates()?)
 }
@@ -230,11 +251,16 @@ pub(crate) fn peer_certificate_present(conn: &ServerConnection) -> bool {
         .is_some_and(|certs| !certs.is_empty())
 }
 
-/// Extract a hostname identity from the first certificate in the chain.
+/// Extract an identity from the first certificate in the chain.
 ///
-/// Prefers the first `dNSName` in the Subject Alternative Name extension and
-/// falls back to the Subject CN. RFC 6125 deprecated CN for hostname identity,
-/// and modern certificates often publish identity only via SAN.
+/// Prefers the first `dNSName` in the Subject Alternative Name extension, then
+/// the first `uniformResourceIdentifier`, and falls back to the Subject CN.
+/// RFC 6125 deprecated CN for identity, and modern certificates often publish
+/// it only via SAN.
+///
+/// The URI is matched verbatim, with no scheme-specific parsing: workload
+/// identity platforms (SPIFFE, SPIRE, Istio, GKE) assert identity as a
+/// `spiffe://` URI and issue no `dNSName`.
 pub(crate) fn identity_from_certs(certs: &[CertificateDer<'_>]) -> Option<String> {
     use x509_parser::certificate::X509Certificate;
     use x509_parser::extensions::GeneralName;
@@ -243,12 +269,19 @@ pub(crate) fn identity_from_certs(certs: &[CertificateDer<'_>]) -> Option<String
     let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
 
     if let Ok(Some(san)) = cert.subject_alternative_name() {
-        let dns_name = san.value.general_names.iter().find_map(|gn| match gn {
-            GeneralName::DNSName(name) => Some((*name).to_string()),
+        let names = &san.value.general_names;
+        let dns_name = names.iter().find_map(|gn| match gn {
+            GeneralName::DNSName(name) => Some(*name),
             _ => None,
         });
-        if dns_name.is_some() {
-            return dns_name;
+        let identity = dns_name.or_else(|| {
+            names.iter().find_map(|gn| match gn {
+                GeneralName::URI(uri) => Some(*uri),
+                _ => None,
+            })
+        });
+        if let Some(identity) = identity {
+            return Some(identity.to_string());
         }
     }
 
@@ -359,7 +392,7 @@ fn build_acceptor(cert: &Path, key: &Path, client_ca: Option<&Path>) -> Result<T
     let server_end_point = certificates.first().and_then(tls_server_end_point);
     let key = PrivateKeyDer::from_pem_file(key)?;
 
-    let builder = rustls::ServerConfig::builder();
+    let builder = server_config_builder()?;
     let config = match client_ca {
         Some(path) => {
             let verifier = build_client_cert_verifier(path)?;
@@ -384,7 +417,7 @@ fn build_acceptor(cert: &Path, key: &Path, client_ca: Option<&Path>) -> Result<T
 fn build_client_cert_verifier(ca_path: &Path) -> Result<Arc<dyn ClientCertVerifier>, Error> {
     let roots = load_ca_bundle(ca_path, "client CA")?;
 
-    WebPkiClientVerifier::builder(Arc::new(roots))
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crypto_provider())
         .allow_unauthenticated()
         .build()
         .map_err(|e| invalid_data(format!("failed to build client certificate verifier: {e}")))
@@ -473,22 +506,22 @@ fn build_connector(config_key: &ConnectorConfigKey) -> Result<Arc<ClientConfig>,
 
     let config = match config_key.mode {
         TlsVerifyMode::Disabled => build_client_config(
-            ClientConfig::builder().with_root_certificates(roots),
+            client_config_builder()?.with_root_certificates(roots),
             client_auth,
         )?,
         TlsVerifyMode::Prefer => {
             let verifier = AllowAllVerifier;
             build_client_config(
-                ClientConfig::builder()
+                client_config_builder()?
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(verifier)),
                 client_auth,
             )?
         }
         TlsVerifyMode::VerifyCa => {
-            let verifier = NoHostnameVerifier::new(roots.clone());
+            let verifier = NoHostnameVerifier::new(roots.clone())?;
             let mut config = build_client_config(
-                ClientConfig::builder().with_root_certificates(roots),
+                client_config_builder()?.with_root_certificates(roots),
                 client_auth,
             )?;
 
@@ -499,7 +532,7 @@ fn build_connector(config_key: &ConnectorConfigKey) -> Result<Arc<ClientConfig>,
             config
         }
         TlsVerifyMode::VerifyFull => build_client_config(
-            ClientConfig::builder().with_root_certificates(roots),
+            client_config_builder()?.with_root_certificates(roots),
             client_auth,
         )?,
     };
@@ -616,7 +649,7 @@ fn connector_with_verify_mode(
     }
 
     let client_config = build_connector(&config_key)?;
-    let connector = TlsConnector::from(client_config.clone());
+    let connector = TlsConnector::from(Arc::clone(&client_config));
     CONNECTORS.write().insert(config_key, client_config);
 
     Ok(connector)
@@ -629,12 +662,15 @@ struct NoHostnameVerifier {
 }
 
 impl NoHostnameVerifier {
-    fn new(roots: rustls::RootCertStore) -> Self {
+    fn new(roots: rustls::RootCertStore) -> Result<Self, Error> {
         // Create a standard WebPKI verifier
-        let webpki_verifier = rustls::client::WebPkiServerVerifier::builder(roots.into())
-            .build()
-            .unwrap();
-        Self { webpki_verifier }
+        let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            roots.into(),
+            crypto_provider(),
+        )
+        .build()
+        .map_err(|e| invalid_data(format!("failed to build server certificate verifier: {e}")))?;
+        Ok(Self { webpki_verifier })
     }
 }
 
@@ -732,7 +768,9 @@ mod tests {
             );
             let roots = load_ca_bundle(&root, "test root").expect("root CA");
             let client = build_client_config(
-                ClientConfig::builder().with_root_certificates(roots),
+                client_config_builder()
+                    .expect("client config builder")
+                    .with_root_certificates(roots),
                 mutual_tls.then_some((chain.as_path(), key.as_path())),
             )
             .expect("client TLS configuration");
@@ -789,7 +827,9 @@ mod tests {
         );
         assert_invalid_certificate_error(
             build_client_config(
-                ClientConfig::builder().with_root_certificates(rustls::RootCertStore::empty()),
+                client_config_builder()
+                    .expect("client config builder")
+                    .with_root_certificates(rustls::RootCertStore::empty()),
                 Some((&empty, &key)),
             )
             .expect_err("empty client chain rejected"),
@@ -1390,6 +1430,38 @@ mod tests {
         assert_eq!(
             identity_from_certs(&certs).as_deref(),
             Some("only-via-san.example")
+        );
+    }
+
+    #[test]
+    fn san_uri_used_when_no_dns_name() {
+        let pem = include_str!("../../tests/tls/cert_san_uri_only.pem");
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse PEM");
+
+        // No dNSName and no CN: a workload identity certificate names itself
+        // with a URI only.
+        assert_eq!(
+            identity_from_certs(&certs).as_deref(),
+            Some("spiffe://example.svc.id.goog/ns/dashboard/sa/webapp")
+        );
+    }
+
+    #[test]
+    fn san_dns_preferred_over_san_uri() {
+        let pem = include_str!("../../tests/tls/cert_san_uri_and_dns.pem");
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse PEM");
+
+        // The URI comes first in the SAN, but dNSName still wins so
+        // certificates that resolve today keep resolving the same way.
+        assert_eq!(
+            identity_from_certs(&certs).as_deref(),
+            Some("primary.san.example")
         );
     }
 

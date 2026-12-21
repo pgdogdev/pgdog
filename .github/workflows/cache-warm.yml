@@ -19,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.runner || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 30
     container:
-      image: ghcr.io/pgdogdev/pgdog-ci:v2
+      image: ghcr.io/pgdogdev/pgdog-ci:v7
     strategy:
       fail-fast: false
       matrix:
@@ -38,10 +38,6 @@ jobs:
             prefix: clippy-v1
             shared: clippy
             run: cargo clippy --all-targets
-          - name: plugin-unit
-            prefix: plugin-unit-v2
-            shared: plugin-unit
-            run: cargo nextest run -E 'package(pgdog-example-plugin)' --no-run
           - name: build
             prefix: build-cov-debug-v2
             shared: build

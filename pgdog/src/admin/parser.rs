@@ -10,13 +10,13 @@ pub(crate) enum ParseResult {
     Pause(Pause),
     Reconnect(Reconnect),
     ShowClients(ShowClients),
+    ShowConnectedClients(ShowConnectedClients),
     Reload(Reload),
     ForceReload(ForceReload),
     ShowPools(ShowPools),
     ShowBans(ShowBans),
     ShowConfig(ShowConfig),
     ShowServers(ShowServers),
-    ShowPeers(ShowPeers),
     ShowQueryCache(ShowQueryCache),
     ResetPrepared(ResetPrepared),
     ResetQueryCache(ResetQueryCache),
@@ -36,6 +36,7 @@ pub(crate) enum ParseResult {
     ShowClientMemory(ShowClientMemory),
     ShowTableCopies(ShowTableCopies),
     ShowReplicationSlots(ShowReplicationSlots),
+    ShowResharding(ShowResharding),
     ShowSchemaSync(ShowSchemaSync),
     Set(Set),
     Ban(Ban),
@@ -61,13 +62,13 @@ impl ParseResult {
             Pause(pause) => pause.execute().await,
             Reconnect(reconnect) => reconnect.execute().await,
             ShowClients(show_clients) => show_clients.execute().await,
+            ShowConnectedClients(cmd) => cmd.execute().await,
             Reload(reload) => reload.execute().await,
             ForceReload(force_reload) => force_reload.execute().await,
             ShowPools(show_pools) => show_pools.execute().await,
             ShowBans(show_bans) => show_bans.execute().await,
             ShowConfig(show_config) => show_config.execute().await,
             ShowServers(show_servers) => show_servers.execute().await,
-            ShowPeers(show_peers) => show_peers.execute().await,
             ShowQueryCache(show_query_cache) => show_query_cache.execute().await,
             ResetPrepared(cmd) => cmd.execute().await,
             ResetQueryCache(reset_query_cache) => reset_query_cache.execute().await,
@@ -87,6 +88,7 @@ impl ParseResult {
             ShowClientMemory(show_client_memory) => show_client_memory.execute().await,
             ShowTableCopies(show_table_copies) => show_table_copies.execute().await,
             ShowReplicationSlots(cmd) => cmd.execute().await,
+            ShowResharding(cmd) => cmd.execute().await,
             ShowSchemaSync(cmd) => cmd.execute().await,
             Set(set) => set.execute().await,
             Ban(ban) => ban.execute().await,
@@ -112,13 +114,13 @@ impl ParseResult {
             Pause(pause) => pause.name(),
             Reconnect(reconnect) => reconnect.name(),
             ShowClients(show_clients) => show_clients.name(),
+            ShowConnectedClients(cmd) => cmd.name(),
             Reload(reload) => reload.name(),
             ForceReload(force_reload) => force_reload.name(),
             ShowPools(show_pools) => show_pools.name(),
             ShowBans(show_bans) => show_bans.name(),
             ShowConfig(show_config) => show_config.name(),
             ShowServers(show_servers) => show_servers.name(),
-            ShowPeers(show_peers) => show_peers.name(),
             ShowQueryCache(show_query_cache) => show_query_cache.name(),
             ResetPrepared(cmd) => cmd.name(),
             ResetQueryCache(reset_query_cache) => reset_query_cache.name(),
@@ -138,6 +140,7 @@ impl ParseResult {
             ShowClientMemory(show_client_memory) => show_client_memory.name(),
             ShowTableCopies(show_table_copies) => show_table_copies.name(),
             ShowReplicationSlots(cmd) => cmd.name(),
+            ShowResharding(cmd) => cmd.name(),
             ShowSchemaSync(cmd) => cmd.name(),
             Set(set) => set.name(),
             Ban(ban) => ban.name(),
@@ -176,11 +179,13 @@ impl Parser {
 
             return Ok(match show.as_str() {
                 "clients" => ParseResult::ShowClients(ShowClients::parse(sql)?),
+                "connected_clients" => {
+                    ParseResult::ShowConnectedClients(ShowConnectedClients::parse(sql)?)
+                }
                 "pools" => ParseResult::ShowPools(ShowPools::parse(sql)?),
                 "bans" => ParseResult::ShowBans(ShowBans::parse(sql)?),
                 "config" => ParseResult::ShowConfig(ShowConfig::parse(sql)?),
                 "servers" => ParseResult::ShowServers(ShowServers::parse(sql)?),
-                "peers" => ParseResult::ShowPeers(ShowPeers::parse(sql)?),
                 "query_cache" => ParseResult::ShowQueryCache(ShowQueryCache::parse(sql)?),
                 "stats" => ParseResult::ShowStats(ShowStats::parse(sql)?),
                 "transactions" => ParseResult::ShowTransactions(ShowTransactions::parse(sql)?),
@@ -194,6 +199,7 @@ impl Parser {
                 "replication_slots" => {
                     ParseResult::ShowReplicationSlots(ShowReplicationSlots::parse(sql)?)
                 }
+                "resharding" => ParseResult::ShowResharding(ShowResharding::parse(sql)?),
                 "schema_sync" => ParseResult::ShowSchemaSync(ShowSchemaSync::parse(sql)?),
                 "table_copies" => ParseResult::ShowTableCopies(ShowTableCopies::parse(sql)?),
                 "tasks" => ParseResult::ShowTasks(ShowTasks::parse(sql)?),
@@ -206,7 +212,7 @@ impl Parser {
         let sql = sql.replace(";", "").to_lowercase();
         let mut iter = sql.split(" ");
 
-        Ok(match iter.next().ok_or(Error::Syntax)?.trim() {
+        Ok(match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
             "pause" | "resume" => ParseResult::Pause(Pause::parse(&sql)?),
             "shutdown" => ParseResult::Shutdown(Shutdown::parse(&sql)?),
             "reconnect" => ParseResult::Reconnect(Reconnect::parse(&sql)?),
@@ -216,19 +222,19 @@ impl Parser {
             "healthcheck" => ParseResult::Healthcheck(Healthcheck::parse(&sql)?),
             // These are not covered by the show handler above
             // because they are not valid SQL syntax.
-            "show" => match iter.next().ok_or(Error::Syntax)?.trim() {
+            "show" => match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
                 // These two are duplicated because they support selecting columns from their output.
                 "clients" => ParseResult::ShowClients(ShowClients::parse(&sql)?),
                 "servers" => ParseResult::ShowServers(ShowServers::parse(&sql)?),
 
-                "server" => match iter.next().ok_or(Error::Syntax)?.trim() {
+                "server" => match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
                     "memory" => ParseResult::ShowServerMemory(ShowServerMemory::parse(&sql)?),
                     command => {
                         debug!("unknown admin show server command: '{}'", command);
                         return Err(Error::Syntax);
                     }
                 },
-                "client" => match iter.next().ok_or(Error::Syntax)?.trim() {
+                "client" => match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
                     "memory" => ParseResult::ShowClientMemory(ShowClientMemory::parse(&sql)?),
                     command => {
                         debug!("unknown admin show client command: '{}'", command);
@@ -241,7 +247,7 @@ impl Parser {
                     return Err(Error::Syntax);
                 }
             },
-            "reset" => match iter.next().ok_or(Error::Syntax)?.trim() {
+            "reset" => match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
                 "prepared" => ParseResult::ResetPrepared(ResetPrepared::parse(&sql)?),
                 "query_cache" => ParseResult::ResetQueryCache(ResetQueryCache::parse(&sql)?),
                 "stats" => ParseResult::ResetStats(ResetStats::parse(&sql)?),
@@ -250,7 +256,7 @@ impl Parser {
                     return Err(Error::Syntax);
                 }
             },
-            "setup" => match iter.next().ok_or(Error::Syntax)?.trim() {
+            "setup" => match iter.next().ok_or_else(|| Error::Syntax)?.trim() {
                 "schema" => ParseResult::SetupSchema(SetupSchema::parse(&sql)?),
                 command => {
                     debug!("unknown admin show command: '{}'", command);
@@ -309,11 +315,14 @@ mod tests {
     #[test]
     fn parses_show_commands() {
         assert_parses!("SHOW CLIENTS", ParseResult::ShowClients(_));
+        assert_parses!(
+            "SHOW CONNECTED_CLIENTS;",
+            ParseResult::ShowConnectedClients(_)
+        );
         assert_parses!("SHOW POOLS", ParseResult::ShowPools(_));
         assert_parses!("SHOW BANS", ParseResult::ShowBans(_));
         assert_parses!("SHOW CONFIG", ParseResult::ShowConfig(_));
         assert_parses!("SHOW SERVERS", ParseResult::ShowServers(_));
-        assert_parses!("SHOW PEERS", ParseResult::ShowPeers(_));
         assert_parses!("SHOW QUERY_CACHE", ParseResult::ShowQueryCache(_));
         assert_parses!("SHOW STATS", ParseResult::ShowStats(_));
         assert_parses!("SHOW TRANSACTIONS", ParseResult::ShowTransactions(_));
@@ -328,6 +337,7 @@ mod tests {
             "SHOW REPLICATION_SLOTS",
             ParseResult::ShowReplicationSlots(_)
         );
+        assert_parses!("SHOW RESHARDING", ParseResult::ShowResharding(_));
         assert_parses!("SHOW SCHEMA_SYNC", ParseResult::ShowSchemaSync(_));
         assert_parses!("SHOW TABLE_COPIES", ParseResult::ShowTableCopies(_));
         assert_parses!("SHOW TASKS", ParseResult::ShowTasks(_));
@@ -362,6 +372,30 @@ mod tests {
         );
         assert_parses!(
             "REPLICATE source target publication",
+            ParseResult::Replicate(_)
+        );
+        assert_parses!(
+            "RESHARD source target publication WITH (cleanup_on_cancel false)",
+            ParseResult::Reshard(_)
+        );
+        assert_parses!(
+            "COPY_DATA source target publication WITH (cleanup_on_cancel false)",
+            ParseResult::CopyData(_)
+        );
+        assert_parses!(
+            "REPLICATE source target publication slot WITH (cleanup_on_cancel false)",
+            ParseResult::Replicate(_)
+        );
+        assert_parses!(
+            "RESHARD source target publication WITH (abort)",
+            ParseResult::Reshard(_)
+        );
+        assert_parses!(
+            "COPY_DATA source target publication WITH (abort)",
+            ParseResult::CopyData(_)
+        );
+        assert_parses!(
+            "REPLICATE source target publication WITH (abort)",
             ParseResult::Replicate(_)
         );
         assert_parses!("STOP_TASK 1", ParseResult::StopTask(_));

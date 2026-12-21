@@ -8,6 +8,8 @@ pub(crate) enum ConnectReason {
     PubSub,
     Probe,
     Healthcheck,
+    ValidateToken,
+    PassthroughAuth,
     #[default]
     Other,
 }
