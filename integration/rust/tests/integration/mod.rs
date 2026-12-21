@@ -35,6 +35,7 @@ mod passthrough_race;
 pub mod per_stmt_routing;
 pub mod prepared;
 pub mod protocol_version;
+pub mod query_time_histogram;
 mod regress_set;
 pub mod reload;
 pub mod reset;
