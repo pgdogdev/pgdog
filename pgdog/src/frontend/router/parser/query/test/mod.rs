@@ -2,10 +2,12 @@
 
 use crate::{
     config::config,
+    frontend::client::QueryTimestamps,
     net::{
-        Close, Format, Parameters, Sync,
-        messages::{Parameter, parse::Parse},
+        Close, Format, Sync,
+        messages::{bind::Parameter, parse::Parse},
     },
+    parameters::ParameterStore,
 };
 use bytes::Bytes;
 
@@ -15,48 +17,87 @@ use crate::config::ReadWriteStrategy;
 use crate::frontend::router::parser::{AstContext, Cache};
 use crate::frontend::{
     BufferedQuery, ClientRequest, PreparedStatements, RouterContext,
-    client::{Sticky, TransactionType},
+    client::{Sticky, Transaction, TransactionType},
 };
 use crate::net::messages::Query;
 
-pub mod setup;
+pub(crate) mod setup;
 
-pub mod test_bypass;
-pub mod test_comments;
-pub mod test_ddl;
-pub mod test_delete;
-pub mod test_dml;
-pub mod test_explain;
-pub mod test_functions;
-pub mod test_insert;
-pub mod test_prefer_primary;
-pub mod test_rr;
-pub mod test_schema_sharding;
-pub mod test_search_path;
-pub mod test_select;
-pub mod test_session_control;
-pub mod test_set;
-pub mod test_sharding;
-pub mod test_special;
-pub mod test_subqueries;
-pub mod test_transaction;
+pub(crate) mod test_bypass;
+pub(crate) mod test_comments;
+pub(crate) mod test_copy;
+pub(crate) mod test_ddl;
+pub(crate) mod test_delete;
+pub(crate) mod test_dml;
+pub(crate) mod test_explain;
+pub(crate) mod test_functions;
+pub(crate) mod test_insert;
+mod test_join_columns;
+pub(crate) mod test_prefer_primary;
+pub(crate) mod test_prepared;
+mod test_replica_only;
+pub(crate) mod test_rr;
+pub(crate) mod test_schema_sharding;
+pub(crate) mod test_search_path;
+pub(crate) mod test_select;
+pub(crate) mod test_session_control;
+pub(crate) mod test_set;
+pub(crate) mod test_sharding;
+pub(crate) mod test_special;
+pub(crate) mod test_split;
+pub(crate) mod test_subqueries;
+pub(crate) mod test_transaction;
 
 fn parse_query(query: &str) -> Command {
     let mut query_parser = QueryParser::default();
     let cluster = Cluster::new_test(&config());
     let buffered = BufferedQuery::Query(Query::new(query));
-    let params = Parameters::default();
-    let ctx = AstContext::from_cluster(&cluster, &params);
+    let params = ParameterStore::default();
+    let ctx = AstContext::from_cluster(&cluster, &params, QueryTimestamps::default());
     let ast = Cache::get()
         .query(&buffered, &ctx, &mut PreparedStatements::default())
         .unwrap();
     let mut client_request = ClientRequest::from(vec![Query::new(query).into()]);
-    client_request.ast = Some(ast);
+    client_request.ast = Some(ast.ast);
+    client_request.cached = ast.cached;
+    client_request.routing_comment = Some(ast.comment);
 
     let context =
         RouterContext::new(&client_request, &cluster, &params, None, Sticky::new_test()).unwrap();
 
     query_parser.parse(context).unwrap().clone()
+}
+
+#[test]
+fn parser_marks_dml_for_metrics() {
+    for query in [
+        "SELECT 1",
+        "INSERT INTO metrics_test VALUES (1)",
+        "UPDATE metrics_test SET id = 2",
+        "DELETE FROM metrics_test",
+        "COPY metrics_test TO STDOUT",
+    ] {
+        let command = parse_query(query);
+        assert_eq!(
+            command.route().statement_type(),
+            Some(StatementType::Dml),
+            "{query}"
+        );
+        assert_eq!(command.route().table_change(), TableChange::None);
+    }
+}
+
+#[test]
+fn parser_marks_table_ddl_for_metrics() {
+    let command = parse_query("CREATE TABLE metrics_test (id BIGINT)");
+    assert_eq!(command.route().statement_type(), Some(StatementType::Ddl));
+    assert_eq!(command.route().table_change(), TableChange::Created);
+}
+
+#[test]
+fn parser_does_not_count_session_commands_as_dml() {
+    let command = parse_query("SHOW transaction_isolation");
+    assert_eq!(command.route().statement_type(), None);
 }
 
 macro_rules! command {
@@ -67,15 +108,21 @@ macro_rules! command {
         let mut query_parser = QueryParser::default();
         let cluster = Cluster::new_test(&crate::config::config());
         let buffered = BufferedQuery::Query(Query::new($query));
-        let params = Parameters::default();
-        let ctx = crate::frontend::router::parser::AstContext::from_cluster(&cluster, &params);
+        let params = ParameterStore::default();
+        let ctx = crate::frontend::router::parser::AstContext::from_cluster(
+            &cluster,
+            &params,
+            QueryTimestamps::default(),
+        );
         let ast = crate::frontend::router::parser::Cache::get()
             .query(&buffered, &ctx, &mut PreparedStatements::default())
             .unwrap();
         let mut client_request = ClientRequest::from(vec![Query::new(query).into()]);
-        client_request.ast = Some(ast);
+        client_request.ast = Some(ast.ast);
+        client_request.cached = ast.cached;
+        client_request.routing_comment = Some(ast.comment);
         let transaction = if $in_transaction {
-            Some(TransactionType::ReadWrite)
+            Some(Transaction::new(TransactionType::ReadWrite))
         } else {
             None
         };
@@ -119,17 +166,22 @@ macro_rules! query_parser {
             .expect("no query in client request");
 
         let mut prep_stmts = PreparedStatements::default();
-        let params = Parameters::default();
-        let ctx = crate::frontend::router::parser::AstContext::from_cluster(&cluster, &params);
+        let params = ParameterStore::default();
+        let ctx = crate::frontend::router::parser::AstContext::from_cluster(
+            &cluster,
+            &params,
+            QueryTimestamps::default(),
+        );
 
-        let mut ast = crate::frontend::router::parser::Cache::get()
+        let ast = crate::frontend::router::parser::Cache::get()
             .query(&buffered_query, &ctx, &mut prep_stmts)
             .unwrap();
-        ast.cached = false; // Dry run test needs this.
-        client_request.ast = Some(ast);
+        client_request.ast = Some(ast.ast);
+        client_request.cached = false; // Dry run test needs this
+        client_request.routing_comment = Some(ast.comment);
 
         let maybe_transaction = if $in_transaction {
-            Some(TransactionType::ReadWrite)
+            Some(Transaction::new(TransactionType::ReadWrite))
         } else {
             None
         };
@@ -173,14 +225,19 @@ macro_rules! parse {
         let bind = Bind::new_params_codes($name, &params, $codes);
         let cluster = Cluster::new_test(&crate::config::config());
         let buffered = BufferedQuery::Prepared(Parse::new_anonymous($query));
-        let client_params = Parameters::default();
-        let ctx =
-            crate::frontend::router::parser::AstContext::from_cluster(&cluster, &client_params);
+        let client_params = ParameterStore::default();
+        let ctx = crate::frontend::router::parser::AstContext::from_cluster(
+            &cluster,
+            &client_params,
+            QueryTimestamps::default(),
+        );
         let ast = crate::frontend::router::parser::Cache::get()
             .query(&buffered, &ctx, &mut PreparedStatements::default())
             .unwrap();
         let mut client_request = ClientRequest::from(vec![parse.into(), bind.into()]);
-        client_request.ast = Some(ast);
+        client_request.ast = Some(ast.ast);
+        client_request.cached = ast.cached;
+        client_request.routing_comment = Some(ast.comment);
         let route = QueryParser::default()
             .parse(
                 RouterContext::new(
@@ -213,7 +270,7 @@ fn test_insert() {
         "INSERT INTO sharded (id, email) VALUES ($1, $2)",
         ["11".as_bytes(), "test@test.com".as_bytes()]
     );
-    assert_eq!(route.shard(), &Shard::new_direct(1));
+    assert_eq!(route.shard(), &Shard::Direct(1));
 }
 
 #[test]
@@ -304,7 +361,6 @@ fn test_select_for_update_in_cte() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "new_parser"), should_panic)]
 fn test_select_for_update_in_subselect() {
     // FOR UPDATE buried inside a subselect should still route to the primary.
     let route =
@@ -460,14 +516,16 @@ fn test_set() {
     let cluster = Cluster::new_test(&config());
     let mut prep_stmts = PreparedStatements::default();
     let buffered_query = BufferedQuery::Query(Query::new(query_str));
-    let params = Parameters::default();
-    let ctx = AstContext::from_cluster(&cluster, &params);
+    let params = ParameterStore::default();
+    let ctx = AstContext::from_cluster(&cluster, &params, QueryTimestamps::default());
     let ast = Cache::get()
         .query(&buffered_query, &ctx, &mut prep_stmts)
         .unwrap();
     let mut buffer: ClientRequest = vec![Query::new(query_str).into()].into();
-    buffer.ast = Some(ast);
-    let transaction = Some(TransactionType::ReadWrite);
+    buffer.ast = Some(ast.ast);
+    buffer.cached = ast.cached;
+    buffer.routing_comment = Some(ast.comment);
+    let transaction = Some(Transaction::new(TransactionType::ReadWrite));
     let router_context =
         RouterContext::new(&buffer, &cluster, &params, transaction, Sticky::new()).unwrap();
     let mut context = QueryParserContext::new(router_context).unwrap();
@@ -548,10 +606,7 @@ fn test_insert_do_update() {
 #[test]
 fn test_begin_extended() {
     let command = query_parser!(QueryParser::default(), Parse::new_anonymous("BEGIN"), false);
-    match command {
-        Command::StartTransaction { extended, .. } => assert!(extended),
-        _ => panic!("not a transaction"),
-    }
+    assert!(matches!(command, Command::StartTransaction { .. }));
 }
 
 #[test]
@@ -570,7 +625,6 @@ fn test_write_functions() {
 fn test_write_nolock() {
     let route = query!("SELECT nextval('234')");
     assert!(route.is_write());
-    assert!(!route.is_lock_session());
 }
 
 #[test]
@@ -605,14 +659,16 @@ WHERE t2.account = (
 	)
 	";
     let buffered_query = BufferedQuery::Query(Query::new(query_str));
-    let params = Parameters::default();
-    let ctx = AstContext::from_cluster(&cluster, &params);
+    let params = ParameterStore::default();
+    let ctx = AstContext::from_cluster(&cluster, &params, QueryTimestamps::now());
     let ast = Cache::get()
         .query(&buffered_query, &ctx, &mut prep_stmts)
         .unwrap();
     let mut buffer: ClientRequest = vec![Query::new(query_str).into()].into();
-    buffer.ast = Some(ast);
-    let transaction = Some(TransactionType::ReadWrite);
+    buffer.ast = Some(ast.ast);
+    buffer.cached = ast.cached;
+    buffer.routing_comment = Some(ast.comment);
+    let transaction = Some(Transaction::new(TransactionType::ReadWrite));
     let router_context =
         RouterContext::new(&buffer, &cluster, &params, transaction, Sticky::new()).unwrap();
     let mut context = QueryParserContext::new(router_context).unwrap();
@@ -645,7 +701,7 @@ fn test_close_direct_one_shard() {
 
     let buf: ClientRequest = vec![Close::named("test").into(), Sync.into()].into();
     let transaction = None;
-    let params = Parameters::default();
+    let params = ParameterStore::default();
 
     let context = RouterContext::new(&buf, &cluster, &params, transaction, Sticky::new()).unwrap();
 
@@ -664,14 +720,7 @@ fn test_distinct() {
     assert_eq!(distinct, &DistinctBy::Row);
 
     let route = query!("SELECT DISTINCT ON(1, email) * FROM users");
-    let distinct = route.distinct().as_ref().unwrap();
-    assert_eq!(
-        distinct,
-        &DistinctBy::Columns(vec![
-            DistinctColumn::Index(0),
-            DistinctColumn::Name(std::string::String::from("email"))
-        ])
-    );
+    assert_eq!(route.distinct(), &Some(DistinctBy::On));
 }
 
 #[test]

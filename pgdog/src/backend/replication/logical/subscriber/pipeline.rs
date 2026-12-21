@@ -1,57 +1,84 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::select;
 use tokio::spawn;
-use tokio::sync::{
-    mpsc::{Receiver, Sender, channel},
-    oneshot,
-};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 use tracing::trace;
 
-use super::stream::MissedRows;
 use crate::backend::Server;
 use crate::backend::pool::Address;
 use crate::net::{
     Bind, CommandComplete, ErrorResponse, Execute, Flush, FromBytes, Message, Parse, Protocol,
     ProtocolMessage, Sync, ToBytes,
 };
+use pgdog_stats::MissedRows;
 
 use super::super::Error;
+use super::connect_address;
+use super::replication_origin::ReplicationOrigin;
+use crate::util::retry::{Retry, RetryConfig};
+use crate::util::safe_interval;
 
-// State shared between the handle and its background listener task.
+/// We flush the buffer when hitting this so that we can batch that number of operations together,
+/// instead of doing them individually.
+///
+/// If it doesn't hit this number beforehand, it's ran when we have a Sync.
+const ROWS_PER_FLUSH: u32 = 100;
+
+/// This represents backpressure (if the Shard can't keep up)
+const COMMAND_CHANNEL_SIZE: usize = 4096;
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, bon::Builder)]
+pub(crate) struct ProgressCheck {
+    #[builder(default = PROGRESS_INTERVAL)]
+    interval: Duration,
+    retry_attempts: usize,
+    retry_delay: Duration,
+}
+
+// State shared between the handle and its background listener and progress tasks.
 #[derive(Debug, Default)]
 struct Shared {
     // First error observed on this connection. Sticky until taken.
     error: Option<Error>,
     // Rows a direct-to-shard DML expected to touch but didn't (0 rows affected).
     missed: MissedRows,
+    /// Missed rows of acknowledged commits, keyed by the commit's source LSN,
+    /// counted once the commit is confirmed to the source.
+    pending_missed: VecDeque<(u64, MissedRows)>,
+    /// Source LSN of the last commit acknowledged with ReadyForQuery.
+    /// It's only acknowledged by backend, but could be not yet durable.
+    source_lsn_acked: u64,
+    /// Source LSN that should be committed on this shard and should
+    /// become durable eventually. It's higher than or equal
+    /// to [`Self::source_lsn_durable`]
+    source_lsn_changed: u64,
+    /// Source LSN that is marked durable by replication origin tracker.
+    source_lsn_durable: u64,
 }
 
-// How a sync point completes.
+/// How a sync point completes.
 enum SyncPointKind {
-    // Wait for `n` ParseComplete responses (in-transaction prepare, `Flush`).
-    ParseAcks(usize),
-    // Wait for a single ReadyForQuery (`Sync`: commit, or out-of-transaction prepare).
+    /// Wait for a single ReadyForQuery (`Sync`: commit, or out-of-transaction prepare).
     ReadyForQuery,
+    /// In-transaction prepare (`Flush`), there's nothing to track, no RFQ is sent back
+    Flush,
 }
 
 // One entry per command sent to Postgres, in send order. Popped as acks arrive.
 enum OpSyncPoint {
     // Bind/Execute/Flush: resolved by CommandComplete ('C').
-    DirectDml {
-        is_direct: bool,
-    },
-    // In-transaction prepare (Flush): resolved after `remaining` ParseComplete ('1') acks.
-    ParseAcks {
-        remaining: usize,
-        done: oneshot::Sender<()>,
-    },
+    DirectDml { is_direct: bool },
     // Commit or out-of-transaction prepare (Sync): resolved by ReadyForQuery ('Z').
-    ReadyForQuery {
-        done: oneshot::Sender<()>,
-    },
+    // `source_lsn` is the source LSN of the commit.
+    ReadyForQuery { source_lsn: Option<u64> },
 }
 
 // Work sent from the handle to the listener task.
@@ -65,56 +92,89 @@ enum Command {
     SyncPoint {
         messages: Vec<ProtocolMessage>,
         kind: SyncPointKind,
-        done: oneshot::Sender<()>,
-    },
-    // Wait until every outstanding DML ack has been read (no messages sent).
-    DrainAcks {
-        done: oneshot::Sender<()>,
+        source_lsn: Option<u64>,
     },
 }
 
 /// Pipelined destination connection: a handle over a background task that
 /// owns the `Server` and reconciles responses.
 #[derive(Debug)]
-pub struct PipelinedConnection {
+pub(crate) struct PipelinedConnection {
     tx: Sender<Command>,
     shared: Arc<Mutex<Shared>>,
     address: Address,
+    progress: JoinHandle<()>,
 }
 
 impl PipelinedConnection {
     /// This moves `server` into a background task and returns a handle to it.
-    pub fn new(server: Server) -> Result<Self, Error> {
-        let (tx, rx) = channel(4096);
+    /// A second background task reads the progress of `origin`, as set by `check`.
+    pub(crate) fn new(
+        server: Server,
+        origin: ReplicationOrigin,
+        check: ProgressCheck,
+    ) -> Result<Self, Error> {
+        let (tx, rx) = channel(COMMAND_CHANNEL_SIZE);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let address = server.addr().clone();
 
         let listener = Listener {
             rx,
             server,
-            shared: shared.clone(),
+            shared: Arc::clone(&shared),
             queue: VecDeque::new(),
-            drain_waiter: None,
+            flushed: 0,
         };
 
         spawn(listener.run());
+
+        let progress = Progress {
+            origin,
+            address: address.clone(),
+            shared: Arc::clone(&shared),
+            check,
+        };
 
         Ok(Self {
             tx,
             shared,
             address,
+            progress: spawn(progress.run()),
         })
     }
 
     /// Server address.
-    pub fn addr(&self) -> &Address {
+    pub(crate) fn addr(&self) -> &Address {
         &self.address
+    }
+
+    /// Identify if the progress should be limited with upper bound by
+    /// the durable_lsn on this destination.
+    /// Some(durable_lsn) - on shard, if there are commits in progress that
+    /// are not yet durable. Returns the last durable lsn.
+    /// None - all pushed commits already durable
+    pub(crate) fn durable_lsn_progress(&self) -> Option<u64> {
+        let shared = self.shared.lock();
+        (shared.source_lsn_durable < shared.source_lsn_changed).then_some(shared.source_lsn_durable)
+    }
+
+    /// Missed rows of the commits confirmed up to `source_lsn_confirmed`.
+    pub(crate) fn take_confirmed_missed(&self, source_lsn_confirmed: u64) -> MissedRows {
+        let mut shared = self.shared.lock();
+        let mut missed = MissedRows::default();
+        while let Some((_, rows)) = shared
+            .pending_missed
+            .pop_front_if(|(source_lsn, _)| *source_lsn <= source_lsn_confirmed)
+        {
+            missed.merge(rows);
+        }
+        missed
     }
 
     /// Enqueue a DML statement (`Bind/Execute/Flush`) without waiting for its
     /// response. `is_direct` marks a single-shard write whose 0-row result
     /// counts as a missed row.
-    pub async fn execute(&self, bind: Bind, is_direct: bool) -> Result<(), Error> {
+    pub(crate) async fn execute(&self, bind: Bind, is_direct: bool) -> Result<(), Error> {
         self.tx
             .send(Command::Execute { bind, is_direct })
             .await
@@ -124,91 +184,72 @@ impl PipelinedConnection {
     /// Prepare `parses` and wait for the acknowledgments. Inside a transaction
     /// uses `Flush` (must not commit the open implicit transaction); otherwise
     /// uses `Sync`.
-    pub async fn prepare(&self, parses: &[Parse], in_transaction: bool) -> Result<(), Error> {
+    pub(crate) async fn prepare(
+        &self,
+        parses: &[Parse],
+        in_transaction: bool,
+    ) -> Result<(), Error> {
         if parses.is_empty() {
             return Ok(());
         }
         let mut messages: Vec<ProtocolMessage> = parses.iter().map(|p| p.clone().into()).collect();
         let kind = if in_transaction {
-            // If in transaction we send flush and wait for the acknowledgements
-            // since we donot want to commit the open transaction.
             messages.push(Flush.into());
-            SyncPointKind::ParseAcks(parses.len())
+            SyncPointKind::Flush
         } else {
-            // Since we are not in a transaction we send Sync and wait for postgres
-            // to becomes ready for the next command.
             messages.push(Sync.into());
             SyncPointKind::ReadyForQuery
         };
-        self.send_command_and_wait_for_sync_point(messages, kind)
-            .await
+        self.send_command(messages, kind, None).await
+    }
+
+    /// Commit the open implicit transaction on this shard as the source
+    /// commit at `source_lsn`, recording it in the replication origin first.
+    pub(crate) async fn commit(&self, origin: Bind, source_lsn: u64) -> Result<(), Error> {
+        self.shared.lock().source_lsn_changed = source_lsn;
+        self.execute(origin, false).await?;
+        self.sync(Some(source_lsn)).await
     }
 
     /// Send `Sync` and wait for `ReadyForQuery` (commits the open implicit
-    /// transaction on this shard).
-    pub async fn sync_and_drain(&self) -> Result<(), Error> {
-        self.send_command_and_wait_for_sync_point(vec![Sync.into()], SyncPointKind::ReadyForQuery)
+    /// transaction on this shard). `source_lsn` is the source LSN of the commit.
+    async fn sync(&self, source_lsn: Option<u64>) -> Result<(), Error> {
+        self.send_command(vec![Sync.into()], SyncPointKind::ReadyForQuery, source_lsn)
             .await
-    }
-
-    /// Wait until every outstanding DML acknowledgment has been read. Used at
-    /// commit to confirm the shard is error-free before any shard is `Sync`ed.
-    pub async fn drain_acks(&self) -> Result<(), Error> {
-        let (done, rx) = oneshot::channel();
-        self.tx
-            .send(Command::DrainAcks { done })
-            .await
-            .map_err(|_| Error::PipelineClosed)?;
-        self.resolve_sync_point(rx).await
     }
 
     /// Non-blocking peek + take of the latched error. `Some` means the shard
     /// has errored and the transaction must be rolled back.
-    pub fn take_error(&self) -> Option<Error> {
+    pub(crate) fn take_error(&self) -> Option<Error> {
         self.shared.lock().error.take()
     }
 
-    /// Drain the missed-row counters accumulated by the listener.
-    pub(crate) fn take_missed_rows(&self) -> MissedRows {
-        std::mem::take(&mut self.shared.lock().missed)
-    }
-
-    // This function send the prepared command along with the type of sync point we are waiting for.
-    async fn send_command_and_wait_for_sync_point(
+    /// This function send the prepared command along with the type of sync point we are waiting for.
+    async fn send_command(
         &self,
         messages: Vec<ProtocolMessage>,
         kind: SyncPointKind,
+        source_lsn: Option<u64>,
     ) -> Result<(), Error> {
-        let (done, rx) = oneshot::channel();
         self.tx
             .send(Command::SyncPoint {
                 messages,
                 kind,
-                done,
+                source_lsn,
             })
             .await
-            .map_err(|_| Error::PipelineClosed)?;
-        self.resolve_sync_point(rx).await
-    }
-
-    // Resolve a sync point (signaled by the listener task).
-    // If the task died before signaling, surface the latched error.
-    async fn resolve_sync_point(&self, rx: oneshot::Receiver<()>) -> Result<(), Error> {
-        rx.await
-            .map_err(|_| self.take_error().unwrap_or(Error::PipelineClosed))
+            .map_err(|_| Error::PipelineClosed)
     }
 }
 
-// Background task: owns the `Server`, writes queued messages, and reconciles
-// responses (counts acks, records missed rows, latches the first error).
+/// Background task: owns the `Server`, writes queued messages, and reconciles
+/// responses (counts acks, records missed rows, latches the first error).
 struct Listener {
     rx: Receiver<Command>,
     server: Server,
     shared: Arc<Mutex<Shared>>,
     queue: VecDeque<OpSyncPoint>,
-    // Waiter that resolves once every DML ack has been read. At most one is
-    // outstanding: `commit()` issues drain_acks sequentially, one per connection.
-    drain_waiter: Option<oneshot::Sender<()>>,
+    flushed: u32,
 }
 
 impl Listener {
@@ -268,35 +309,21 @@ impl Listener {
             Command::SyncPoint {
                 messages,
                 kind,
-                done,
+                source_lsn,
             } => {
                 if let Err(err) = self.write(&messages).await {
                     self.latch_error(err);
-                    // Drop the sender (do not send): rx errors, so resolve_sync_point
-                    // surfaces the latched error instead of a false Ok.
-                    drop(done);
                     self.wake_all();
                     return Err(Error::PipelineClosed);
                 }
+                self.flushed = 0;
+
                 match kind {
-                    SyncPointKind::ParseAcks(remaining) => {
-                        self.queue
-                            .push_back(OpSyncPoint::ParseAcks { remaining, done });
-                    }
                     SyncPointKind::ReadyForQuery => {
-                        self.queue.push_back(OpSyncPoint::ReadyForQuery { done });
+                        self.queue
+                            .push_back(OpSyncPoint::ReadyForQuery { source_lsn });
                     }
-                }
-            }
-            Command::DrainAcks { done } => {
-                let has_dml = self
-                    .queue
-                    .iter()
-                    .any(|op| matches!(op, OpSyncPoint::DirectDml { .. }));
-                if !has_dml {
-                    let _ = done.send(());
-                } else {
-                    self.drain_waiter = Some(done);
+                    SyncPointKind::Flush => {}
                 }
             }
         }
@@ -318,22 +345,6 @@ impl Listener {
                 // resolve every waiter so the handle can roll back.
                 self.wake_all();
             }
-            // ParseComplete: decrement the front ParseSync counter; resolve when it hits 0.
-            '1' => {
-                let resolved = if let Some(OpSyncPoint::ParseAcks { remaining, .. }) =
-                    self.queue.front_mut()
-                {
-                    *remaining -= 1;
-                    *remaining == 0
-                } else {
-                    false
-                };
-                if resolved
-                    && let Some(OpSyncPoint::ParseAcks { done, .. }) = self.queue.pop_front()
-                {
-                    let _ = done.send(());
-                }
-            }
             // BindComplete: nothing to account for.
             '2' => {}
             // CommandComplete: match to the DML op and count missed rows.
@@ -344,22 +355,29 @@ impl Listener {
                 };
                 if is_direct
                     && let Ok(complete) = CommandComplete::try_from(message)
-                    && matches!(complete.rows(), Ok(Some(0)))
+                    && complete.rows() == Some(0)
                 {
-                    self.shared.lock().missed.record(complete.tag());
-                }
-                if !self
-                    .queue
-                    .iter()
-                    .any(|op| matches!(op, OpSyncPoint::DirectDml { .. }))
-                {
-                    self.wake_drain();
+                    let mut shared = self.shared.lock();
+                    match complete.tag() {
+                        "INSERT" => shared.missed.inserts += 1,
+                        "UPDATE" => shared.missed.updates += 1,
+                        "DELETE" => shared.missed.deletes += 1,
+                        _ => (),
+                    }
                 }
             }
             // ReadyForQuery: resolve the front ReadySync waiter.
             'Z' => {
-                if let Some(OpSyncPoint::ReadyForQuery { done }) = self.queue.pop_front() {
-                    let _ = done.send(());
+                if let Some(OpSyncPoint::ReadyForQuery {
+                    source_lsn: Some(source_lsn),
+                }) = self.queue.pop_front()
+                {
+                    let mut shared = self.shared.lock();
+                    shared.source_lsn_acked = source_lsn;
+                    if shared.missed.non_zero() {
+                        let missed = std::mem::take(&mut shared.missed);
+                        shared.pending_missed.push_back((source_lsn, missed));
+                    }
                 }
             }
             // NoticeResponse / ParameterStatus / NotificationResponse / etc.
@@ -367,14 +385,20 @@ impl Listener {
         }
     }
 
-    // Write messages to the socket and flush so the bytes reach Postgres.
-    /// Write one DML: Bind/Execute/Flush, no intermediate buffer.
+    /// Write messages to the socket and flush if hitting `ROWS_PER_FLUSH` rows in the buffer.
+    /// Write one DML: Bind/Execute/Flush
     async fn write_dml(&mut self, bind: Bind) -> Result<(), Error> {
         let bind: ProtocolMessage = bind.into();
         self.server.send_one(&bind).await?;
         self.server.send_one(&Execute::new().into()).await?;
-        self.server.send_one(&Flush.into()).await?;
-        self.server.flush().await?;
+
+        self.flushed += 1;
+        if self.flushed == ROWS_PER_FLUSH {
+            self.flushed = 0;
+
+            self.server.send_one(&Flush.into()).await?;
+            self.server.flush().await?;
+        }
         Ok(())
     }
 
@@ -387,25 +411,93 @@ impl Listener {
     }
 
     fn latch_error(&self, err: Error) {
-        let mut shared = self.shared.lock();
-        if shared.error.is_none() {
-            shared.error = Some(err);
-        }
+        self.shared.lock().latch_error(err);
     }
 
     fn wake_all(&mut self) {
         self.queue.clear();
-        drop(self.drain_waiter.take());
-    }
-
-    fn wake_drain(&mut self) {
-        if let Some(done) = self.drain_waiter.take() {
-            let _ = done.send(());
-        }
     }
 
     fn address(&self) -> &Address {
         self.server.addr()
+    }
+}
+
+impl Shared {
+    fn latch_error(&mut self, err: Error) {
+        if self.error.is_none() {
+            self.error = Some(err);
+        }
+    }
+}
+
+impl Drop for PipelinedConnection {
+    fn drop(&mut self) {
+        self.progress.abort();
+    }
+}
+
+/// Background task: reads the replication origin progress on a separate
+/// connection and updates the durable LSN.
+struct Progress {
+    origin: ReplicationOrigin,
+    address: Address,
+    shared: Arc<Mutex<Shared>>,
+    check: ProgressCheck,
+}
+
+impl Progress {
+    async fn run(self) {
+        let mut server = None;
+        let mut interval = safe_interval(self.check.interval);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut retry = Retry::new(
+            RetryConfig::builder()
+                .name(format!("[replication] origin progress {}", self.address))
+                .max_attempts(self.check.retry_attempts)
+                .delay(self.check.retry_delay)
+                .build(),
+        );
+
+        loop {
+            interval.tick().await;
+            let Err(err) = self.refresh(&mut server).await else {
+                retry.reset();
+                continue;
+            };
+
+            server = None;
+            if !err.is_retryable() || !retry.delay_retry(&err).await {
+                self.shared.lock().latch_error(err);
+                break;
+            }
+        }
+    }
+
+    /// The progress is capped by the acknowledged LSN: an aborted commit also
+    /// moves the origin, but it is never acknowledged.
+    async fn refresh(&self, server: &mut Option<Server>) -> Result<(), Error> {
+        {
+            let shared = self.shared.lock();
+            if shared.source_lsn_durable >= shared.source_lsn_changed {
+                return Ok(());
+            }
+        }
+
+        let server = match server {
+            Some(server) => server,
+            None => server.insert(connect_address(&self.address).await?),
+        };
+        // PERF: the progress will cause actual flush on destination, that could
+        // negatively affect performance.
+        // But it is run once a while on interval and that should be
+        // relatively rare to the actual replication work, so the effect
+        // is expected to be low.
+        let progress = self.origin.progress(server, true).await?;
+        let mut shared = self.shared.lock();
+        shared.source_lsn_durable = shared.source_lsn_acked.min(progress.lsn);
+
+        Ok(())
     }
 }
 
@@ -414,13 +506,56 @@ mod test {
     use super::*;
     use crate::{
         backend::server::test::test_server,
-        net::{Parse, messages::Parameter},
+        net::{Parse, messages::bind::Parameter},
     };
+    use std::time::{Duration, Instant};
+    use tokio::time::sleep;
+
+    fn origin(name: &str, address: &Address) -> ReplicationOrigin {
+        ReplicationOrigin::builder()
+            .name(name)
+            .address(address)
+            .shard(0)
+            .build()
+    }
+
+    fn pipelined(server: Server) -> PipelinedConnection {
+        let origin = origin("test_pipeline", server.addr());
+        let check = ProgressCheck::builder()
+            .retry_attempts(0)
+            .retry_delay(Duration::from_millis(100))
+            .build();
+        PipelinedConnection::new(server, origin, check).unwrap()
+    }
+
+    async fn commit_and_wait(conn: &PipelinedConnection, lsn: u64) -> bool {
+        conn.sync(Some(lsn)).await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if conn.shared.lock().source_lsn_acked == lsn {
+                return true;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    async fn wait_for_error(conn: &PipelinedConnection) -> Option<Error> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(err) = conn.take_error() {
+                return Some(err);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        None
+    }
 
     #[tokio::test]
     async fn prepare_execute_drain_commit() {
         let server = test_server().await;
-        let conn = PipelinedConnection::new(server).unwrap();
+        let conn = pipelined(server);
 
         // Prepare + create a temp table (out of transaction: uses Sync).
         conn.prepare(
@@ -453,65 +588,54 @@ mod test {
         .await
         .unwrap();
 
-        // Drain the outstanding DML ack, then commit.
-        conn.drain_acks().await.unwrap();
-        conn.sync_and_drain().await.unwrap();
+        assert!(commit_and_wait(&conn, 1).await);
         assert!(conn.take_error().is_none());
     }
 
     #[tokio::test]
     async fn in_transaction_prepare_uses_flush() {
         let server = test_server().await;
-        let conn = PipelinedConnection::new(server).unwrap();
+        let conn = pipelined(server);
 
-        // In-transaction prepare sends Flush and waits for ParseComplete acks
-        // (ParseAcks path) rather than committing with Sync.
         conn.prepare(&[Parse::named("__pipe_flush", "SELECT $1::bigint")], true)
             .await
             .unwrap();
 
-        // Execute against the just-prepared statement, then commit.
         conn.execute(
             Bind::new_params("__pipe_flush", &[Parameter::new(b"42")]),
             false,
         )
         .await
         .unwrap();
-        conn.sync_and_drain().await.unwrap();
+        assert!(commit_and_wait(&conn, 1).await);
         assert!(conn.take_error().is_none());
     }
 
     #[tokio::test]
     async fn prepare_invalid_sql_sync_returns_error() {
         let server = test_server().await;
-        let conn = PipelinedConnection::new(server).unwrap();
+        let conn = pipelined(server);
 
-        // Out-of-transaction prepare of invalid SQL: Postgres replies with an
-        // ErrorResponse, which is latched and surfaced through the Sync path.
-        let err = conn
-            .prepare(&[Parse::named("__pipe_bad", "NOT VALID SQL")], false)
+        conn.prepare(&[Parse::named("__pipe_bad", "NOT VALID SQL")], false)
             .await
-            .unwrap_err();
+            .unwrap();
+        let err = wait_for_error(&conn).await.unwrap();
         assert!(
             matches!(err, Error::PgError(_)),
             "unexpected error: {err:?}"
         );
-        // The error was taken while surfacing, so nothing remains latched.
         assert!(conn.take_error().is_none());
     }
 
     #[tokio::test]
     async fn prepare_invalid_sql_flush_returns_error() {
         let server = test_server().await;
-        let conn = PipelinedConnection::new(server).unwrap();
+        let conn = pipelined(server);
 
-        // In-transaction prepare uses Flush, so Postgres sends no ReadyForQuery
-        // on error. The parked ParseAcks waiter can only be released by the
-        // 'E' handler's wake_all(): this proves the prepare does not hang.
-        let err = conn
-            .prepare(&[Parse::named("__pipe_bad", "NOT VALID SQL")], true)
+        conn.prepare(&[Parse::named("__pipe_bad", "NOT VALID SQL")], true)
             .await
-            .unwrap_err();
+            .unwrap();
+        let err = wait_for_error(&conn).await.unwrap();
         assert!(
             matches!(err, Error::PgError(_)),
             "unexpected error: {err:?}"
@@ -521,11 +645,10 @@ mod test {
 
     #[tokio::test]
     async fn execute_runtime_error_latches_and_does_not_block() {
-        use std::time::Duration;
         use tokio::time::timeout;
 
         let server = test_server().await;
-        let conn = PipelinedConnection::new(server).unwrap();
+        let conn = pipelined(server);
 
         // Valid prepare (succeeds), then a fire-and-forget execute that errors
         // only at execution time: division by zero. The ErrorResponse arrives
@@ -540,23 +663,13 @@ mod test {
         .await
         .unwrap();
 
-        // Barrier that observes the error. Two benign races:
-        //  - sync point queued before 'E': wake_all drops its `done`, the sync
-        //    resolves as Err(PgError).
-        //  - 'E' latched first: the sync hits the `errored` branch and returns
-        //    Ok, leaving the error latched.
-        // Either way the error is observable; it is never lost.
-        let barrier = conn.sync_and_drain().await;
+        conn.sync(None).await.unwrap();
+        let err = wait_for_error(&conn).await.unwrap();
         assert!(
-            barrier.is_err() || conn.take_error().is_some(),
-            "error was neither surfaced nor latched: {barrier:?}"
+            matches!(err, Error::PgError(_)),
+            "unexpected error: {err:?}"
         );
 
-        // Future calls must not block. Depending on the race the connection is
-        // either still errored (commands short-circuit) or already recovered by
-        // the barrier's Sync (commands run again); either way each call must
-        // resolve promptly. A hang (queue never drained, `done` never resolved)
-        // would elapse the timeout. The Ok/Err of each call is irrelevant here.
         for _ in 0..3 {
             let _ = timeout(
                 Duration::from_secs(5),
@@ -568,18 +681,15 @@ mod test {
             .await
             .expect("execute blocked after error");
         }
-        let _ = timeout(Duration::from_secs(5), conn.sync_and_drain())
+        let _ = timeout(Duration::from_secs(5), conn.sync(None))
             .await
-            .expect("sync_and_drain blocked after error");
+            .expect("sync blocked after error");
     }
 
     #[tokio::test]
-    async fn errored_connection_drain_acks_returns_error() {
-        use std::time::Duration;
-        use tokio::time::sleep;
-
+    async fn errored_connection_never_completes_commit() {
         let server = test_server().await;
-        let conn = PipelinedConnection::new(server).unwrap();
+        let conn = pipelined(server);
 
         // Fire-and-forget DML that fails at execution time (division by zero).
         conn.prepare(&[Parse::named("__drain_div", "SELECT 1 / $1::int")], false)
@@ -592,24 +702,20 @@ mod test {
         .await
         .unwrap();
 
-        // Let the listener read the ErrorResponse and latch it, so the following
-        // drain_acks hits the `errored` branch (the path that used to send `done`
-        // and return a false Ok, swallowing the error at commit time).
-        sleep(Duration::from_millis(300)).await;
-
-        // drain_acks must surface the latched error, not report a clean drain.
-        // This mirrors commit()'s phase 1 `?`, which aborts before any Sync.
-        let err = conn.drain_acks().await.unwrap_err();
+        conn.sync(Some(1)).await.unwrap();
+        let err = wait_for_error(&conn).await.unwrap();
         assert!(
             matches!(err, Error::PgError(_)),
             "unexpected error: {err:?}"
         );
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(conn.shared.lock().source_lsn_acked, 0);
     }
 
     #[tokio::test]
     async fn direct_dml_zero_rows_counts_missed() {
         let server = test_server().await;
-        let conn = PipelinedConnection::new(server).unwrap();
+        let conn = pipelined(server);
 
         // Scratch table with one row (id = 1).
         conn.prepare(
@@ -688,16 +794,156 @@ mod test {
         .await
         .unwrap();
 
-        // Drain acks so every 'C' (and thus every record()) is processed before
-        // we read the stats, then commit.
-        conn.drain_acks().await.unwrap();
-        conn.sync_and_drain().await.unwrap();
+        assert!(commit_and_wait(&conn, 1).await);
         assert!(conn.take_error().is_none());
 
-        let missed = conn.take_missed_rows();
+        // Counted only once the commit is confirmed to the source.
+        assert!(!conn.take_confirmed_missed(0).non_zero());
+        let missed = conn.take_confirmed_missed(1);
         // (insert, update, delete): one 0-row direct UPDATE and one 0-row direct
         // DELETE counted; the non-direct DELETE and the 1-row DELETE are not.
         // Insert never missed here, so it must stay 0 (no spurious counter).
-        assert_eq!(missed.counts(), (0, 1, 1));
+        assert_eq!(missed.inserts, 0);
+        assert_eq!(missed.updates, 1);
+        assert_eq!(missed.deletes, 1);
+        assert!(!conn.take_confirmed_missed(1).non_zero());
+    }
+
+    fn spawn_progress(
+        origin: ReplicationOrigin,
+        address: Address,
+        check: ProgressCheck,
+        changed: u64,
+        acked: u64,
+    ) -> (Arc<Mutex<Shared>>, JoinHandle<()>) {
+        let shared = Arc::new(Mutex::new(Shared {
+            source_lsn_changed: changed,
+            source_lsn_acked: acked,
+            ..Default::default()
+        }));
+        let progress = Progress {
+            origin,
+            address,
+            shared: Arc::clone(&shared),
+            check,
+        };
+        (shared, spawn(progress.run()))
+    }
+
+    async fn wait_until(shared: &Mutex<Shared>, done: impl Fn(&Shared) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(&shared.lock()) {
+            assert!(Instant::now() < deadline, "condition not reached");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn unreachable() -> Address {
+        Address {
+            port: 1,
+            ..Address::new_test()
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_durable_follows_origin_capped_by_acked() {
+        let address = Address::new_test();
+        let origin = origin("test_progress_durable", &address);
+        origin.drop_origin().await.unwrap();
+        origin.ensure_exists().await.unwrap();
+
+        let mut session = test_server().await;
+        origin.setup_session(&mut session).await.unwrap();
+        session
+            .execute_checked(
+                "BEGIN; \
+                 SELECT pg_replication_origin_xact_setup('0/1000', now()); \
+                 SELECT pg_current_xact_id(); \
+                 COMMIT",
+            )
+            .await
+            .unwrap();
+        drop(session);
+
+        let check = ProgressCheck::builder()
+            .interval(Duration::from_millis(10))
+            .retry_attempts(0)
+            .retry_delay(Duration::from_millis(10))
+            .build();
+        let (shared, task) = spawn_progress(origin.clone(), address, check, 0x1000, 0x800);
+
+        wait_until(&shared, |shared| shared.source_lsn_durable == 0x800).await;
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(shared.lock().source_lsn_durable, 0x800);
+
+        shared.lock().source_lsn_acked = 0x1000;
+        wait_until(&shared, |shared| shared.source_lsn_durable == 0x1000).await;
+        assert!(shared.lock().error.is_none());
+
+        task.abort();
+        origin.drop_origin().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn progress_skips_shard_without_pending_commits() {
+        let address = unreachable();
+        let check = ProgressCheck::builder()
+            .interval(Duration::from_millis(10))
+            .retry_attempts(1)
+            .retry_delay(Duration::from_millis(10))
+            .build();
+        let (shared, task) =
+            spawn_progress(origin("test_progress_idle", &address), address, check, 0, 0);
+
+        sleep(Duration::from_millis(300)).await;
+        assert!(shared.lock().error.is_none());
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn progress_retries_retryable_errors_then_latches() {
+        let address = unreachable();
+        let check = ProgressCheck::builder()
+            .interval(Duration::from_millis(10))
+            .retry_attempts(2)
+            .retry_delay(Duration::from_millis(100))
+            .build();
+        let started = Instant::now();
+        let (shared, task) = spawn_progress(
+            origin("test_progress_retry", &address),
+            address,
+            check,
+            100,
+            100,
+        );
+
+        wait_until(&shared, |shared| shared.error.is_some()).await;
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        {
+            let shared = shared.lock();
+            assert!(shared.error.as_ref().unwrap().is_retryable());
+            assert_eq!(shared.source_lsn_durable, 0);
+        }
+
+        assert!(task.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn progress_latches_non_retryable_error_at_once() {
+        let address = Address::new_test();
+        let origin = origin("test_progress_missing", &address);
+        origin.drop_origin().await.unwrap();
+        let check = ProgressCheck::builder()
+            .interval(Duration::from_millis(10))
+            .retry_attempts(5)
+            .retry_delay(Duration::from_secs(10))
+            .build();
+        let (shared, task) = spawn_progress(origin, address, check, 100, 100);
+
+        wait_until(&shared, |shared| shared.error.is_some()).await;
+        assert!(!shared.lock().error.as_ref().unwrap().is_retryable());
+
+        assert!(task.await.is_ok());
     }
 }

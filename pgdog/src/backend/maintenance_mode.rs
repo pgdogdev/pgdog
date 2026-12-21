@@ -54,7 +54,7 @@ impl IntoFuture for Waiter {
     }
 }
 
-pub fn start(database: Option<&str>) {
+pub(crate) fn start(database: Option<&str>) {
     match database {
         Some(database) => {
             MAINTENANCE_MODE.add(database);
@@ -67,7 +67,7 @@ pub fn start(database: Option<&str>) {
     }
 }
 
-pub fn stop(database: Option<&str>) {
+pub(crate) fn stop(database: Option<&str>) {
     match database {
         Some(database) => {
             MAINTENANCE_MODE.remove(database);
@@ -78,11 +78,6 @@ pub fn stop(database: Option<&str>) {
             warn!("maintenance mode is off for all databases");
         }
     }
-}
-
-#[cfg(test)]
-pub fn is_on(database: &str) -> bool {
-    MAINTENANCE_MODE.paused(database)
 }
 
 #[derive(Debug)]
@@ -102,7 +97,6 @@ struct MaintenanceState {
 impl MaintenanceMode {
     /// Check whether the given database is currently in maintenance mode.
     #[cfg(test)]
-    #[inline]
     fn paused(&self, database: &str) -> bool {
         self.get_waiter(database).is_some()
     }

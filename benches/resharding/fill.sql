@@ -9,6 +9,7 @@
 --   documents  : scale/100 rows — body ≈ 32 KB (STORAGE EXTERNAL).
 --   files      : scale/100 rows — content ≈ 4 KB bytea (TOAST).
 --   ledger     : scale/100 rows — notes ≈ 16 KB (STORAGE EXTERNAL).
+--   small txns : scale/25 single-row sessions inserts, each its own transaction.
 --
 -- The TOAST tables share their row count so a single BENCH_SCALE knob controls
 -- everything: inline rows = scale, TOAST rows = scale/100.
@@ -17,6 +18,9 @@
 -- Shard slice: pass -v num_shards=N -v shard_index=I to insert only the
 --   rows that belong on shard I.  Defaults to a single shard (all rows).
 \getenv scale BENCH_SCALE
+\set QUIET on
+SET client_min_messages TO warning;
+SET synchronous_commit TO off;
 \if :{?scale}
 \else
 \set scale 100000
@@ -28,6 +32,10 @@
 \if :{?shard_index}
 \else
 \set shard_index 0
+\endif
+\if :{?copies}
+\else
+\set copies 40
 \endif
 -- ── sessions (inline, UUID + TIMESTAMPTZ heavy) ────────────────────────────────
 INSERT INTO bench_copy.sessions (
@@ -53,7 +61,7 @@ SELECT
     ROUND((gs.i % 1000)::numeric / 1000.0, 6)::float8,
     (gs.i % 10000),
     (gs.i % 1000000)::bigint * 1024
-FROM generate_series(:shard_index + 1, :scale, :num_shards) AS gs(i);
+FROM generate_series(:shard_index + 1, :scale / :copies, :num_shards) AS gs(i);
 
 -- ── documents (body ≈ 32 KB, STORAGE EXTERNAL) ────────────────────────────────
 INSERT INTO bench_copy.documents (id, tenant_id, title, body, tags, metadata, created_at, updated_at)
@@ -74,7 +82,7 @@ SELECT
     ),
     now() - ((gs.i % 730) || ' days')::interval,
     now() - ((gs.i % 365) || ' days')::interval
-FROM generate_series(:shard_index + 1, :scale / 100, :num_shards) AS gs(i);
+FROM generate_series(:shard_index + 1, :scale / 100 / :copies, :num_shards) AS gs(i);
 
 -- files (omni, no tenant_id) -- copied to every destination shard. content ~4 KB TOAST.
 INSERT INTO bench_copy.files (id, name, mime_type, content, size_bytes, checksum, uploaded_at)
@@ -86,7 +94,7 @@ SELECT
     4096,
     md5(gs.i::text),
     now() - ((gs.i % 365) || ' days')::interval
-FROM generate_series(1, :scale / 100) AS gs(i);
+FROM generate_series(1, :scale / 100 / :copies) AS gs(i);
 
 -- ── ledger (notes ≈ 16 KB, STORAGE EXTERNAL) ─────────────────────────────────
 INSERT INTO bench_copy.ledger (id, tenant_id, ref_code, amount, rate, currency, notes, checkpoints, posted_at)
@@ -104,4 +112,25 @@ SELECT
         FROM generate_series(0, (gs.i % 5)) AS j
     ),
     now() - ((gs.i % 365) || ' days')::interval
-FROM generate_series(:shard_index + 1, :scale / 100, :num_shards) AS gs(i);
+FROM generate_series(:shard_index + 1, :scale / 100 / :copies, :num_shards) AS gs(i);
+
+SELECT format(
+    'INSERT INTO bench_copy.%I SELECT * FROM bench_copy.%I',
+    t || '_' || lpad(g::text, 3, '0'),
+    t
+)
+FROM unnest(ARRAY['sessions', 'documents', 'files', 'ledger']) AS t,
+     generate_series(2, :copies) AS g \gexec
+
+-- ── small transactions (scale/25 single-row inserts, autocommit) ──────────────
+SELECT format(
+    'INSERT INTO bench_copy.sessions (tenant_id, user_id, device_id, session_id, correlation_id, '
+    'request_id, trace_id, started_at, ended_at, last_seen_at, expires_at) '
+    'VALUES (%s, %L, %L, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), %L, '
+    'now(), now() + interval ''1 hour'', now(), now() + interval ''30 days'')',
+    gs.i,
+    md5((gs.i % 100000)::text)::uuid,
+    md5((gs.i % 10000)::text)::uuid,
+    md5(gs.i::text)::uuid
+)
+FROM generate_series(:shard_index + 1, :scale / 25, :num_shards) AS gs(i) \gexec

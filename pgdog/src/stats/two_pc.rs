@@ -2,41 +2,35 @@
 
 use crate::frontend::client::query_engine::two_pc::Manager;
 
-use super::{Measurement, Metric, OpenMetric};
+use super::{Measurement, Metric, MetricType, OpenMetric};
 
-pub struct TwoPc {
-    recovered_total: u64,
+pub(crate) struct TwoPc {
+    measurement: Measurement,
 }
 
 impl TwoPc {
-    pub fn load() -> Metric {
+    pub(crate) fn load() -> Metric {
         let stats = Manager::get().stats();
         Metric::new(Self {
-            recovered_total: stats.recovered_total(),
+            measurement: Measurement::new(stats.recovered_total()),
         })
     }
 }
 
 impl OpenMetric for TwoPc {
-    fn name(&self) -> String {
-        "two_pc_recovered_total".into()
+    fn name(&self) -> &'static str {
+        "two_pc_recovered_total"
     }
 
-    fn metric_type(&self) -> String {
-        "counter".into()
+    fn metric_type(&self) -> MetricType {
+        MetricType::Counter
     }
 
-    fn help(&self) -> Option<String> {
-        Some(
-            "Total number of in-flight 2PC transactions restored from the WAL during recovery."
-                .into(),
-        )
+    fn help(&self) -> Option<&'static str> {
+        Some("Total number of in-flight 2PC transactions restored from the WAL during recovery.")
     }
 
-    fn measurements(&self) -> Vec<Measurement> {
-        vec![Measurement {
-            labels: vec![],
-            measurement: self.recovered_total.into(),
-        }]
+    fn measurements(&self) -> &[Measurement] {
+        std::slice::from_ref(&self.measurement)
     }
 }

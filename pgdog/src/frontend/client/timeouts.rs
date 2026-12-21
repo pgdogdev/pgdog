@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::{config::General, frontend::ClientRequest, state::State};
 
 #[derive(Debug, Clone, Copy)]
-pub struct Timeouts {
+pub(crate) struct Timeouts {
     pub(super) query_timeout: Duration,
     pub(super) client_idle_timeout: Duration,
     pub(super) idle_in_transaction_timeout: Duration,
@@ -29,7 +29,6 @@ impl Timeouts {
     }
 
     /// Get active query timeout.
-    #[inline]
     pub(crate) fn query_timeout(&self, state: &State) -> Duration {
         match state {
             State::Active => self.query_timeout,
@@ -37,7 +36,6 @@ impl Timeouts {
         }
     }
 
-    #[inline]
     pub(crate) fn client_idle_timeout(
         &self,
         state: &State,

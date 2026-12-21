@@ -10,14 +10,16 @@ use crate::frontend::Error as FrontendError;
 
 /// ErrorResponse (B) message.
 #[derive(Debug, Clone)]
-pub struct ErrorResponse {
-    pub severity: String,
-    pub code: String,
-    pub message: String,
-    pub detail: Option<String>,
-    pub context: Option<String>,
-    pub file: Option<String>,
-    pub routine: Option<String>,
+pub(crate) struct ErrorResponse {
+    pub(crate) severity: String,
+    pub(crate) code: String,
+    pub(crate) message: String,
+    pub(crate) detail: Option<String>,
+    pub(crate) hint: Option<String>,
+    pub(crate) context: Option<String>,
+    pub(crate) file: Option<String>,
+    pub(crate) line: Option<String>,
+    pub(crate) routine: Option<String>,
 }
 
 impl Default for ErrorResponse {
@@ -27,8 +29,10 @@ impl Default for ErrorResponse {
             code: String::default(),
             message: String::default(),
             detail: None,
+            hint: None,
             context: None,
             file: None,
+            line: None,
             routine: None,
         }
     }
@@ -36,12 +40,12 @@ impl Default for ErrorResponse {
 
 impl ErrorResponse {
     /// True if this error response signals an invalid password (SQLSTATE 28P01).
-    pub fn is_bad_password(&self) -> bool {
+    pub(crate) fn is_bad_password(&self) -> bool {
         self.code == "28P01"
     }
 
     /// Authentication error.
-    pub fn auth(user: &str, database: &str) -> ErrorResponse {
+    pub(crate) fn auth(user: &str, database: &str) -> ErrorResponse {
         ErrorResponse {
             severity: "FATAL".into(),
             code: "28000".into(),
@@ -50,24 +54,15 @@ impl ErrorResponse {
                 user, database
             ),
             detail: None,
+            hint: None,
             context: None,
             file: None,
+            line: None,
             routine: None,
         }
     }
 
-    pub fn client_login_timeout(timeout: Duration) -> ErrorResponse {
-        let mut error = Self::client_idle_timeout(timeout, &State::Active);
-        error.message = "client login timeout".into();
-        error.detail = Some(format!(
-            "client_login_timeout of {}ms expired",
-            timeout.as_millis()
-        ));
-
-        error
-    }
-
-    pub fn cross_shard_disabled(query: Option<&str>) -> ErrorResponse {
+    pub(crate) fn cross_shard_disabled(query: Option<&str>) -> ErrorResponse {
         ErrorResponse {
             severity: "ERROR".into(),
             code: "58000".into(),
@@ -80,13 +75,34 @@ impl ErrorResponse {
                     "".into()
                 }
             )),
+            hint: None,
             context: None,
             file: None,
+            line: None,
             routine: None,
         }
     }
 
-    pub fn set_shard_after_connect(name: &str) -> ErrorResponse {
+    // Cross-shard queries are disabled.
+    // User specified an unmapped sharding key in list-based/range-based sharding,
+    // and, if not stopped, the query would be cross-shard.
+    pub(crate) fn unmapped_sharding_key_in_cross_shard_disabled(
+        sharding_key: &str,
+    ) -> ErrorResponse {
+        ErrorResponse {
+            severity: "ERROR".into(),
+            code: "58000".into(),
+            message: "unmapped sharding key was specified".into(),
+            detail: Some(format!("sharding key '{}' is not mapped", sharding_key)),
+            hint: None,
+            context: None,
+            file: None,
+            line: None,
+            routine: None,
+        }
+    }
+
+    pub(crate) fn set_shard_after_connect(name: &str) -> ErrorResponse {
         ErrorResponse {
             severity: "ERROR".into(),
             code: "58000".into(),
@@ -100,17 +116,7 @@ impl ErrorResponse {
         }
     }
 
-    pub fn omni_in_direct_to_shard() -> ErrorResponse {
-        ErrorResponse {
-            severity: "ERROR".into(),
-            code: "58000".into(),
-            message: "cannot write to an omnisharded table in a direct-to-shard transaction".into(),
-            routine: Some("client::QueryEngine::route_query".into()),
-            ..Default::default()
-        }
-    }
-
-    pub fn omni_write_with_directive() -> ErrorResponse {
+    pub(crate) fn omni_write_with_directive() -> ErrorResponse {
         ErrorResponse {
             severity: "ERROR".into(),
             code: "58000".into(),
@@ -125,7 +131,7 @@ impl ErrorResponse {
         }
     }
 
-    pub fn direct_shard_mismatch() -> ErrorResponse {
+    pub(crate) fn direct_shard_mismatch() -> ErrorResponse {
         ErrorResponse {
             severity: "ERROR".into(),
             code: "58000".into(),
@@ -135,7 +141,7 @@ impl ErrorResponse {
         }
     }
 
-    pub fn sharding_key_lookup(reason: &str) -> ErrorResponse {
+    pub(crate) fn sharding_key_lookup(reason: &str) -> ErrorResponse {
         ErrorResponse {
             severity: "ERROR".into(),
             code: "58000".into(),
@@ -145,7 +151,7 @@ impl ErrorResponse {
         }
     }
 
-    pub fn transaction_statement_mode() -> ErrorResponse {
+    pub(crate) fn transaction_statement_mode() -> ErrorResponse {
         ErrorResponse {
             severity: "ERROR".into(),
             code: "58000".into(),
@@ -155,7 +161,7 @@ impl ErrorResponse {
         }
     }
 
-    pub fn client_idle_timeout(duration: Duration, state: &State) -> ErrorResponse {
+    pub(crate) fn client_idle_timeout(duration: Duration, state: &State) -> ErrorResponse {
         ErrorResponse {
             severity: "FATAL".into(),
             code: "57P05".into(),
@@ -176,14 +182,16 @@ impl ErrorResponse {
                 },
                 duration.as_millis()
             )),
+            hint: None,
             context: None,
             file: None,
+            line: None,
             routine: None,
         }
     }
 
     /// Connection error.
-    pub fn connection(user: &str, database: &str) -> ErrorResponse {
+    pub(crate) fn connection(user: &str, database: &str) -> ErrorResponse {
         ErrorResponse {
             severity: "ERROR".into(),
             code: "58000".into(),
@@ -192,78 +200,126 @@ impl ErrorResponse {
                 user, database
             ),
             detail: None,
+            hint: None,
             context: None,
             file: None,
+            line: None,
             routine: None,
         }
     }
 
     /// Pooler is shutting down.
-    pub fn shutting_down() -> ErrorResponse {
+    pub(crate) fn shutting_down() -> ErrorResponse {
         ErrorResponse {
             severity: "FATAL".into(),
             code: "57P01".into(),
             message: "PgDog is shutting down".into(),
             detail: None,
+            hint: None,
             context: None,
             file: None,
+            line: None,
             routine: None,
         }
     }
 
-    pub fn syntax(err: &str) -> ErrorResponse {
+    /// Terminating due to admin command (e.g. FORCE_RELOAD)
+    pub(crate) fn admin_termination() -> ErrorResponse {
+        ErrorResponse {
+            severity: "FATAL".into(),
+            code: "57P01".into(),
+            message: "terminating connection due to administrator command".into(),
+            detail: None,
+            hint: None,
+            context: None,
+            file: None,
+            line: None,
+            routine: None,
+        }
+    }
+
+    pub(crate) fn syntax<T: Into<String>>(err: T) -> ErrorResponse {
         Self {
             severity: "ERROR".into(),
             code: "42601".into(),
             message: err.into(),
             detail: None,
+            hint: None,
             context: None,
             file: None,
+            line: None,
             routine: None,
         }
     }
 
-    pub fn protocol_violation(err: &str) -> ErrorResponse {
+    pub(crate) fn missing_prepared_statement(name: &str) -> Self {
+        Self {
+            code: "26000".into(),
+            message: format!("prepared statement \"{name}\" does not exist"),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn protocol_violation(err: &str) -> ErrorResponse {
         Self {
             severity: "ERROR".into(),
             code: "08P01".into(),
             message: err.into(),
             detail: None,
+            hint: None,
             context: None,
             file: None,
+            line: None,
             routine: None,
         }
     }
 
-    pub fn tls_required() -> ErrorResponse {
+    pub(crate) fn unsupported(err: &impl std::error::Error) -> Self {
+        let message = err.to_string();
+        Self {
+            severity: "ERROR".into(),
+            code: "0A000".into(),
+            message,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn tls_required() -> ErrorResponse {
         Self {
             severity: "FATAL".into(),
             code: "08004".into(),
             message: "only TLS connections are allowed".into(),
             detail: None,
+            hint: None,
             context: None,
             file: None,
+            line: None,
             routine: None,
         }
     }
 
-    pub fn from_err(err: &impl std::error::Error) -> Self {
+    pub(crate) fn from_err(err: &impl std::error::Error) -> Self {
         let message = err.to_string();
         Self {
             severity: "ERROR".into(),
             code: "58000".into(),
             message,
             detail: None,
+            hint: None,
             context: None,
             file: None,
+            line: None,
             routine: None,
         }
     }
 
-    pub fn from_client_err(err: &FrontendError) -> Self {
+    pub(crate) fn from_client_err(err: &FrontendError) -> Self {
         use crate::backend::Error as BackendError;
         if let FrontendError::Backend(BackendError::ExecutionError(err)) = err {
             *(err.clone())
+        } else if let FrontendError::AdminTermination = err {
+            // Allows us to set a custom code (to identically represent the same Postgres error)
+            ErrorResponse::admin_termination()
         } else {
             Self {
                 severity: "FATAL".into(),
@@ -275,7 +331,7 @@ impl ErrorResponse {
     }
 
     /// Whether this Postgres error is transient and the operation can be retried.
-    pub fn is_retryable(&self) -> bool {
+    pub(crate) fn is_retryable(&self) -> bool {
         matches!(
             self.code.as_str(),
             // Connection exceptions — server unreachable or dropped the connection.
@@ -293,7 +349,7 @@ impl ErrorResponse {
         )
     }
 
-    pub fn no_transaction() -> Self {
+    pub(crate) fn no_transaction() -> Self {
         Self {
             severity: "WARNING".into(),
             code: "25P01".into(),
@@ -304,7 +360,25 @@ impl ErrorResponse {
         }
     }
 
-    pub fn in_failed_transaction() -> Self {
+    pub(crate) fn set_local_outside_transaction() -> Self {
+        Self {
+            severity: "WARNING".into(),
+            code: "25P01".into(),
+            message: "SET LOCAL can only be used in transaction blocks".into(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn discard_all_in_transaction() -> Self {
+        Self {
+            severity: "ERROR".into(),
+            code: "25001".into(),
+            message: "DISCARD ALL cannot run inside a transaction block".into(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn in_failed_transaction() -> Self {
         Self {
             severity: "ERROR".into(),
             code: "25P02".into(),
@@ -315,7 +389,7 @@ impl ErrorResponse {
         }
     }
 
-    pub fn query_too_large(size: usize, limit: usize) -> Self {
+    pub(crate) fn query_too_large(size: usize, limit: usize) -> Self {
         Self {
             severity: "FATAL".into(),
             code: "54000".into(),
@@ -355,8 +429,10 @@ impl FromBytes for ErrorResponse {
                 'C' => error_response.code = value,
                 'M' => error_response.message = value,
                 'D' => error_response.detail = Some(value),
+                'H' => error_response.hint = Some(value),
                 'W' => error_response.context = Some(value),
                 'F' => error_response.file = Some(value),
+                'L' => error_response.line = Some(value),
                 'R' => error_response.routine = Some(value),
                 _ => continue,
             }
@@ -387,6 +463,11 @@ impl ToBytes for ErrorResponse {
             payload.put_string(detail);
         }
 
+        if let Some(ref hint) = self.hint {
+            payload.put_u8(b'H');
+            payload.put_string(hint);
+        }
+
         if let Some(ref context) = self.context {
             payload.put_u8(b'W');
             payload.put_string(context);
@@ -395,6 +476,11 @@ impl ToBytes for ErrorResponse {
         if let Some(ref file) = self.file {
             payload.put_u8(b'F');
             payload.put_string(file);
+        }
+
+        if let Some(ref line) = self.line {
+            payload.put_u8(b'L');
+            payload.put_string(line);
         }
 
         if let Some(ref routine) = self.routine {

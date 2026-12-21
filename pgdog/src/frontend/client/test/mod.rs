@@ -12,7 +12,7 @@ use bytes::{BufMut, BytesMut};
 use crate::{
     backend::databases::databases,
     config::{
-        PreparedStatements, config, load_test, load_test_replicas, load_test_sharded,
+        PreparedStatementsLevel, config, load_test, load_test_replicas, load_test_sharded,
         load_test_with_pooler_mode, set,
     },
     frontend::{
@@ -30,17 +30,17 @@ use crate::{
 
 use super::Stream;
 
-pub mod auth;
-pub mod target_session_attrs;
-pub mod test_client;
-pub use test_client::{SpawnedClient, TestClient};
+pub(crate) mod auth;
+pub(crate) mod target_session_attrs;
+pub(crate) mod test_client;
+pub(crate) use test_client::{SpawnedClient, TestClient};
 
 //
 // cargo nextest runs these in separate processes.
 // That's important otherwise I'm not sure what would happen.
 //
 
-pub async fn test_client(replicas: bool) -> (TcpStream, Client) {
+pub(crate) async fn test_client(replicas: bool) -> (TcpStream, Client) {
     if replicas {
         load_test_replicas();
     } else {
@@ -51,27 +51,17 @@ pub async fn test_client(replicas: bool) -> (TcpStream, Client) {
 }
 
 /// Load test client with 4 databases (2 shards, 1 replica each).
-pub async fn test_client_sharded() -> (TcpStream, Client) {
+pub(crate) async fn test_client_sharded() -> (TcpStream, Client) {
     load_test_sharded();
 
     parallel_test_client().await
 }
 
-pub async fn test_client_with_params(params: Parameters, replicas: bool) -> (TcpStream, Client) {
-    if replicas {
-        load_test_replicas();
-    } else {
-        load_test();
-    }
-
-    parallel_test_client_with_params(params).await
-}
-
-pub async fn parallel_test_client() -> (TcpStream, Client) {
+pub(crate) async fn parallel_test_client() -> (TcpStream, Client) {
     parallel_test_client_with_params(Parameters::default()).await
 }
 
-pub async fn parallel_test_client_with_params(params: Parameters) -> (TcpStream, Client) {
+pub(crate) async fn parallel_test_client_with_params(params: Parameters) -> (TcpStream, Client) {
     let addr = "127.0.0.1:0".to_string();
     let conn_addr = addr.clone();
     let stream = TcpListener::bind(&conn_addr).await.unwrap();
@@ -101,17 +91,12 @@ macro_rules! new_client {
     }};
 }
 
-pub fn buffer(messages: &[impl ToBytes]) -> BytesMut {
-    let mut buf = BytesMut::new();
-    for message in messages {
-        buf.put(message.to_bytes());
-    }
-    buf
-}
-
 /// Read a series of messages from the stream and make sure
 /// they arrive in the right order.
-pub async fn read_messages(stream: &mut (impl AsyncRead + Unpin), codes: &[char]) -> Vec<Message> {
+pub(crate) async fn read_messages(
+    stream: &mut (impl AsyncRead + Unpin),
+    codes: &[char],
+) -> Vec<Message> {
     let mut result = vec![];
     let mut error = false;
 
@@ -336,6 +321,140 @@ async fn test_parse_describe_flush_bind_execute_close_sync() {
     conn.write_all(&Terminate.to_bytes()).await.unwrap();
 
     handle.await.unwrap();
+
+    // No portal yet, so no pin: second batch takes a fresh server.
+    let dbs = databases();
+    let cluster = dbs.cluster(("pgdog", "pgdog")).unwrap();
+    let shard = cluster.shards()[0].pools()[0].state();
+    assert_eq!(shard.stats.counts.server_assignment_count, 2);
+}
+
+/// https://github.com/pgdogdev/pgdog/issues/1330
+///
+/// Bind creates a portal that lives on one connection until Sync.
+#[tokio::test]
+async fn test_flush_after_bind_keeps_portal() {
+    let (mut conn, mut client, _) = new_client!(false);
+
+    let handle = tokio::spawn(async move {
+        client.run().await.unwrap();
+    });
+
+    // What pg-cursor opens with: no Execute in this batch.
+    conn.write_all(&buffer!(
+        { Parse::new_anonymous("SELECT 1") },
+        { Bind::new_statement("") },
+        { Describe::new_portal("") },
+        { Flush }
+    ))
+    .await
+    .unwrap();
+
+    let _ = read!(conn, ['1', '2', 'T']);
+
+    conn.write_all(&buffer!({ Execute::new() }, { Sync::new() }))
+        .await
+        .unwrap();
+
+    let _ = read!(conn, ['D', 'C', 'Z']);
+
+    conn.write_all(&Terminate.to_bytes()).await.unwrap();
+    handle.await.unwrap();
+
+    let dbs = databases();
+    let cluster = dbs.cluster(("pgdog", "pgdog")).unwrap();
+    let shard = cluster.shards()[0].pools()[0].state();
+    assert_eq!(shard.stats.counts.server_assignment_count, 1);
+}
+
+/// Paging: pin survives several Flush batches, only Sync releases.
+#[tokio::test]
+async fn test_flush_portal_paging_stays_pinned() {
+    let (mut conn, mut client, _) = new_client!(false);
+
+    let handle = tokio::spawn(async move {
+        client.run().await.unwrap();
+    });
+
+    conn.write_all(&buffer!(
+        { Parse::new_anonymous("SELECT * FROM generate_series(1, 3)") },
+        { Bind::new_statement("") },
+        { Describe::new_portal("") },
+        { Flush }
+    ))
+    .await
+    .unwrap();
+
+    let _ = read!(conn, ['1', '2', 'T']);
+
+    // 's' is PortalSuspended.
+    for _ in 0..2 {
+        conn.write_all(&buffer!({ Execute::new_portal_limit("", 1) }, { Flush }))
+            .await
+            .unwrap();
+        let _ = read!(conn, ['D', 's']);
+    }
+
+    conn.write_all(&buffer!({ Execute::new() }, { Sync::new() }))
+        .await
+        .unwrap();
+    let _ = read!(conn, ['D', 'C', 'Z']);
+
+    conn.write_all(&Terminate.to_bytes()).await.unwrap();
+    handle.await.unwrap();
+
+    let dbs = databases();
+    let cluster = dbs.cluster(("pgdog", "pgdog")).unwrap();
+    let shard = cluster.shards()[0].pools()[0].state();
+    assert_eq!(shard.stats.counts.server_assignment_count, 1);
+}
+
+/// Pin must not outlive the client.
+#[tokio::test]
+async fn test_flush_portal_released_on_terminate() {
+    let (mut conn, mut client, _) = new_client!(false);
+
+    let handle = tokio::spawn(async move {
+        client.run().await.unwrap();
+    });
+
+    conn.write_all(&buffer!(
+        { Parse::new_anonymous("SELECT 1") },
+        { Bind::new_statement("") },
+        { Describe::new_portal("") },
+        { Flush }
+    ))
+    .await
+    .unwrap();
+
+    let _ = read!(conn, ['1', '2', 'T']);
+
+    // Walk away, never send Sync.
+    conn.write_all(&Terminate.to_bytes()).await.unwrap();
+
+    timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("client did not shut down while holding a portal")
+        .unwrap();
+
+    let dbs = databases();
+    let cluster = dbs.cluster(("pgdog", "pgdog")).unwrap();
+    let pool = &cluster.shards()[0].pools()[0];
+
+    // Check-in cleans the connection first, so it completes asynchronously.
+    timeout(Duration::from_secs(5), async {
+        while pool.state().checked_out != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("backend leaked");
+
+    let state = pool.state();
+    assert_eq!(state.stats.counts.server_assignment_count, 1);
+    // Cleanup succeeded: the connection was reused, not discarded.
+    assert_eq!(state.force_close, 0, "cleanup failed, connection discarded");
+    assert_eq!(state.stats.counts.errors, 0);
 }
 
 #[tokio::test]
@@ -358,7 +477,7 @@ async fn test_client_login_timeout() {
         let (stream, addr) = stream.accept().await.unwrap();
         let stream = Stream::plain(stream, 4096);
 
-        let mut params = crate::net::parameter::Parameters::default();
+        let mut params = crate::net::Parameters::default();
         params.insert("user", "pgdog");
         params.insert("database", "pgdog");
 
@@ -438,7 +557,7 @@ async fn test_anon_prepared_statements() {
     let (mut conn, mut client, _) = new_client!(false);
 
     let mut c = (*config()).clone();
-    c.config.general.prepared_statements = PreparedStatements::ExtendedAnonymous;
+    c.config.general.prepared_statements = PreparedStatementsLevel::ExtendedAnonymous;
     set(c).unwrap();
 
     let handle = tokio::spawn(async move {
@@ -474,7 +593,7 @@ async fn test_anon_prepared_statements_extended() {
     let (mut conn, mut client, _) = new_client!(false);
 
     let mut c = (*config()).clone();
-    c.config.general.prepared_statements = PreparedStatements::Extended;
+    c.config.general.prepared_statements = PreparedStatementsLevel::Extended;
     set(c).unwrap();
 
     let handle = tokio::spawn(async move {

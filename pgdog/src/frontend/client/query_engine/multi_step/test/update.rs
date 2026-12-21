@@ -1,6 +1,5 @@
-use rand::{Rng, rng};
-
 use crate::{
+    backend::pool::connection::binding::Binding,
     expect_message,
     frontend::{
         ClientRequest,
@@ -68,44 +67,50 @@ async fn cleanup_fk_child(client: &mut TestClient) {
 
 async fn same_shard_check(request: ClientRequest) -> Result<(), Error> {
     let mut client = TestClient::new_rewrites(Parameters::default()).await;
-    client.client().client_request.extend(request.messages);
+    client
+        .client()
+        .client_request
+        .messages
+        .extend(request.messages);
 
-    let mut context = QueryEngineContext::new(&mut client.client);
-    client.engine.parse_and_rewrite(&mut context).await?;
-    client.engine.route_query(&mut context).await?;
+    let (mut context, client_request) = QueryEngineContext::new(&mut client.client);
+    let rewrite_result = client
+        .engine
+        .parse_and_rewrite(&mut context, client_request)
+        .await?;
+    client
+        .engine
+        .route_query(&mut context, client_request, rewrite_result.as_ref())
+        .await?;
 
     assert!(
-        context.client_request.route().shard().is_direct(),
+        client_request.route().shard().is_direct(),
         "UPDATE stmt should be using direct-to-shard routing"
     );
 
-    client.engine.connect(&mut context, None).await?;
+    client
+        .engine
+        .connect(&mut context, client_request.route())
+        .await?;
 
-    assert!(
-        client.engine.backend.is_direct(),
-        "backend should be connected with Binding::Direct"
-    );
+    std::assert_matches!(&*client.engine.backend, Binding::Direct(..));
 
-    let rewrite = context
-        .client_request
-        .ast
-        .as_ref()
-        .expect("ast to exist")
+    let ast = client_request.ast.clone().expect("ast was set");
+    let rewrite = ast
         .rewrite_plan
-        .clone()
         .sharding_key_update
-        .clone()
+        .as_ref()
         .expect("sharding key update to exist");
 
     let mut update = UpdateMulti::new(&mut client.engine, rewrite);
     assert!(
-        update.is_same_shard(&context).unwrap(),
+        update.is_same_shard(&context, client_request).unwrap(),
         "query should not trigger multi-shard update"
     );
 
     // Won't error out because the query goes to the same shard
     // as the old shard.
-    update.execute(&mut context).await?;
+    update.execute(&mut context, client_request).await?;
 
     Ok(())
 }
@@ -189,13 +194,16 @@ async fn test_row_same_shard_no_transaction() {
         .into(),
     ]);
 
-    let mut context = QueryEngineContext::new(&mut client.client);
+    let (mut context, client_request) = QueryEngineContext::new(&mut client.client);
 
-    client.engine.parse_and_rewrite(&mut context).await.unwrap();
+    let rewrite_result = client
+        .engine
+        .parse_and_rewrite(&mut context, client_request)
+        .await
+        .unwrap();
 
     assert!(
-        context
-            .client_request
+        client_request
             .ast
             .as_ref()
             .expect("ast to exist")
@@ -205,8 +213,16 @@ async fn test_row_same_shard_no_transaction() {
         "sharding key update should exist on the request"
     );
 
-    client.engine.route_query(&mut context).await.unwrap();
-    client.engine.execute(&mut context).await.unwrap();
+    client
+        .engine
+        .route_query(&mut context, client_request, rewrite_result.as_ref())
+        .await
+        .unwrap();
+    client
+        .engine
+        .execute(&mut context, client_request, rewrite_result)
+        .await
+        .unwrap();
 
     let cmd = client.read().await;
 
@@ -221,15 +237,17 @@ async fn test_row_same_shard_no_transaction() {
 #[tokio::test]
 async fn test_no_rows_updated() {
     let mut client = TestClient::new_rewrites(Parameters::default()).await;
-    let id = rng().random::<i64>();
+
+    // Ensure that we generate 2 random IDs consistent with the same shard.
+    let shard_0_id_1 = client.random_id_for_shard(0);
+    let shard_0_id_2 = client.random_id_for_shard(0);
 
     // Transaction not required because
     // it'll check for existing row first (on the same shard).
     client
         .send_simple(Query::new(format!(
             "UPDATE sharded SET id = {} WHERE id = {}",
-            id,
-            id + 1
+            shard_0_id_1, shard_0_id_2
         )))
         .await;
     let cc = client.read().await;
@@ -310,7 +328,7 @@ async fn test_move_rows_simple() {
                 ),
                 'Z' => assert!(
                     ReadyForQuery::try_from(message).unwrap().state().unwrap()
-                        == TransactionState::InTrasaction
+                        == TransactionState::InTransaction
                 ),
                 'T' => assert_eq!(
                     RowDescription::try_from(message)
@@ -327,6 +345,127 @@ async fn test_move_rows_simple() {
                 _ => unreachable!(),
             }
         });
+}
+
+async fn failed_move_recovers(predicate: &str, expected_error: &str) {
+    let mut client = TestClient::new_rewrites(Parameters::default()).await;
+
+    for extended in [false, true] {
+        for returning in ["", " RETURNING id"] {
+            let source = client.random_id_for_shard(0);
+            let destination = client.random_id_for_shard(1);
+
+            for query in [
+                "BEGIN".to_owned(),
+                format!("INSERT INTO sharded (id) VALUES ({source}), ({destination})"),
+                "SAVEPOINT move".to_owned(),
+            ] {
+                client.send_simple(Query::new(query)).await;
+                client.read_until('Z').await.expect("setup succeeds");
+            }
+
+            if extended {
+                client
+                    .send(Parse::new_anonymous(&format!(
+                        "UPDATE sharded SET id = $1 WHERE id = $2{predicate}{returning}"
+                    )))
+                    .await;
+                client
+                    .send(Bind::new_params(
+                        "",
+                        &[
+                            Parameter::new(destination.to_string().as_bytes()),
+                            Parameter::new(source.to_string().as_bytes()),
+                        ],
+                    ))
+                    .await;
+                client.send(Execute::new()).await;
+                client.send(Sync).await;
+                client
+                    .try_process()
+                    .await
+                    .expect("recoverable update error");
+            } else {
+                client
+                    .send_simple(Query::new(format!(
+                        "UPDATE sharded SET id = {destination} WHERE id = {source}{predicate}{returning}"
+                    )))
+                    .await;
+            }
+
+            let reply = client.read_until('E').await.expect("update error");
+            let error =
+                expect_message!(reply.last().expect("error response").clone(), ErrorResponse);
+            assert!(error.message.contains(expected_error), "{error:?}");
+            assert_eq!(
+                expect_message!(client.read().await, ReadyForQuery).status,
+                'E'
+            );
+            assert!(
+                !client.engine.backend.has_more_messages(),
+                "internal query responses must be drained before reporting the error"
+            );
+            assert!(client.client.transaction.expect("open transaction").error());
+
+            // Each following response must start with its own CommandComplete,
+            // without a leftover ReadyForQuery from the failed internal query.
+            for (query, command, status) in [
+                ("ROLLBACK TO SAVEPOINT move".to_owned(), "ROLLBACK", 'T'),
+                (
+                    format!("DELETE FROM sharded WHERE id = {source}"),
+                    "DELETE 1",
+                    'T',
+                ),
+                ("COMMIT".to_owned(), "COMMIT", 'I'),
+            ] {
+                client.send_simple(Query::new(query)).await;
+                assert_eq!(
+                    expect_message!(client.read().await, CommandComplete).command(),
+                    command
+                );
+                assert_eq!(
+                    expect_message!(client.read().await, ReadyForQuery).status,
+                    status
+                );
+                assert!(
+                    !client
+                        .client
+                        .transaction
+                        .is_some_and(|transaction| transaction.error())
+                );
+            }
+
+            client
+                .send_simple(Query::new(format!(
+                    "SELECT id FROM sharded WHERE id IN ({source}, {destination})"
+                )))
+                .await;
+            expect_message!(client.read().await, RowDescription);
+            assert_eq!(
+                expect_message!(client.read().await, DataRow).get::<i64>(0, Format::Text),
+                Some(destination)
+            );
+            expect_message!(client.read().await, CommandComplete);
+            expect_message!(client.read().await, ReadyForQuery);
+
+            client
+                .send_simple(Query::new(format!(
+                    "DELETE FROM sharded WHERE id = {destination}"
+                )))
+                .await;
+            client.read_until('Z').await.expect("cleanup succeeds");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_failed_move_insert_recovers() {
+    failed_move_recovers("", "23505").await;
+}
+
+#[tokio::test]
+async fn test_failed_move_delete_recovers() {
+    failed_move_recovers(" AND nonexistent_update_column = 1", "42703").await;
 }
 
 #[tokio::test]
@@ -380,7 +519,7 @@ async fn test_move_rows_extended() {
                 ),
                 'Z' => assert!(
                     ReadyForQuery::try_from(message).unwrap().state().unwrap()
-                        == TransactionState::InTrasaction
+                        == TransactionState::InTransaction
                 ),
                 'D' => assert_eq!(
                     DataRow::try_from(message).unwrap().column(0).unwrap(),
@@ -472,7 +611,7 @@ async fn test_move_rows_prepared() {
                 ),
                 'Z' => assert!(
                     ReadyForQuery::try_from(message).unwrap().state().unwrap()
-                        == TransactionState::InTrasaction
+                        == TransactionState::InTransaction
                 ),
                 'D' => assert_eq!(
                     DataRow::try_from(message).unwrap().column(0).unwrap(),
@@ -582,7 +721,7 @@ async fn test_update_with_expr() {
                 ),
                 'Z' => assert!(
                     ReadyForQuery::try_from(message).unwrap().state().unwrap()
-                        == TransactionState::InTrasaction
+                        == TransactionState::InTransaction
                 ),
                 'T' => {
                     let rd = RowDescription::try_from(message).unwrap();
@@ -713,7 +852,7 @@ async fn test_foreign_key_on_delete_sharding_key_update() {
                 ),
                 'Z' => assert_eq!(
                     ReadyForQuery::try_from(message).unwrap().state().unwrap(),
-                    TransactionState::InTrasaction
+                    TransactionState::InTransaction
                 ),
                 _ => unreachable!(),
             }

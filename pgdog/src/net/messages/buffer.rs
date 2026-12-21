@@ -17,7 +17,7 @@ use tracing::error;
 const HEADER_SIZE: usize = 5;
 
 #[derive(Default, Debug, Clone)]
-pub struct MessageBuffer {
+pub(crate) struct MessageBuffer {
     buffer: BytesMut,
     capacity: usize,
     stats: MessageBufferStats,
@@ -29,7 +29,7 @@ pub struct MessageBuffer {
 impl MessageBuffer {
     /// Create new cancel-safe
     /// message buffer.
-    pub fn new(capacity: usize, size_limit_block: Option<usize>) -> Self {
+    pub(crate) fn new(capacity: usize, size_limit_block: Option<usize>) -> Self {
         Self {
             buffer: BytesMut::with_capacity(capacity),
             capacity,
@@ -42,19 +42,19 @@ impl MessageBuffer {
     }
 
     /// Update the size limit used to block oversized query messages.
-    pub fn set_size_limit_block(&mut self, size_limit_block: Option<usize>) {
+    pub(crate) fn set_size_limit_block(&mut self, size_limit_block: Option<usize>) {
         self.size_limit_block = size_limit_block;
     }
 
     /// Buffer capacity.
-    pub fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.buffer.capacity()
     }
 
-    async fn read_internal(
+    async fn read_until_message_complete(
         &mut self,
         stream: &mut (impl Unpin + AsyncReadExt),
-    ) -> Result<Message, Error> {
+    ) -> Result<usize, Error> {
         loop {
             if let Some(size) = self.message_size()? {
                 if let Some(limit) = self.size_limit_block
@@ -76,7 +76,7 @@ impl MessageBuffer {
                 }
 
                 if self.buffer.len() >= size {
-                    return Ok(Message::new(self.buffer.split_to(size).freeze()));
+                    return Ok(size);
                 }
 
                 self.ensure_capacity(size); // Reserve at least enough space for the whole message.
@@ -157,7 +157,7 @@ impl MessageBuffer {
     }
 
     /// Re-allcoate buffer if it exceeds capacity.
-    pub fn shrink_to_fit(&mut self) -> bool {
+    pub(crate) fn shrink_to_fit(&mut self) -> bool {
         // Re-allocate the buffer to save on memory.
         if self.stats.bytes_alloc > self.capacity * 2 {
             // Create new buffer and copy contents.
@@ -176,7 +176,7 @@ impl MessageBuffer {
     }
 
     /// Get buffer stats.
-    pub fn stats(&self) -> &MessageBufferStats {
+    pub(crate) fn stats(&self) -> &MessageBufferStats {
         &self.stats
     }
 
@@ -186,11 +186,13 @@ impl MessageBuffer {
     ///
     /// This method is cancel-safe.
     ///
-    pub async fn read(
+    pub(crate) async fn read(
         &mut self,
         stream: &mut (impl Unpin + AsyncReadExt),
     ) -> Result<Message, Error> {
-        self.read_internal(stream).await
+        let size = self.read_until_message_complete(stream).await?;
+
+        Ok(Message::new(self.buffer.split_to(size).freeze()))
     }
 }
 
@@ -216,8 +218,8 @@ mod test {
 
         spawn(async move {
             let mut conn = TcpStream::connect(addr).await.unwrap();
-            use rand::{Rng, SeedableRng, rngs::StdRng};
-            let mut rng = StdRng::from_os_rng();
+            use rand::{RngExt, rngs::StdRng};
+            let mut rng: StdRng = rand::make_rng();
 
             for i in 0..5000 {
                 let msg = Sync.to_bytes();
@@ -276,6 +278,7 @@ mod test {
         assert!(buf.capacity() > 0);
     }
 
+    #[cfg(not(feature = "bench"))]
     #[test]
     fn test_bytes_mut() {
         let region = stats_alloc::Region::new(crate::GLOBAL);

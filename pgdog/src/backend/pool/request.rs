@@ -1,25 +1,32 @@
 use tokio::time::Instant;
 
-use crate::net::messages::FrontendPid;
+use crate::{frontend::router::Route, net::messages::FrontendPid};
 
-/// Connection request.
+/// Request for a connection from a pool.
 #[derive(Clone, Debug, Copy)]
-pub struct Request {
-    pub id: FrontendPid,
-    pub created_at: Instant,
-    pub read: bool,
+pub(crate) struct Request {
+    /// The id of the client. We use this to track
+    /// which client is assigned to which server connection(s).
+    pub(crate) id: FrontendPid,
+    /// The request was created at this time. We push this down everywhere
+    /// to avoid calling `Instant::now()` repetitively.
+    pub(crate) created_at: Instant,
+    /// Is the query a read or a write? This is the query router decision, i.e.,
+    /// a read would typically be a SELECT.
+    pub(crate) read: bool,
 }
 
 impl Request {
-    pub fn new(id: FrontendPid, read: bool) -> Self {
+    /// Create new request for client given a query route.
+    pub(crate) fn new(id: FrontendPid, route: &Route, created_at: Instant) -> Self {
         Self {
             id,
-            created_at: Instant::now(),
-            read,
+            created_at,
+            read: route.is_read(),
         }
     }
 
-    pub fn unrouted(id: FrontendPid) -> Self {
+    pub(crate) fn unrouted(id: FrontendPid) -> Self {
         Self {
             id,
             created_at: Instant::now(),

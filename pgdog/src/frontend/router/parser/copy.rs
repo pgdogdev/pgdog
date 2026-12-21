@@ -1,15 +1,12 @@
 //! Parse COPY statement.
 
-#[cfg(not(feature = "new_parser"))]
-use pg_query::{NodeEnum, protobuf::CopyStmt};
-#[cfg(feature = "new_parser")]
 use pg_raw_parse::nodes;
 
 use pgdog_config::LookupResult;
-use std::sync::Arc;
+use pgdog_util::SharedStr;
 
 use crate::{
-    backend::{Cluster, ShardingSchema},
+    backend::{Cluster, ShardingSchema, schema::StatsRelation},
     frontend::router::{
         CopyRow,
         parser::Shard,
@@ -20,32 +17,8 @@ use crate::{
 
 use super::{BinaryStream, Column, CsvStream, Error, Table, binary::Data};
 
-/// Copy information parsed from a COPY statement.
-#[derive(Debug, Clone)]
-pub struct CopyInfo {
-    /// CSV contains headers.
-    pub headers: bool,
-    /// CSV delimiter.
-    pub delimiter: char,
-    /// Columns declared by the caller.
-    pub columns: Vec<String>,
-    /// Table name target for the COPY.
-    pub table_name: String,
-}
-
-impl Default for CopyInfo {
-    fn default() -> Self {
-        Self {
-            headers: false,
-            delimiter: ',',
-            columns: vec![],
-            table_name: "".into(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CopyFormat {
+pub(crate) enum CopyFormat {
     Text,
     Csv,
     Binary,
@@ -58,7 +31,7 @@ enum CopyStream {
 }
 
 #[derive(Debug, Clone)]
-pub struct CopyParser {
+pub(crate) struct CopyParser {
     /// CSV contains headers.
     headers: bool,
     /// CSV delimiter.
@@ -105,8 +78,18 @@ impl Default for CopyParser {
 
 impl CopyParser {
     /// Create new copy parser from a COPY statement.
-    #[cfg(feature = "new_parser")]
-    pub fn new(stmt: &nodes::CopyStmt, cluster: &Cluster) -> Result<Self, Error> {
+    pub(crate) fn new(stmt: &nodes::CopyStmt, cluster: &Cluster) -> Result<Self, Error> {
+        Self::with_relation(stmt, cluster, None)
+    }
+
+    /// Create new copy parser from a COPY statement and the table's loaded
+    /// schema. Without a column list, Postgres reads every column but the
+    /// generated ones, in table order ([`CopyGetAttnums()`]).
+    pub(crate) fn with_relation(
+        stmt: &nodes::CopyStmt,
+        cluster: &Cluster,
+        relation: Option<&StatsRelation>,
+    ) -> Result<Self, Error> {
         let mut parser = Self {
             is_from: stmt.is_from,
             ..Default::default()
@@ -116,15 +99,35 @@ impl CopyParser {
         let mut null_string = "\\N".to_owned();
 
         if let Some(rel) = stmt.relation() {
-            let columns = stmt
-                .attlist()
-                .iter()
-                .map(|column| {
-                    Column::from(column.as_str().expect("attlist is empty or all strings"))
-                })
-                .collect::<Vec<_>>();
+            let attlist = stmt.attlist();
+            let columns: Vec<_> = if attlist.is_empty() {
+                relation
+                    .into_iter()
+                    .flat_map(|relation| relation.columns().values())
+                    .filter(|column| !column.is_generated)
+                    .map(|column| Column::from(column.column_name.as_str()))
+                    .collect()
+            } else {
+                attlist
+                    .iter()
+                    .map(|column| {
+                        Column::from(column.as_str().expect("attlist is empty or all strings"))
+                    })
+                    .collect()
+            };
 
             let table = Table::from(rel);
+
+            // Without the columns, PgDog can't find the sharding key and would
+            // copy every row to every shard.
+            if stmt.is_from
+                && columns.is_empty()
+                && Tables::new(cluster.sharding_schema())
+                    .sharded(table)
+                    .is_some()
+            {
+                return Err(Error::CopyColumnsUnknown(table.name.to_owned()));
+            }
 
             // The CopyParser is used for replicating
             // data during data-sync. This will ensure all rows
@@ -133,7 +136,7 @@ impl CopyParser {
                 parser.schema_shard = Some(schema.shard().into());
             }
 
-            if let Some(key) = Tables::new(&cluster.sharding_schema()).key(table, &columns) {
+            if let Some(key) = Tables::new(cluster.sharding_schema()).key(table, &columns) {
                 parser.sharded_table = Some(key.table.clone());
                 parser.sharded_column = key.position;
             }
@@ -187,119 +190,13 @@ impl CopyParser {
                 &null_string,
             )))
         };
-        parser.sharding_schema = cluster.sharding_schema();
+        parser.sharding_schema = cluster.sharding_schema().clone();
         parser.lookup_cluster = Some(cluster.clone());
         parser.null_string = null_string;
 
         Ok(parser)
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            pub fn new(stmt: &CopyStmt, cluster: &Cluster) -> Result<Self, Error> {
-                let mut parser = Self {
-                    is_from: stmt.is_from,
-                    ..Default::default()
-                };
-
-                let mut format = CopyFormat::Text;
-                let mut null_string = "\\N".to_owned();
-
-                if let Some(ref rel) = stmt.relation {
-                    let mut columns = vec![];
-
-                    for column in &stmt.attlist {
-                        if let Ok(column) = Column::from_string(column) {
-                            columns.push(column);
-                        }
-                    }
-
-                    let table = Table::from(rel);
-
-                    // The CopyParser is used for replicating
-                    // data during data-sync. This will ensure all rows
-                    // are sent to the right schema-based shard.
-                    if let Some(schema) = cluster.sharding_schema().schemas.get(table.schema()) {
-                        parser.schema_shard = Some(schema.shard().into());
-                    }
-
-                    if let Some(key) = Tables::new(&cluster.sharding_schema()).key(table, &columns) {
-                        parser.sharded_table = Some(key.table.clone());
-                        parser.sharded_column = key.position;
-                    }
-
-                    parser.columns = columns.len();
-
-                    for option in &stmt.options {
-                        if let Some(NodeEnum::DefElem(ref elem)) = option.node {
-                            match elem.defname.to_lowercase().as_str() {
-                                "format" => {
-                                    if let Some(ref arg) = elem.arg
-                                        && let Some(NodeEnum::String(ref string)) = arg.node
-                                    {
-                                        match string.sval.to_lowercase().as_str() {
-                                            "binary" => {
-                                                parser.headers = true;
-                                                format = CopyFormat::Binary;
-                                            }
-                                            "csv" => {
-                                                if parser.delimiter.is_none() {
-                                                    parser.delimiter = Some(',');
-                                                }
-                                                format = CopyFormat::Csv;
-                                            }
-                                            _ => (),
-                                        }
-                                    }
-                                }
-
-                                "delimiter" => {
-                                    if let Some(ref arg) = elem.arg
-                                        && let Some(NodeEnum::String(ref string)) = arg.node
-                                    {
-                                        parser.delimiter = Some(string.sval.chars().next().unwrap_or(','));
-                                    }
-                                }
-
-                                "header" => {
-                                    parser.headers = true;
-                                }
-
-                                "null" => {
-                                    if let Some(ref arg) = elem.arg
-                                        && let Some(NodeEnum::String(ref string)) = arg.node
-                                    {
-                                        null_string = string.sval.clone();
-                                    }
-                                }
-
-                                _ => (),
-                            }
-                        }
-                    }
-                }
-
-                parser.stream = if format == CopyFormat::Binary {
-                    CopyStream::Binary(BinaryStream::default())
-                } else {
-                    CopyStream::Text(Box::new(CsvStream::new(
-                        parser.delimiter(),
-                        parser.headers,
-                        format,
-                        &null_string,
-                    )))
-                };
-                parser.sharding_schema = cluster.sharding_schema();
-                parser.lookup_cluster = Some(cluster.clone());
-                parser.null_string = null_string;
-
-                Ok(parser)
-            }
-        }
-        _ => {}
-    }
-
-    #[inline]
     fn delimiter(&self) -> char {
         self.delimiter.unwrap_or('\t')
     }
@@ -332,7 +229,7 @@ impl CopyParser {
 
     /// Set the cluster answering sharding key lookups, e.g. the source
     /// cluster during resharding data sync.
-    pub fn set_lookup_cluster(&mut self, cluster: &Cluster) {
+    pub(crate) fn set_lookup_cluster(&mut self, cluster: &Cluster) {
         self.lookup_cluster = Some(cluster.clone());
     }
 
@@ -344,7 +241,7 @@ impl CopyParser {
         schema: &ShardingSchema,
         table: &ShardedTable,
         key: &str,
-    ) -> Result<Arc<str>, Error> {
+    ) -> Result<SharedStr, Error> {
         if table.lookup_query.is_none() {
             return Err(Error::NoShardingColumn);
         }
@@ -356,7 +253,7 @@ impl CopyParser {
 
     /// Split CopyData (F) messages into multiple CopyData (F) messages
     /// with shard numbers.
-    pub async fn shard(&mut self, data: &[CopyData]) -> Result<Vec<CopyRow>, Error> {
+    pub(crate) async fn shard(&mut self, data: &[CopyData]) -> Result<Vec<CopyRow>, Error> {
         let mut rows = vec![];
 
         for row in data {
@@ -390,7 +287,7 @@ impl CopyParser {
                         } else if let Some(table) = &self.sharded_table {
                             let key = record
                                 .get(self.sharded_column)
-                                .ok_or(Error::NoShardingColumn)?;
+                                .ok_or_else(|| Error::NoShardingColumn)?;
 
                             if key == self.null_string {
                                 Shard::All
@@ -398,7 +295,7 @@ impl CopyParser {
                                 let translated = Self::translate_key(
                                     self.lookup_cluster
                                         .as_ref()
-                                        .ok_or(Error::NoShardingColumn)?,
+                                        .ok_or_else(|| Error::NoShardingColumn)?,
                                     &self.sharding_schema,
                                     table,
                                     key,
@@ -446,17 +343,18 @@ impl CopyParser {
                         let shard = if let Some(table) = &self.sharded_table {
                             let key = tuple
                                 .get(self.sharded_column)
-                                .ok_or(Error::NoShardingColumn)?;
+                                .ok_or_else(|| Error::NoShardingColumn)?;
                             if let Data::Column(key) = key {
                                 if table.lookup_query.is_some() {
                                     // Binary values are decoded to their text
                                     // form to translate through the lookup.
                                     let value = ShardingValue::new(&key[..], table.data_type);
-                                    let text = value.to_text()?.ok_or(Error::LookupBinaryCopy)?;
+                                    let text =
+                                        value.to_text()?.ok_or_else(|| Error::LookupBinaryCopy)?;
                                     let translated = Self::translate_key(
                                         self.lookup_cluster
                                             .as_ref()
-                                            .ok_or(Error::NoShardingColumn)?,
+                                            .ok_or_else(|| Error::NoShardingColumn)?,
                                         &self.sharding_schema,
                                         table,
                                         &text,
@@ -497,7 +395,6 @@ impl CopyParser {
 #[cfg(test)]
 mod test {
     use crate::config::config;
-    #[cfg(feature = "new_parser")]
     use pg_raw_parse::{Node, Owned, make};
 
     use super::*;
@@ -663,6 +560,53 @@ mod test {
         assert_eq!(sharded[1].shard(), &Shard::Direct(1));
         assert_eq!(sharded[2].message().data(), b"\\.\n");
         assert_eq!(sharded[2].shard(), &Shard::All);
+    }
+
+    #[tokio::test]
+    async fn test_copy_without_column_list_uses_table_columns() {
+        // Rows hold `value` and `id`: COPY skips the generated column.
+        let columns = [("value", false), ("doubled", true), ("id", false)]
+            .into_iter()
+            .map(|(name, is_generated)| {
+                let column = pgdog_stats::Column {
+                    column_name: name.into(),
+                    is_generated,
+                    ..Default::default()
+                };
+                (name.to_owned(), column.into())
+            })
+            .collect();
+        let relation = crate::backend::schema::Relation::test_table("public", "sharded", columns);
+
+        let copy = parse("COPY sharded FROM STDIN");
+        let cluster = Cluster::new_test(&config());
+        let mut copy = CopyParser::with_relation(&copy, &cluster, Some(&relation)).unwrap();
+
+        let rows = copy
+            .shard(&[CopyData::new(b"Alice\t1\nBob\t6\n")])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].shard(), &Shard::Direct(0));
+        assert_eq!(rows[1].shard(), &Shard::Direct(1));
+    }
+
+    #[test]
+    fn test_copy_without_column_list_or_schema_errors() {
+        let copy = parse("COPY sharded FROM STDIN");
+        let result = CopyParser::new(&copy, &Cluster::new_test(&config()));
+        assert!(matches!(result, Err(Error::CopyColumnsUnknown(table)) if table == "sharded"));
+    }
+
+    #[test]
+    fn test_copy_without_column_list_into_unsharded_table_is_allowed() {
+        for query in ["COPY sharded TO STDOUT", "COPY sharded_omni FROM STDIN"] {
+            let copy = parse(query);
+            assert!(
+                CopyParser::new(&copy, &Cluster::new_test(&config())).is_ok(),
+                "{query}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -839,27 +783,12 @@ mod test {
         assert_eq!(rows[2].shard(), &Shard::All);
     }
 
-    #[cfg(feature = "new_parser")]
     pub(super) fn parse(sql: &str) -> Owned<nodes::CopyStmt> {
         let stmt = pg_raw_parse::parse(sql).unwrap();
         match stmt.stmts().next() {
             Some(Node::CopyStmt(copy)) => make::owned(|mem| mem.make_unique(copy)),
             _ => panic!("not a copy"),
         }
-    }
-
-    cfg_select! {
-        not(feature = "new_parser") => {
-            pub(super) fn parse(sql: &str) -> Box<CopyStmt> {
-                let stmt = pg_query::parse(sql).unwrap();
-                let stmt = stmt.protobuf.stmts.first().unwrap();
-                match stmt.stmt.clone().unwrap().node.unwrap() {
-                    NodeEnum::CopyStmt(copy) => copy,
-                    _ => panic!("not a copy"),
-                }
-            }
-        }
-        _ => {}
     }
 }
 

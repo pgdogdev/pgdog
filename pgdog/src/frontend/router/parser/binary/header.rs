@@ -1,5 +1,3 @@
-use std::ops::Deref;
-
 use bytes::{Buf, BufMut, BytesMut};
 use once_cell::sync::Lazy;
 
@@ -17,17 +15,11 @@ static SIGNATURE: Lazy<Vec<u8>> = Lazy::new(|| {
     expected
 });
 
-/// Get binary COPY signature.
-pub fn binary_signature() -> &'static Vec<u8> {
-    SIGNATURE.deref()
-}
-
 /// Total bytes required for a complete header.
-const HEADER_SIZE: usize = 11 + 4 + 4; // signature + flags + extension
+pub(crate) const HEADER_SIZE: usize = 11 + 4 + 4; // signature + flags + extension
 
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
-pub struct Header {
+pub(crate) struct Header {
     pub(super) flags: i32,
     pub(super) has_oid: bool,
     pub(super) header_extension: i32,
@@ -62,14 +54,6 @@ impl Header {
 
     pub(super) fn bytes_read(&self) -> usize {
         SIGNATURE.len() + std::mem::size_of::<i32>() * 2
-    }
-
-    pub fn new() -> Self {
-        Self {
-            flags: 0,
-            has_oid: false,
-            header_extension: 0,
-        }
     }
 }
 

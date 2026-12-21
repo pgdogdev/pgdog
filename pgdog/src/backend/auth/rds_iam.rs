@@ -1,9 +1,14 @@
 use std::time::{Duration, SystemTime};
 
-use aws_config::{BehaviorVersion, Region};
+use aws_config::sts::AssumeRoleProvider;
+use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_sdk_rds::auth_token::{AuthTokenGenerator, Config as AuthTokenConfig};
 
 use crate::backend::{Error, pool::Address};
+
+/// STS session name used when PgDog assumes a role to mint a cross-account RDS
+/// IAM token.
+const IAM_ASSUME_ROLE_SESSION_NAME: &str = "pgdog-rds-connect";
 
 fn infer_region_from_rds_host(host: &str) -> Option<String> {
     let host = host.to_ascii_lowercase();
@@ -45,6 +50,58 @@ fn resolve_region(addr: &Address) -> Result<String, Error> {
     })
 }
 
+/// Parameters for the STS AssumeRole that precedes token generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssumeRolePlan {
+    role_arn: String,
+    region: String,
+    session_name: String,
+}
+
+impl AssumeRolePlan {
+    /// The plan to sign `addr`'s RDS IAM token with an assumed role (cross-account
+    /// RDS IAM), or `None` for the normal same-account path where the token is
+    /// signed with PgDog's ambient identity. Pure so the account-spanning decision
+    /// is unit-testable without AWS.
+    fn new(addr: &Address, region: &str) -> Option<Self> {
+        let role_arn = addr.server_iam_assume_role.as_deref()?;
+        if role_arn.is_empty() {
+            return None;
+        }
+        Some(Self {
+            role_arn: role_arn.to_owned(),
+            region: region.to_owned(),
+            session_name: IAM_ASSUME_ROLE_SESSION_NAME.to_owned(),
+        })
+    }
+}
+
+/// Build the AWS config used to sign the RDS IAM token.
+///
+/// Same-account: PgDog's ambient identity (`load_defaults`). Cross-account: the
+/// ambient identity is used only as the *source* credentials to assume
+/// `server_iam_assume_role` in the database's account, and the token is signed
+/// with those assumed credentials.
+async fn build_aws_sdk_config(addr: &Address, region: &str) -> SdkConfig {
+    match AssumeRolePlan::new(addr, region) {
+        None => aws_config::load_defaults(BehaviorVersion::latest()).await,
+        Some(plan) => {
+            let base = aws_config::load_defaults(BehaviorVersion::latest()).await;
+            let provider = AssumeRoleProvider::builder(plan.role_arn)
+                .session_name(plan.session_name)
+                .region(Region::new(plan.region.clone()))
+                .configure(&base)
+                .build()
+                .await;
+            aws_config::defaults(BehaviorVersion::latest())
+                .region(Region::new(plan.region))
+                .credentials_provider(provider)
+                .load()
+                .await
+        }
+    }
+}
+
 /// Fetch a fresh RDS IAM token for `addr`.
 ///
 /// This is the raw fetcher passed to [`TokenCache::get_or_fetch`] and
@@ -52,7 +109,7 @@ fn resolve_region(addr: &Address) -> Result<String, Error> {
 /// directly — go through [`TokenCache::global`] instead.
 pub(crate) async fn token(addr: Address) -> Result<(String, SystemTime), Error> {
     let region = resolve_region(&addr)?;
-    let sdk_config = aws_config::load_defaults(BehaviorVersion::latest()).await;
+    let sdk_config = build_aws_sdk_config(&addr, &region).await;
 
     let config = AuthTokenConfig::builder()
         .hostname(addr.host.as_str())
@@ -78,9 +135,26 @@ pub(crate) async fn token(addr: Address) -> Result<(String, SystemTime), Error> 
             ))
         })?;
 
-    // RDS IAM tokens are valid for 15 minutes.
-    let expires_at = SystemTime::now() + Duration::from_secs(900);
-    Ok((token, expires_at))
+    Ok((token, expires_at()))
+}
+
+// RDS IAM tokens are valid for 15 minutes.
+pub(crate) fn expires_at() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(900)
+}
+
+/// The `host:port` an RDS IAM token was signed for.
+///
+/// A token is a presigned URL without its scheme, e.g.
+/// `mydb.abc.us-east-1.rds.amazonaws.com:5432/?Action=connect&DBUser=...`,
+/// and RDS accepts it only on that endpoint.
+pub(crate) fn token_endpoint(token: &str) -> Option<(&str, u16)> {
+    let (endpoint, _) = token.split_once(['/', '?'])?;
+    let (host, port) = endpoint.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port.parse().ok()?))
 }
 
 #[cfg(test)]
@@ -90,6 +164,35 @@ mod tests {
     use super::*;
     use crate::config::ServerAuth;
     use crate::test_utils::set_env_var;
+
+    #[test]
+    fn test_token_endpoint() {
+        assert_eq!(
+            token_endpoint(
+                "mydb.abc.us-east-1.rds.amazonaws.com:5432/?Action=connect&DBUser=app&X-Amz-Expires=900"
+            ),
+            Some(("mydb.abc.us-east-1.rds.amazonaws.com", 5432))
+        );
+        assert_eq!(token_endpoint("not a token"), None);
+        assert_eq!(token_endpoint(":5432/?Action=connect"), None);
+        assert_eq!(token_endpoint("host:notaport/?Action=connect"), None);
+        assert_eq!(token_endpoint("eyJhbGciOiJSUzI1NiJ9.e30.sig"), None);
+    }
+
+    /// AWS SDKs differ in how they write the token's URL: the Rust and Python
+    /// SDKs put a `/` between the endpoint and the query string, while the Go
+    /// SDK (aws-sdk-go-v2's `rdsauth.BuildAuthToken`) doesn't. Both are valid
+    /// tokens for the same endpoint.
+    #[test]
+    fn test_token_endpoint_without_slash_before_query() {
+        let go_sdk_token = "mydb.abc.us-east-1.rds.amazonaws.com:5432?Action=connect&DBUser=app";
+        assert_eq!(
+            token_endpoint(go_sdk_token),
+            Some(("mydb.abc.us-east-1.rds.amazonaws.com", 5432))
+        );
+        assert_eq!(token_endpoint(":5432?Action=connect"), None);
+        assert_eq!(token_endpoint("host:notaport?Action=connect"), None);
+    }
 
     fn make_addr() -> Address {
         Address {
@@ -101,10 +204,44 @@ mod tests {
             database_number: 0,
             server_auth: ServerAuth::RdsIam,
             server_iam_region: Some("us-east-1".into()),
+            server_iam_assume_role: None,
             vault_path: Default::default(),
             vault_refresh_percent: None,
             configured_role: Role::Auto,
+            ..Default::default()
         }
+    }
+
+    // ── AssumeRolePlan::new (cross-account RDS IAM) ──────────────────────────
+
+    #[test]
+    fn test_assume_role_plan_none_when_unset() {
+        // Same-account path: no assume-role, token signed with ambient identity.
+        let addr = make_addr();
+        assert_eq!(AssumeRolePlan::new(&addr, "us-east-1"), None);
+    }
+
+    #[test]
+    fn test_assume_role_plan_none_when_empty() {
+        let mut addr = make_addr();
+        addr.server_iam_assume_role = Some(String::new());
+        assert_eq!(AssumeRolePlan::new(&addr, "us-east-1"), None);
+    }
+
+    #[test]
+    fn test_assume_role_plan_set() {
+        let mut addr = make_addr();
+        addr.server_iam_assume_role =
+            Some("arn:aws:iam::111122223333:role/pgdog-rds-connect".into());
+
+        let plan = AssumeRolePlan::new(&addr, "us-west-2").expect("cross-account plan");
+        assert_eq!(
+            plan.role_arn,
+            "arn:aws:iam::111122223333:role/pgdog-rds-connect"
+        );
+        // Region flows from the resolved token region, not a hard-coded default.
+        assert_eq!(plan.region, "us-west-2");
+        assert_eq!(plan.session_name, IAM_ASSUME_ROLE_SESSION_NAME);
     }
 
     // ── infer_region_from_rds_host ───────────────────────────────────────────

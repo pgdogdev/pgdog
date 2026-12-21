@@ -8,8 +8,7 @@ use tokio::sync::{Notify, broadcast::error::RecvError, mpsc};
 use tokio::{select, spawn};
 
 #[derive(Debug)]
-pub struct PubSubClient {
-    shutdown: Arc<Notify>,
+pub(crate) struct PubSubClient {
     tx: mpsc::Sender<NotificationResponse>,
     rx: mpsc::Receiver<NotificationResponse>,
     unlisten: HashMap<String, Arc<Notify>>,
@@ -22,32 +21,35 @@ impl Default for PubSubClient {
 }
 
 impl PubSubClient {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (tx, rx) = mpsc::channel(channel_size());
 
         Self {
-            shutdown: Arc::new(Notify::new()),
             tx,
             rx,
             unlisten: HashMap::new(),
         }
     }
 
+    // Do we have an active `listen` on anything
+    // This is solely used to determine if we should have an extra select! branch
+    // within our `read()` method. If we're not listening on anything,
+    // no point in adding the extra overhead within the branch.
+    pub(crate) fn is_listening(&self) -> bool {
+        !self.unlisten.is_empty()
+    }
+
     /// Listen on a channel.
-    pub fn listen(&mut self, channel: &str, mut rx: Listener) {
-        let shutdown = self.shutdown.clone();
+    pub(crate) fn listen(&mut self, channel: &str, mut rx: Listener) {
         let tx = self.tx.clone();
 
         let unlisten = Arc::new(Notify::new());
-        self.unlisten.insert(channel.to_string(), unlisten.clone());
+        self.unlisten
+            .insert(channel.to_string(), Arc::clone(&unlisten));
 
         spawn(async move {
             loop {
                 select! {
-                    _ = shutdown.notified() => {
-                        return;
-                    }
-
                     _ = unlisten.notified() => {
                         return;
                     }
@@ -70,13 +72,20 @@ impl PubSubClient {
     }
 
     /// Wait for a message from the pub/sub channel.
-    pub async fn recv(&mut self) -> Option<NotificationResponse> {
+    pub(crate) async fn recv(&mut self) -> Option<NotificationResponse> {
         self.rx.recv().await
     }
 
     /// Stop listening on a channel.
-    pub fn unlisten(&mut self, channel: &str) {
+    pub(crate) fn unlisten(&mut self, channel: &str) {
         if let Some(notify) = self.unlisten.remove(channel) {
+            notify.notify_one();
+        }
+    }
+
+    /// Stop listening on all channels.
+    pub(crate) fn unlisten_all(&mut self) {
+        for (_, notify) in self.unlisten.drain() {
             notify.notify_one();
         }
     }
@@ -172,5 +181,26 @@ mod test {
                 .is_err()
         );
         assert_snapshot(channel.stats(), 0, 0, 0);
+    }
+
+    #[tokio::test]
+    async fn unlisten_all_stops_forwarding_notifications() {
+        let events = TestChannel::new();
+        let updates = TestChannel::new();
+        let mut client = PubSubClient::new();
+
+        client.listen("events", events.listener());
+        client.listen("updates", updates.listener());
+        assert_eq!(client.unlisten.len(), 2);
+
+        client.unlisten_all();
+        assert!(client.unlisten.is_empty());
+        wait_for_listener_count(&events, 0).await;
+        wait_for_listener_count(&updates, 0).await;
+
+        assert!(events.send(notification("events", "payload")).is_err());
+        assert!(updates.send(notification("updates", "payload")).is_err());
+        assert_snapshot(events.stats(), 0, 0, 0);
+        assert_snapshot(updates.stats(), 0, 0, 0);
     }
 }

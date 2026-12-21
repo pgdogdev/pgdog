@@ -1,5 +1,7 @@
 use indexmap::IndexMap;
+use pgdog_util::deserialize::{Deserialized, WithUnknownFields, deserialize_with_unknown_fields};
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::read_to_string;
@@ -9,9 +11,10 @@ use tracing::{error, info, warn};
 use crate::sharding::ShardedSchema;
 use crate::util::random_string;
 use crate::{
-    EnumeratedDatabase, Memory, OmnishardedTable, PassthroughAuth, PreparedStatements, QueryParser,
-    QueryParserEngine, QueryParserLevel, ReadWriteSplit, RewriteMode, Role, ShardedMappingKey,
-    ShardedTableConfig, SystemCatalogsBehavior, system_catalogs,
+    CrossShardFetch, EnumeratedDatabase, LoadBalancer, LsnFallback, Memory, OmnishardedTable,
+    PassthroughAuth, PreparedStatementsLevel, QueryParser, QueryParserLevel, ReadWriteSplit,
+    RewriteMode, Role, ShardedMappingKey, ShardedTableConfig, SystemCatalogsBehavior,
+    system_catalogs,
 };
 
 use super::database::Database;
@@ -21,20 +24,25 @@ use super::networking::{MultiTenant, Tcp, TlsVerifyMode};
 use super::otel::Otel;
 use super::pooling::PoolerMode;
 use super::replication::{MirrorConfig, Mirroring, MirroringLevel, ReplicaLag, Replication};
+use super::resharding::Resharding;
 use super::rewrite::Rewrite;
 use super::sharding::{OmnishardedTables, ShardedMappingDeprecated};
-use super::users::{Admin, Plugin, Users};
+use super::users::{Admin, Plugin, User, Users};
 use super::vault::Vault;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigAndUsers {
-    /// parsed pgdog.toml or default [Config]
+    /// parsed pgdog.toml or default
+    #[serde(default)]
     pub config: Config,
-    /// parsed users.toml or default [Users]
+    /// parsed users.toml or default
+    #[serde(default)]
     pub users: Users,
     /// Path to pgdog.toml.
+    #[serde(default = "ConfigAndUsers::default_config_path")]
     pub config_path: PathBuf,
     /// Path to users.toml.
+    #[serde(default = "ConfigAndUsers::default_users_path")]
     pub users_path: PathBuf,
     /// Raw, unparsed text of `pgdog.toml`.
     /// None when the file is missing.
@@ -49,7 +57,7 @@ impl ConfigAndUsers {
     pub fn load(config_path: &Path, users_path: &Path) -> Result<Self, Error> {
         let config_text = read_to_string(config_path).ok();
         let mut config: Config = if let Some(text) = &config_text {
-            let config = match toml::from_str(text) {
+            let config = match parse_toml_strict::<Config>(config_path, text) {
                 Ok(config) => config,
                 Err(err) => {
                     let error = Error::config(text, err);
@@ -73,8 +81,8 @@ impl ConfigAndUsers {
 
         let users_text = read_to_string(users_path).ok();
         let mut users: Users = if let Some(text) = &users_text {
-            let users: Users = match toml::from_str(text) {
-                Ok(config) => config,
+            let users: Users = match parse_toml_strict::<Users>(users_path, text) {
+                Ok(users) => users,
                 Err(err) => {
                     let error = Error::config(text, err);
                     error!("failed to load {}: {}", users_path.display(), error);
@@ -120,6 +128,59 @@ impl ConfigAndUsers {
         self.config.check();
         self.users.check(&self.config);
         self.validate_server_auth()?;
+        self.validate_database_tls()?;
+        self.validate_lsn_settings()?;
+        Ok(())
+    }
+
+    /// A per-database client certificate replaces the `[general]` pair, so a
+    /// certificate without its key (or the reverse) would silently pair it with
+    /// the global key. Reject the config instead of failing at connect time.
+    fn validate_database_tls(&self) -> Result<(), Error> {
+        for database in &self.config.databases {
+            if database.tls.tls_server_certificate.is_some()
+                != database.tls.tls_server_private_key.is_some()
+            {
+                return Err(Error::ParseError(format!(
+                    "database \"{}\": \"tls_server_certificate\" and \"tls_server_private_key\" must both be set to present a client certificate to this server",
+                    database.name,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Without LSN checks every replica stays at LSN 0, so `lsn_fallback = "error"`
+    /// would fail every read that has a `pgdog_lsn` comment. `lsn_wait` makes the
+    /// LSN monitor check replicas while reads wait, so it permits that setting.
+    fn validate_lsn_settings(&self) -> Result<(), Error> {
+        if self.config.general.lsn_checks_enabled() {
+            return Ok(());
+        }
+
+        let invalid = |section: &LoadBalancer| {
+            section.lsn_fallback() == LsnFallback::Error && !section.lsn_wait.enabled()
+        };
+
+        let section = &self.config.load_balancer;
+        if invalid(section) {
+            return Err(Error::ParseError(
+                "\"load_balancer.lsn_fallback\" is \"error\" but LSN checks and \"load_balancer.lsn_wait\" are disabled; set \"lsn_check_delay\" or enable \"lsn_wait\"".into(),
+            ));
+        }
+
+        if let Some(user) = self
+            .users
+            .users
+            .iter()
+            .find(|user| invalid(&user.load_balancer.or(section)))
+        {
+            return Err(Error::ParseError(format!(
+                "user \"{}\": \"load_balancer.lsn_fallback\" is \"error\" but LSN checks and \"load_balancer.lsn_wait\" are disabled; set \"lsn_check_delay\" or enable \"lsn_wait\"",
+                user.name,
+            )));
+        }
+
         Ok(())
     }
 
@@ -136,13 +197,13 @@ impl ConfigAndUsers {
 
         if self.config.general.passthrough_auth != PassthroughAuth::Disabled {
             return Err(Error::ParseError(
-                "\"passthrough_auth\" must be \"disabled\" when any user has \"server_auth = \\\"rds_iam\\\"\", \"server_auth = \\\"azure_workload_identity\\\"\" or \"server_auth = \\\"vault\\\"\"".into(),
+                "\"passthrough_auth\" must be \"disabled\" when any user has \"server_auth = \\\"rds_iam\\\"\", \"server_auth = \\\"azure_workload_identity\\\"\", \"server_auth = \\\"gcp_iam\\\"\" or \"server_auth = \\\"vault\\\"\"".into(),
             ));
         }
 
         if self.config.general.tls_verify == TlsVerifyMode::Disabled {
             return Err(Error::ParseError(
-                "\"tls_verify\" cannot be \"disabled\" when any user has \"server_auth = \\\"rds_iam\\\"\", \"server_auth = \\\"azure_workload_identity\\\"\" or \"server_auth = \\\"vault\\\"\"".into(),
+                "\"tls_verify\" cannot be \"disabled\" when any user has \"server_auth = \\\"rds_iam\\\"\", \"server_auth = \\\"azure_workload_identity\\\"\", \"server_auth = \\\"gcp_iam\\\"\" or \"server_auth = \\\"vault\\\"\"".into(),
             ));
         }
 
@@ -150,10 +211,10 @@ impl ConfigAndUsers {
     }
 
     /// Prepared statements are enabled.
-    pub fn prepared_statements(&self) -> PreparedStatements {
+    pub fn prepared_statements(&self) -> PreparedStatementsLevel {
         // Disable prepared statements automatically in session mode
         if self.config.general.pooler_mode == PoolerMode::Session {
-            PreparedStatements::Disabled
+            PreparedStatementsLevel::Disabled
         } else {
             self.config.general.prepared_statements
         }
@@ -171,6 +232,14 @@ impl ConfigAndUsers {
     pub fn pub_sub_enabled(&self) -> bool {
         self.config.general.pub_sub_channel_size > 0
     }
+
+    fn default_config_path() -> PathBuf {
+        PathBuf::from("pgdog.toml")
+    }
+
+    fn default_users_path() -> PathBuf {
+        PathBuf::from("users.toml")
+    }
 }
 
 impl Default for ConfigAndUsers {
@@ -178,17 +247,74 @@ impl Default for ConfigAndUsers {
         Self {
             config: Config::default(),
             users: Users::default(),
-            config_path: PathBuf::from("pgdog.toml"),
-            users_path: PathBuf::from("users.toml"),
+            config_path: Self::default_config_path(),
+            users_path: Self::default_users_path(),
             config_text: None,
             users_text: None,
         }
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl ConfigAndUsers {
+    /// Test configuration, with lower values for timeouts
+    pub fn new_test() -> Self {
+        Self {
+            config: Config::new_test(),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Config {
+    pub fn new_test() -> Self {
+        Self {
+            general: General::new_test(),
+            resharding: Resharding::new_test(),
+            ..Self::default()
+        }
+    }
+}
+
+pub fn parse_toml<T>(text: &str) -> Result<Deserialized<T>, toml::de::Error>
+where
+    T: DeserializeOwned + WithUnknownFields,
+{
+    deserialize_with_unknown_fields(toml::Deserializer::new(text))
+}
+
+pub fn parse_toml_strict<T>(path: &Path, text: &str) -> Result<T, toml::de::Error>
+where
+    T: DeserializeOwned + WithUnknownFields,
+{
+    let deserialized = parse_toml::<T>(text)?;
+    if !deserialized.unknown_fields.is_empty() {
+        warn!(
+            file = %path.display(),
+            fields = ?deserialized.unknown_fields,
+            "unknown fields in config, ignoring"
+        );
+    }
+    Ok(deserialized.value)
+}
+
+impl WithUnknownFields for Config {
+    fn unknown_fields(&self) -> impl Iterator<Item = String> + '_ {
+        self.databases
+            .iter()
+            .enumerate()
+            .flat_map(|(index, database)| {
+                database
+                    .unknown_fields()
+                    .map(move |field| format!("databases.{index}.{field}"))
+            })
+    }
+}
+
 /// Configuration.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct Config {
     /// General settings are relevant to the operations of the pooler itself, or apply to all database pools.
     ///
@@ -268,6 +394,9 @@ pub struct Config {
     #[serde(default)]
     pub replication: Replication,
 
+    #[serde(default)]
+    pub resharding: Resharding,
+
     /// [Mirroring](https://docs.pgdog.dev/features/mirroring/) settings configure traffic mirroring between two databases. When enabled, query traffic is copied from the source database to the destination database, in real time.
     ///
     /// <https://docs.pgdog.dev/configuration/pgdog.toml/mirroring/>
@@ -280,11 +409,19 @@ pub struct Config {
     #[serde(default)]
     pub memory: Memory,
 
+    /// Limits for the the amount of rows/data that PgDog fetches from the shards for cross-shard subqueries, CTEs and JOINs.
+    #[serde(default)]
+    pub cross_shard_fetch: CrossShardFetch,
+
     /// OpenTelemetry push exporter settings.
     ///
     /// <https://docs.pgdog.dev/configuration/pgdog.toml/otel/>
     #[serde(default)]
     pub otel: Otel,
+
+    /// Load balancer settings.
+    #[serde(default)]
+    pub load_balancer: LoadBalancer,
 
     /// HashiCorp Vault settings, required for users configured with `server_auth = "vault"`.
     pub vault: Option<Vault>,
@@ -314,6 +451,23 @@ impl Config {
                 });
         }
         databases
+    }
+
+    /// Names of the database clusters this user connects to.
+    ///
+    /// `all_databases` wins over an explicit `databases` list. Use
+    /// [`User::has_database`] to ask about one name instead of expanding all
+    /// of them; the two follow the same rule.
+    pub fn user_databases(&self, user: &User) -> Vec<String> {
+        if user.all_databases {
+            let mut names: Vec<String> = self.databases().into_keys().collect();
+            names.sort();
+            names
+        } else if !user.databases.is_empty() {
+            user.databases.clone()
+        } else {
+            vec![user.database.clone()]
+        }
     }
 
     pub fn omnisharded_tables(&self) -> HashMap<String, Vec<OmnishardedTable>> {
@@ -614,16 +768,10 @@ impl Config {
             self.general.query_parser = QueryParserLevel::On;
         }
 
-        let raw_query_parser = self.general.query_parser_engine == QueryParserEngine::PgQueryRaw
-            || self
-                .query_parsers
-                .iter()
-                .any(|query_parser| query_parser.engine == QueryParserEngine::PgQueryRaw);
-
-        if raw_query_parser && self.memory.stack_size < 32 * 1024 * 1024 {
-            self.memory.stack_size = 32 * 1024 * 1024;
+        #[allow(deprecated)]
+        if self.general.read_write_split == ReadWriteSplit::IncludePrimaryIfReplicaLag {
             warn!(
-                r#""pg_query_raw" parser engine requires a large thread stack, setting it to 32MiB for each Tokio worker"#
+                r#""read_write_split" = "include_primary_if_replica_lag" is deprecated, use "load_balancer.lsn_fallback" to choose what happens when no replica has reached the requested LSN"#
             );
         }
 
@@ -729,11 +877,56 @@ impl Config {
 mod tests {
     use super::*;
     use crate::{FlexibleType, ShardedMappingConfig, ShardedMappingList, ShardedMappingRange};
-    use crate::{PoolerMode, PreparedStatements, ServerAuth};
+    use crate::{PoolerMode, PreparedStatementsLevel, ServerAuth};
 
     use std::io::Write;
     use std::time::Duration;
     use tempfile::NamedTempFile;
+
+    /// `has_database` must answer for one name exactly what `user_databases`
+    /// expands to, or the pooler and the views that ask per name disagree.
+    #[test]
+    fn has_database_agrees_with_user_databases() {
+        let database = |name: &str| Database {
+            name: name.into(),
+            ..Default::default()
+        };
+        let config = Config {
+            databases: vec![database("alpha"), database("beta"), database("gamma")],
+            ..Default::default()
+        };
+
+        let single = User {
+            database: "beta".into(),
+            ..Default::default()
+        };
+        let listed = User {
+            database: "beta".into(),
+            databases: vec!["alpha".into(), "gamma".into()],
+            ..Default::default()
+        };
+        let every = User {
+            database: "beta".into(),
+            databases: vec!["alpha".into()],
+            all_databases: true,
+            ..Default::default()
+        };
+
+        for user in [&single, &listed, &every] {
+            let expanded = config.user_databases(user);
+            for name in ["alpha", "beta", "gamma"] {
+                assert_eq!(
+                    user.has_database(name),
+                    expanded.iter().any(|database| database == name),
+                    "{} on {}",
+                    user.database,
+                    name
+                );
+            }
+        }
+
+        assert!(!single.has_database("missing"));
+    }
 
     #[test]
     fn test_basic() {
@@ -845,42 +1038,118 @@ database_name = "postgres"
     }
 
     #[test]
+    fn test_per_database_tls_config_parses() {
+        let source = r#"
+[general]
+tls_verify = "verify_full"
+tls_server_ca_certificate = "/certs/primary-ca.pem"
+tls_server_certificate = "/certs/primary-client.pem"
+tls_server_private_key = "/certs/primary-client.key"
+
+[[databases]]
+name = "production"
+host = "primary.internal"
+
+[[databases]]
+name = "production"
+host = "replica.internal"
+role = "replica"
+tls_verify = "verify_ca"
+tls_server_ca_certificate = "/certs/replica-ca.pem"
+tls_server_certificate = "/certs/replica-client.pem"
+tls_server_private_key = "/certs/replica-client.key"
+"#;
+
+        let config: Config = toml::from_str(source).unwrap();
+
+        let primary = &config.databases[0].tls;
+        assert!(primary.tls_verify.is_none());
+        assert!(primary.tls_server_ca_certificate.is_none());
+        assert!(primary.tls_server_certificate.is_none());
+        assert!(primary.tls_server_private_key.is_none());
+
+        let replica = &config.databases[1].tls;
+        assert_eq!(replica.tls_verify, Some(TlsVerifyMode::VerifyCa));
+        assert_eq!(
+            replica.tls_server_ca_certificate.as_deref(),
+            Some(std::path::Path::new("/certs/replica-ca.pem"))
+        );
+        assert_eq!(
+            replica.tls_server_certificate.as_deref(),
+            Some(std::path::Path::new("/certs/replica-client.pem"))
+        );
+        assert_eq!(
+            replica.tls_server_private_key.as_deref(),
+            Some(std::path::Path::new("/certs/replica-client.key"))
+        );
+    }
+
+    #[test]
+    fn test_per_database_client_cert_requires_key() {
+        let mut config = ConfigAndUsers::default();
+        config.config.databases.push(Database {
+            name: "production".into(),
+            host: "replica.internal".into(),
+            tls: crate::ServerTls {
+                tls_server_certificate: Some("/certs/replica-client.pem".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let err = config.check().unwrap_err().to_string();
+        assert!(err.contains("production"));
+        assert!(err.contains("tls_server_private_key"));
+
+        // Key without a certificate is rejected the same way.
+        config.config.databases[0].tls.tls_server_certificate = None;
+        config.config.databases[0].tls.tls_server_private_key =
+            Some("/certs/replica-client.key".into());
+        assert!(config.check().is_err());
+
+        // The complete pair passes.
+        config.config.databases[0].tls.tls_server_certificate =
+            Some("/certs/replica-client.pem".into());
+        config.check().unwrap();
+    }
+
+    #[test]
     fn test_prepared_statements_disabled_in_session_mode() {
         let mut config = ConfigAndUsers::default();
 
         // Test transaction mode (default) - prepared statements should be enabled
         config.config.general.pooler_mode = PoolerMode::Transaction;
-        config.config.general.prepared_statements = PreparedStatements::Extended;
+        config.config.general.prepared_statements = PreparedStatementsLevel::Extended;
         assert_eq!(
             config.prepared_statements(),
-            PreparedStatements::Extended,
+            PreparedStatementsLevel::Extended,
             "Prepared statements should be enabled in transaction mode"
         );
 
         // Test session mode - prepared statements should be disabled
         config.config.general.pooler_mode = PoolerMode::Session;
-        config.config.general.prepared_statements = PreparedStatements::Extended;
+        config.config.general.prepared_statements = PreparedStatementsLevel::Extended;
         assert_eq!(
             config.prepared_statements(),
-            PreparedStatements::Disabled,
+            PreparedStatementsLevel::Disabled,
             "Prepared statements should be disabled in session mode"
         );
 
         // Test session mode with full prepared statements - should still be disabled
         config.config.general.pooler_mode = PoolerMode::Session;
-        config.config.general.prepared_statements = PreparedStatements::Full;
+        config.config.general.prepared_statements = PreparedStatementsLevel::Full;
         assert_eq!(
             config.prepared_statements(),
-            PreparedStatements::Disabled,
+            PreparedStatementsLevel::Disabled,
             "Prepared statements should be disabled in session mode even when set to Full"
         );
 
         // Test transaction mode with disabled prepared statements - should remain disabled
         config.config.general.pooler_mode = PoolerMode::Transaction;
-        config.config.general.prepared_statements = PreparedStatements::Disabled;
+        config.config.general.prepared_statements = PreparedStatementsLevel::Disabled;
         assert_eq!(
             config.prepared_statements(),
-            PreparedStatements::Disabled,
+            PreparedStatementsLevel::Disabled,
             "Prepared statements should remain disabled when explicitly set to Disabled in transaction mode"
         );
     }
@@ -1557,6 +1826,42 @@ shard = 0
     }
 
     #[test]
+    fn test_gcp_iam_rejects_passthrough_auth() {
+        let mut config = ConfigAndUsers::default();
+        config.config.general.passthrough_auth = PassthroughAuth::EnabledPlain;
+        config.config.general.tls_verify = TlsVerifyMode::VerifyFull;
+        config.users.users.push(crate::User {
+            name: "alice".into(),
+            database: "db".into(),
+            password: Some("secret".into()),
+            server_auth: ServerAuth::GcpIam,
+            ..Default::default()
+        });
+
+        let err = config.check().unwrap_err().to_string();
+        assert!(err.contains("passthrough_auth"));
+        assert!(err.contains("gcp_iam"));
+    }
+
+    #[test]
+    fn test_gcp_iam_rejects_tls_verify_disabled() {
+        let mut config = ConfigAndUsers::default();
+        config.config.general.tls_verify = TlsVerifyMode::Disabled;
+        config.config.general.passthrough_auth = PassthroughAuth::Disabled;
+        config.users.users.push(crate::User {
+            name: "alice".into(),
+            database: "db".into(),
+            password: Some("secret".into()),
+            server_auth: ServerAuth::GcpIam,
+            ..Default::default()
+        });
+
+        let err = config.check().unwrap_err().to_string();
+        assert!(err.contains("tls_verify"));
+        assert!(err.contains("gcp_iam"));
+    }
+
+    #[test]
     fn test_sharded_table_inline_mapping() {
         let source = r#"
 [[sharded_tables]]
@@ -1716,6 +2021,102 @@ column = "legacy_id"
         );
 
         assert_eq!(config.sharded_tables[4].mapping, None);
+    }
+
+    #[test]
+    fn config_toml_ignores_unknown_fields() {
+        let source = r#"
+unknown_top_level = 1
+
+[general]
+port = 6433
+unknown_general = true
+
+[unknown_section]
+key = 1
+
+[[databases]]
+name = "prod"
+host = "127.0.0.1"
+tls_verify = "disabled"
+pool_size_primary = 5
+unknown_database = "x"
+"#;
+        let config: Config = toml::from_str(source).unwrap();
+        assert_eq!(config.general.port, 6433);
+        assert_eq!(config.databases[0].name, "prod");
+        assert_eq!(
+            config.databases[0].tls.tls_verify,
+            Some(TlsVerifyMode::Disabled)
+        );
+        assert_eq!(config.databases[0].role_config.pool_size_primary, Some(5));
+
+        let strict = parse_toml::<Config>(source).unwrap();
+        assert_eq!(strict.value, config);
+        let mut unknown_fields = strict.unknown_fields;
+        unknown_fields.sort();
+        assert_eq!(
+            unknown_fields,
+            [
+                "databases.0.unknown_database",
+                "general.unknown_general",
+                "unknown_section",
+                "unknown_top_level",
+            ]
+        );
+
+        let source = r#"
+[[users]]
+name = "alice"
+database = "prod"
+pool_size_primary = 5
+unknown_user = 1
+"#;
+        let users: Users = toml::from_str(source).unwrap();
+        assert_eq!(users.users[0].name, "alice");
+        assert_eq!(users.users[0].role_config.pool_size_primary, Some(5));
+
+        let strict = parse_toml::<Users>(source).unwrap();
+        assert_eq!(strict.value, users);
+        assert_eq!(strict.unknown_fields, ["users.0.unknown_user"]);
+    }
+
+    #[test]
+    fn config_and_users_json_ignores_unknown_fields() {
+        let source = r#"{
+            "unknown_top_level": 1,
+            "config_path": "pgdog.toml",
+            "users_path": "users.toml",
+            "config": {
+                "unknown_config": 1,
+                "unknown_section": { "key": 1 },
+                "general": { "port": 6433, "unknown_general": true },
+                "databases": [{
+                    "name": "prod",
+                    "host": "127.0.0.1",
+                    "tls_verify": "disabled",
+                    "unknown_database": "x"
+                }]
+            },
+            "users": {
+                "unknown_users": 1,
+                "users": [{
+                    "name": "alice",
+                    "database": "prod",
+                    "pool_size_primary": 5,
+                    "unknown_user": 1
+                }]
+            }
+        }"#;
+        let config: ConfigAndUsers = serde_json::from_str(source).unwrap();
+        assert_eq!(config.config.general.port, 6433);
+        assert_eq!(config.config.databases[0].name, "prod");
+        assert_eq!(
+            config.config.databases[0].tls.tls_verify,
+            Some(TlsVerifyMode::Disabled)
+        );
+        assert_eq!(config.users.users[0].name, "alice");
+        assert_eq!(config.users.users[0].role_config.pool_size_primary, Some(5));
     }
 }
 

@@ -5,7 +5,7 @@
 //! hostname cache hits so callers resolve DNS on every request. IP literals are
 //! returned directly and are not stored in the cache.
 
-use hickory_resolver::{Resolver, name_server::TokioConnectionProvider};
+use hickory_resolver::{TokioResolver, config::LookupIpStrategy};
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ static DNS_CACHE: Lazy<Arc<DnsCache>> = Lazy::new(|| Arc::new(DnsCache::new()));
 
 /// Cached DNS lookup result with the time it was stored.
 #[derive(Debug, Clone, Copy)]
-pub struct CacheEntry {
+pub(crate) struct CacheEntry {
     time: Instant,
     ip: IpAddr,
 }
@@ -36,8 +36,8 @@ impl Deref for CacheEntry {
 }
 
 /// Shared hostname-to-IP cache backed by the system DNS resolver.
-pub struct DnsCache {
-    resolver: Arc<Resolver<TokioConnectionProvider>>,
+pub(crate) struct DnsCache {
+    resolver: Arc<TokioResolver>,
     cache: Arc<RwLock<HashMap<String, CacheEntry>>>,
 }
 
@@ -49,16 +49,16 @@ impl Default for DnsCache {
 
 impl DnsCache {
     /// Retrieve the global DNS cache instance.
-    pub fn global() -> Arc<DnsCache> {
+    pub(crate) fn global() -> Arc<DnsCache> {
         DNS_CACHE.clone()
     }
 
     /// Create a new DNS cache instance.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // Initialize the Resolver with system config (e.g., /etc/resolv.conf on Unix)
-        let resolver = Resolver::builder(TokioConnectionProvider::default())
-            .unwrap()
-            .build();
+        let mut builder = TokioResolver::builder_tokio().unwrap();
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4thenIpv6;
+        let resolver = builder.build().unwrap();
 
         DnsCache {
             resolver: Arc::new(resolver),
@@ -67,7 +67,7 @@ impl DnsCache {
     }
 
     /// Resolve hostname to socket address string.
-    pub async fn resolve(&self, hostname: &str) -> Result<IpAddr, Error> {
+    pub(crate) async fn resolve(&self, hostname: &str) -> Result<IpAddr, Error> {
         if let Some(ip) = self.get_cached_ip(hostname) {
             return Ok(ip);
         }
@@ -120,7 +120,7 @@ impl DnsCache {
         let ip = response
             .iter()
             .next()
-            .ok_or(Error::DnsResolutionFailed(hostname.to_string()))?;
+            .ok_or_else(|| Error::DnsResolutionFailed(hostname.to_string()))?;
 
         self.cache_ip(hostname, ip);
 
@@ -141,12 +141,12 @@ impl DnsCache {
 
 #[cfg(test)]
 impl DnsCache {
-    pub fn clear_cache_for_testing(&self) {
+    pub(crate) fn clear_cache_for_testing(&self) {
         let mut cache = self.cache.write();
         cache.clear();
     }
 
-    pub fn cached_ip_for_testing(&self, hostname: &str) -> Option<IpAddr> {
+    pub(crate) fn cached_ip_for_testing(&self, hostname: &str) -> Option<IpAddr> {
         self.get_cached_ip(hostname)
     }
 }

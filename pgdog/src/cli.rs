@@ -1,42 +1,42 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use std::fs::read_to_string;
-use thiserror::Error;
-use tokio::{select, signal::ctrl_c};
-use tracing::{info, warn};
+use tracing::info;
 
-use crate::api::Task;
+use crate::api::abort_resharding::AbortReshardingTask;
 use crate::api::resharding::ReshardTask;
-use crate::api::run_task;
 use crate::api::schema_sync::{SchemaSyncPhase, SchemaSyncTask};
-use crate::api::tasks_storage;
+use crate::api::task::TaskError;
+use crate::api::{ReshardingError, run_task};
 use crate::backend::databases::databases;
-use crate::backend::replication::orchestrator::Orchestrator;
+use crate::backend::replication::logical::Error::ReplicationAborted;
+use crate::backend::replication::logical::run::RunMode;
+use crate::backend::replication::resharding_state::ReshardingState;
 use crate::backend::schema::sync::config::ShardConfig;
-use crate::config::{Config, Users};
+use crate::frontend::comms::comms;
 use crate::frontend::router::cli::RouterCli;
+use pgdog_stats::{CommandKind, Databases};
 
 /// PgDog is a PostgreSQL pooler, proxy, load balancer and query router.
 #[derive(Parser, Debug)]
 #[command(name = "", version = concat!("PgDog v", env!("GIT_HASH")))]
-pub struct Cli {
+pub(crate) struct Cli {
     /// Path to the configuration file. Default: "pgdog.toml"
     #[arg(short, long, default_value = "pgdog.toml")]
-    pub config: PathBuf,
+    pub(crate) config: PathBuf,
     /// Path to the users.toml file. Default: "users.toml"
     #[arg(short, long, default_value = "users.toml")]
-    pub users: PathBuf,
+    pub(crate) users: PathBuf,
     /// Connection URL.
     #[arg(short, long)]
-    pub database_url: Option<Vec<String>>,
+    pub(crate) database_url: Option<Vec<String>>,
     /// Subcommand.
     #[command(subcommand)]
-    pub command: Option<Commands>,
+    pub(crate) command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
-pub enum Commands {
+pub(crate) enum Commands {
     /// Start PgDog.
     Run {
         /// Size of the connection pool.
@@ -92,11 +92,17 @@ pub enum Commands {
         #[arg(long)]
         to_database: String,
 
-        /// Replicate or copy data over.
+        /// Only replicate; skip the initial data copy.
         #[arg(long, default_value = "false")]
         replicate_only: bool,
 
-        /// Replicate or copy data over.
+        /// Copy only the publication's tables: schema sync creates just those
+        /// tables, referenced tables must already exist on the destination,
+        /// and replication runs until stopped, without cutover.
+        #[arg(long)]
+        tables_only: bool,
+
+        /// Only copy data and synchronize tables; skip replication and cutover.
         #[arg(long, default_value = "false")]
         sync_only: bool,
 
@@ -104,9 +110,30 @@ pub enum Commands {
         #[arg(long)]
         replication_slot: Option<String>,
 
-        /// Don't perform pre-data schema sync.
+        /// Don't perform pre-data or post-data schema sync.
         #[arg(long)]
         skip_schema_sync: bool,
+
+        /// Drop the replication slots that the run created, and all its origins,
+        /// when the run stops before it ends. Slots that existed before the run
+        /// stay. With `false`, the run keeps them and can be aborted later.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        cleanup_on_cancel: bool,
+
+        /// Abort the unfinished resharding from source to destination: drop
+        /// every slot with its slot name, also slots that existed before the
+        /// run, all its origins and its state.
+        #[arg(
+            long,
+            conflicts_with_all = ["cleanup_on_cancel", "replicate_only", "tables_only", "sync_only", "skip_schema_sync"]
+        )]
+        abort: bool,
+
+        /// Resume the paused or crashed resharding from source to destination.
+        /// The other options must match the stored run. Without
+        /// `--replication-slot`, the stored slot is used.
+        #[arg(long, conflicts_with_all = ["cleanup_on_cancel", "abort"])]
+        resume: bool,
     },
 
     /// Copy schema from source to destination cluster.
@@ -126,17 +153,27 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
 
-        /// Ignore errors.
+        /// Ignore errors for any phase. Post-data ignores errors by default.
         #[arg(long)]
         ignore_errors: bool,
 
-        /// Data sync has been complete.
-        #[arg(long)]
+        #[arg(
+            long,
+            value_enum,
+            help = "Schema sync phase to run.",
+            default_value_t = SchemaSyncPhase::Pre,
+            conflicts_with_all = ["data_sync_complete", "cutover", "validation"]
+        )]
+        phase: SchemaSyncPhase,
+
+        #[arg(long, hide = true, conflicts_with_all = ["cutover", "validation"])]
         data_sync_complete: bool,
 
-        /// Execute cutover statements.
-        #[arg(long)]
+        #[arg(long, hide = true, conflicts_with = "validation")]
         cutover: bool,
+
+        #[arg(long, hide = true)]
+        validation: bool,
     },
 
     /// For testing purposes only.
@@ -176,8 +213,8 @@ pub enum Commands {
 
 /// Generate and print a SCRAM-SHA-256 hash from a plaintext password.
 #[allow(clippy::print_stdout)]
-pub fn hash_password(password: &str) {
-    use rand::Rng;
+pub(crate) fn hash_password(password: &str) {
+    use rand::RngExt;
 
     let salt: [u8; 16] = rand::rng().random();
     let iterations = std::num::NonZeroU32::new(4096).unwrap();
@@ -187,85 +224,10 @@ pub fn hash_password(password: &str) {
     );
 }
 
-#[derive(Debug, Error)]
-pub enum ConfigCheckError {
-    #[error("need at least one of --config or --users")]
-    MissingInput,
-
-    #[error("I/O error on `{0}`: {1}")]
-    Io(PathBuf, #[source] std::io::Error),
-
-    #[error("TOML parse error in `{0}`: {1}")]
-    Parse(PathBuf, #[source] toml::de::Error),
-
-    #[error("{0:#?}")]
-    Multiple(Vec<ConfigCheckError>),
-}
-
-/// Confirm that the configuration and users files are valid.
-pub fn config_check(
-    config_path: Option<PathBuf>,
-    users_path: Option<PathBuf>,
-) -> Result<(), ConfigCheckError> {
-    if config_path.is_none() && users_path.is_none() {
-        return Err(ConfigCheckError::MissingInput);
-    }
-
-    let mut errors: Vec<ConfigCheckError> = Vec::new();
-
-    if let Some(path) = config_path {
-        match read_to_string(&path) {
-            Ok(s) => {
-                if let Err(e) = toml::from_str::<Config>(&s) {
-                    errors.push(ConfigCheckError::Parse(path.clone(), e));
-                }
-            }
-            Err(e) => errors.push(ConfigCheckError::Io(path.clone(), e)),
-        }
-    }
-
-    if let Some(path) = users_path {
-        match read_to_string(&path) {
-            Ok(s) => {
-                if let Err(e) = toml::from_str::<Users>(&s) {
-                    errors.push(ConfigCheckError::Parse(path.clone(), e));
-                }
-            }
-            Err(e) => errors.push(ConfigCheckError::Io(path.clone(), e)),
-        }
-    }
-
-    match errors.len() {
-        0 => Ok(()),
-        1 => Err(errors.into_iter().next().unwrap()),
-        _ => Err(ConfigCheckError::Multiple(errors)),
-    }
-}
-
-/// Run an api task to completion in the foreground, cancelling it on Ctrl-C so
-/// it can wind down (e.g. stop replication) instead of the process being
-/// hard-killed. Returns the task output, or its error/cancellation outcome.
-async fn run_to_completion<T: Task>(task: T) -> Result<T::Output, Box<dyn std::error::Error>>
-where
-    T::Error: std::error::Error + 'static,
-{
-    let mut waiter = run_task(task);
-    let id = waiter.id();
-
-    loop {
-        select! {
-            result = &mut waiter => return Ok(result?),
-            signal = ctrl_c() => {
-                signal?;
-                warn!("interrupt received, cancelling task {id}");
-                tasks_storage().cancel_task(id);
-            }
-        }
-    }
-}
-
 /// FOR TESTING PURPOSES ONLY.
-pub async fn replicate_and_cutover(commands: Commands) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) async fn replicate_and_cutover(
+    commands: Commands,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Commands::ReplicateAndCutover {
         from_database,
         to_database,
@@ -273,16 +235,16 @@ pub async fn replicate_and_cutover(commands: Commands) -> Result<(), Box<dyn std
         replication_slot,
     } = commands
     {
-        let orchestrator = Orchestrator::new(
-            &from_database,
-            &to_database,
-            &publication,
-            replication_slot.clone(),
-        )?;
+        let state = ReshardingState::builder()
+            .source(&from_database)
+            .destination(&to_database)
+            .publication(&publication)
+            .maybe_replication_slot(replication_slot.clone())
+            .build()?;
 
-        run_to_completion(
+        run_task(
             ReshardTask::builder()
-                .orchestrator(orchestrator)
+                .state(state)
                 .auto_cutover(true)
                 .build(),
         )
@@ -292,60 +254,114 @@ pub async fn replicate_and_cutover(commands: Commands) -> Result<(), Box<dyn std
     Ok(())
 }
 
-pub async fn data_sync(commands: Commands) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) async fn data_sync(commands: Commands) -> Result<(), Box<dyn std::error::Error>> {
     if let Commands::DataSync {
         from_database,
         to_database,
         publication,
         replicate_only,
+        tables_only,
         sync_only,
         replication_slot,
         skip_schema_sync,
+        cleanup_on_cancel,
+        abort,
+        resume,
     } = commands
     {
-        let orchestrator =
-            Orchestrator::new(&from_database, &to_database, &publication, replication_slot)?;
+        let mode = if resume {
+            RunMode::Resume
+        } else {
+            RunMode::Run { cleanup_on_cancel }
+        };
+        let mut state = ReshardingState::builder()
+            .source(&from_database)
+            .destination(&to_database)
+            .publication(&publication)
+            .maybe_replication_slot(replication_slot.clone())
+            .mode(mode)
+            .build()?;
 
-        run_to_completion(
+        if abort {
+            run_task(
+                Box::pin(AbortReshardingTask::checked(
+                    state,
+                    CommandKind::Reshard,
+                    replication_slot,
+                ))
+                .await?,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let resumed =
+            Box::pin(state.check_resume(CommandKind::Reshard, replication_slot.as_deref())).await?;
+        let result = run_task(
             ReshardTask::builder()
-                .orchestrator(orchestrator)
+                .state(state)
+                .tables_only(tables_only)
                 .skip_schema_sync(skip_schema_sync)
                 .replicate_only(replicate_only)
                 .sync_only(sync_only)
+                .maybe_resumed(resumed)
                 .build(),
         )
-        .await?;
+        .await;
+
+        if let Err(TaskError::Failed(ReshardingError::Replication(ReplicationAborted))) = result
+            && comms().offline()
+        {
+            // pgdog is shutting down, that's why the replication process is aborted.
+            // Consider this as a success replication and other errors as fail.
+            info!("replication stopped due to shutdown");
+        } else {
+            result?;
+        }
     }
 
     Ok(())
 }
 
-pub async fn schema_sync(commands: Commands) -> Result<(), Box<dyn std::error::Error>> {
+fn legacy_phase(
+    data_sync_complete: bool,
+    cutover: bool,
+    validation: bool,
+) -> Option<SchemaSyncPhase> {
+    if data_sync_complete {
+        Some(SchemaSyncPhase::Post)
+    } else if cutover {
+        Some(SchemaSyncPhase::Cutover)
+    } else if validation {
+        Some(SchemaSyncPhase::PostDataValidation)
+    } else {
+        None
+    }
+}
+
+pub(crate) async fn schema_sync(commands: Commands) -> Result<(), Box<dyn std::error::Error>> {
     if let Commands::SchemaSync {
         from_database,
         to_database,
         publication,
         dry_run,
         ignore_errors,
+        phase,
         data_sync_complete,
         cutover,
+        validation,
     } = commands
     {
-        let phase = if data_sync_complete {
-            SchemaSyncPhase::Post
-        } else if cutover {
-            SchemaSyncPhase::Cutover
-        } else {
-            SchemaSyncPhase::Pre
-        };
-
-        let orchestrator = Orchestrator::new(&from_database, &to_database, &publication, None)?;
-
-        run_to_completion(
+        let phase = legacy_phase(data_sync_complete, cutover, validation).unwrap_or(phase);
+        run_task(
             SchemaSyncTask::builder()
-                .orchestrator(orchestrator)
+                .databases(Databases {
+                    source: from_database,
+                    destination: to_database,
+                })
+                .publication(publication)
                 .phase(phase)
-                .ignore_errors(ignore_errors)
+                .ignore_errors(ignore_errors || phase == SchemaSyncPhase::Post)
                 .dry_run(dry_run)
                 .build(),
         )
@@ -357,7 +373,7 @@ pub async fn schema_sync(commands: Commands) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-pub async fn setup(database: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) async fn setup(database: &str) -> Result<(), Box<dyn std::error::Error>> {
     let databases = databases();
     let schema_owner = databases.schema_owner(database)?;
 
@@ -366,7 +382,7 @@ pub async fn setup(database: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub async fn route(commands: Commands) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) async fn route(commands: Commands) -> Result<(), Box<dyn std::error::Error>> {
     if let Commands::Route {
         user,
         database,
@@ -382,4 +398,161 @@ pub async fn route(commands: Commands) -> Result<(), Box<dyn std::error::Error>>
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    mod data_sync {
+        use crate::cli::*;
+
+        fn parse(args: &[&str]) -> Result<Commands, clap::Error> {
+            let mut argv = vec![
+                "pgdog",
+                "data-sync",
+                "--from-database",
+                "a",
+                "--to-database",
+                "b",
+            ];
+            argv.extend_from_slice(args);
+            Ok(Cli::try_parse_from(argv)?
+                .command
+                .expect("data-sync is a command"))
+        }
+
+        #[test]
+        fn test_tables_only() {
+            for (args, expected) in [
+                (vec!["--publication", "p"], false),
+                (vec!["--publication", "p", "--tables-only"], true),
+            ] {
+                let Commands::DataSync { tables_only, .. } = parse(&args).unwrap() else {
+                    panic!("not a data sync command");
+                };
+                assert_eq!(tables_only, expected, "{args:?}");
+            }
+        }
+
+        #[test]
+        fn test_cleanup_on_cancel_and_abort() {
+            for (args, cleanup, abort) in [
+                (vec!["--publication", "p"], true, false),
+                (
+                    vec!["--publication", "p", "--cleanup-on-cancel", "false"],
+                    false,
+                    false,
+                ),
+                (
+                    vec!["--publication", "p", "--cleanup-on-cancel=true"],
+                    true,
+                    false,
+                ),
+                (vec!["--publication", "p", "--abort"], true, true),
+            ] {
+                let Commands::DataSync {
+                    cleanup_on_cancel,
+                    abort: parsed_abort,
+                    ..
+                } = parse(&args).unwrap()
+                else {
+                    panic!("not a data sync command");
+                };
+                assert_eq!(cleanup_on_cancel, cleanup, "{args:?}");
+                assert_eq!(parsed_abort, abort, "{args:?}");
+            }
+
+            for args in [
+                vec![
+                    "--publication",
+                    "p",
+                    "--abort",
+                    "--cleanup-on-cancel",
+                    "false",
+                ],
+                vec!["--publication", "p", "--abort", "--replicate-only"],
+                vec!["--publication", "p", "--abort", "--tables-only"],
+            ] {
+                assert!(parse(&args).is_err(), "{args:?}");
+            }
+        }
+
+        #[test]
+        fn test_resume() {
+            let Commands::DataSync { resume, .. } =
+                parse(&["--publication", "p", "--replicate-only", "--resume"]).unwrap()
+            else {
+                panic!("not a data sync command");
+            };
+            assert!(resume);
+
+            for args in [
+                vec!["--publication", "p", "--resume", "--abort"],
+                vec![
+                    "--publication",
+                    "p",
+                    "--resume",
+                    "--cleanup-on-cancel",
+                    "false",
+                ],
+            ] {
+                assert!(parse(&args).is_err(), "{args:?}");
+            }
+        }
+    }
+
+    mod schema_sync {
+        use crate::cli::*;
+
+        fn parse(args: &[&str]) -> Result<SchemaSyncPhase, clap::Error> {
+            let mut argv = vec![
+                "pgdog",
+                "schema-sync",
+                "--from-database",
+                "a",
+                "--to-database",
+                "b",
+                "--publication",
+                "p",
+            ];
+            argv.extend_from_slice(args);
+
+            let Some(Commands::SchemaSync {
+                phase,
+                data_sync_complete,
+                cutover,
+                validation,
+                ..
+            }) = Cli::try_parse_from(argv)?.command
+            else {
+                panic!("not a schema sync command");
+            };
+
+            Ok(legacy_phase(data_sync_complete, cutover, validation).unwrap_or(phase))
+        }
+
+        #[test]
+        fn test_phase_flags() {
+            for (args, expected) in [
+                (vec![], Some(SchemaSyncPhase::Pre)),
+                (vec!["--phase", "post"], Some(SchemaSyncPhase::Post)),
+                (vec!["--phase", "cutover"], Some(SchemaSyncPhase::Cutover)),
+                (
+                    vec!["--phase", "post-data-validation"],
+                    Some(SchemaSyncPhase::PostDataValidation),
+                ),
+                (vec!["--data-sync-complete"], Some(SchemaSyncPhase::Post)),
+                (vec!["--cutover"], Some(SchemaSyncPhase::Cutover)),
+                (
+                    vec!["--validation"],
+                    Some(SchemaSyncPhase::PostDataValidation),
+                ),
+                (vec!["--phase", "bogus"], None),
+                (vec!["--phase", "post", "--cutover"], None),
+                (vec!["--cutover", "--validation"], None),
+                (vec!["--data-sync-complete", "--validation"], None),
+            ] {
+                assert_eq!(parse(&args).ok(), expected, "{args:?}");
+            }
+        }
+    }
 }

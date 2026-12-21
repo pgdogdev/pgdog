@@ -1,45 +1,46 @@
 //! Configuration.
 
 // Submodules
-pub mod convert;
-pub mod core;
-pub mod database;
-pub mod error;
-pub mod general;
-pub mod memory;
-pub mod networking;
-pub mod overrides;
-pub mod pooling;
-pub mod replication;
-pub mod rewrite;
-pub mod sharding;
-pub mod users;
+pub(crate) mod changed;
+pub(crate) mod convert;
+pub(crate) mod core;
+pub(crate) mod database;
+pub(crate) mod error;
+pub(crate) mod general;
+pub(crate) mod memory;
+pub(crate) mod networking;
+pub(crate) mod overrides;
+pub(crate) mod pooling;
+pub(crate) mod replication;
+pub(crate) mod rewrite;
+pub(crate) mod sharding;
+pub(crate) mod users;
 
-pub use core::{Config, ConfigAndUsers};
-pub use database::{Database, Role};
-pub use error::Error;
-pub use general::{General, LogFormat};
-pub use memory::*;
-pub use networking::{MultiTenant, Tcp, TlsVerifyMode};
-pub use overrides::Overrides;
+pub(crate) use core::{Config, ConfigAndUsers};
+pub(crate) use database::{Database, Role};
+pub(crate) use error::Error;
+pub(crate) use general::General;
+pub(crate) use memory::*;
+pub(crate) use networking::{MultiTenant, TlsVerifyMode};
+pub(crate) use overrides::Overrides;
+pub(crate) use pgdog_config::LoadBalancer as LoadBalancerConfig;
 use pgdog_config::LookupResult;
-use pgdog_config::ShardedTableConfig;
-pub use pgdog_config::auth::{AuthType, PassthroughAuth};
-pub use pgdog_config::{LoadBalancingStrategy, ReadWriteSplit, ReadWriteStrategy};
-pub use pooling::{ConnectionRecovery, PoolerMode, PreparedStatements};
-pub use rewrite::{Rewrite, RewriteMode};
+pub(crate) use pgdog_config::auth::AuthType;
+pub(crate) use pgdog_config::{
+    LabelFallback, LoadBalancingStrategy, LsnFallback, ReadWriteSplit, ReadWriteStrategy, ServerTls,
+};
+pub(crate) use pooling::{ConnectionRecovery, PoolerMode, PreparedStatementsLevel};
+pub(crate) use rewrite::RewriteMode;
 use std::path::Path;
-pub use users::{Admin, Plugin, ServerAuth, User, Users};
+#[cfg(test)]
+pub(crate) use users::Users;
+pub(crate) use users::{ServerAuth, User};
 
 // Re-export from sharding module
-pub use sharding::{
-    DataType, FlexibleType, Hasher, OmnishardedTables, ShardedMappingConfig,
-    ShardedMappingDeprecated, ShardedMappingKindDeprecated, ShardedMappingList,
-    ShardedMappingRange,
-};
+pub(crate) use sharding::{DataType, Hasher, ShardedMappingDeprecated};
 
 // Re-export from replication module
-pub use replication::{MirrorConfig, Mirroring, ReplicaLag, Replication};
+pub(crate) use replication::MirrorConfig;
 
 use parking_lot::Mutex;
 use std::env;
@@ -48,23 +49,33 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use once_cell::sync::Lazy;
 
-static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> =
-    Lazy::new(|| ArcSwap::from_pointee(ConfigAndUsers::default()));
+static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> = Lazy::new(|| {
+    #[cfg(not(test))]
+    let config = ConfigAndUsers::default();
+    #[cfg(test)]
+    let config = ConfigAndUsers::new_test();
+    ArcSwap::from_pointee(config)
+});
 
 static LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 /// Load configuration.
-pub fn config() -> Arc<ConfigAndUsers> {
-    CONFIG.load().clone()
+pub(crate) fn config() -> Arc<ConfigAndUsers> {
+    CONFIG.load_full()
+}
+
+/// Get the configuration quickly, but let go of this guard as quickly as possible.
+pub(crate) fn config_quick() -> arc_swap::Guard<Arc<ConfigAndUsers>> {
+    CONFIG.load()
 }
 
 /// Load the configuration file from disk.
-pub fn load(config: &Path, users: &Path) -> Result<ConfigAndUsers, Error> {
+pub(crate) fn load(config: &Path, users: &Path) -> Result<ConfigAndUsers, Error> {
     let config = ConfigAndUsers::load(config, users)?;
     set(config)
 }
 
-pub fn set(mut config: ConfigAndUsers) -> Result<ConfigAndUsers, Error> {
+pub(crate) fn set(mut config: ConfigAndUsers) -> Result<ConfigAndUsers, Error> {
     config.check()?;
     validate_lookup_queries(&config)?;
     for table in config.config.sharded_tables.iter_mut() {
@@ -73,6 +84,7 @@ pub fn set(mut config: ConfigAndUsers) -> Result<ConfigAndUsers, Error> {
         table.load_centroids()?;
     }
     CONFIG.store(Arc::new(config.clone()));
+    changed::notify(CONFIG.load_full());
     Ok(config)
 }
 
@@ -128,7 +140,6 @@ fn validate_lookup_queries(config: &ConfigAndUsers) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(feature = "new_parser")]
 fn validate_lookup_query(query: &str) -> Result<(), String> {
     use itertools::Itertools;
     use pg_raw_parse::{
@@ -162,40 +173,8 @@ fn validate_lookup_query(query: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(feature = "new_parser"))]
-fn validate_lookup_query(query: &str) -> Result<(), String> {
-    use std::collections::HashSet;
-
-    let ast =
-        pg_query::parse(query).map_err(|err| format!("\"lookup_query\" is invalid: {}", err))?;
-
-    if ast.protobuf.stmts.len() != 1 {
-        return Err("\"lookup_query\" must be a single statement".into());
-    }
-
-    // Best effort: `nodes()` covers the node types a lookup query
-    // realistically uses, but isn't guaranteed to visit every subtree.
-    // A parameter it misses fails loudly at runtime instead, when the
-    // lookup query runs with a single bound value.
-    let params = ast
-        .protobuf
-        .nodes()
-        .into_iter()
-        .filter_map(|(node, ..)| match node {
-            pg_query::NodeRef::ParamRef(param) => Some(param.number),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-
-    if params != HashSet::from([1]) {
-        return Err("\"lookup_query\" must reference exactly one parameter, \"$1\"".into());
-    }
-
-    Ok(())
-}
-
 /// Load configuration from a list of database URLs.
-pub fn from_urls(urls: &[String]) -> Result<ConfigAndUsers, Error> {
+pub(crate) fn from_urls(urls: &[String]) -> Result<ConfigAndUsers, Error> {
     let _lock = LOCK.lock();
     let config = (*config()).clone();
     let config = config.databases_from_urls(urls)?;
@@ -205,7 +184,7 @@ pub fn from_urls(urls: &[String]) -> Result<ConfigAndUsers, Error> {
 
 /// Extract all database URLs from the environment and
 /// create the config.
-pub fn from_env() -> Result<ConfigAndUsers, Error> {
+pub(crate) fn from_env() -> Result<ConfigAndUsers, Error> {
     let _lock = LOCK.lock();
 
     let mut urls = vec![];
@@ -239,7 +218,7 @@ pub fn from_env() -> Result<ConfigAndUsers, Error> {
 }
 
 /// Override some settings.
-pub fn overrides(overrides: Overrides) {
+pub(crate) fn overrides(overrides: Overrides) {
     let mut config = (*config()).clone();
     let Overrides {
         default_pool_size,
@@ -268,25 +247,20 @@ pub fn overrides(overrides: Overrides) {
 
 // Test helper functions
 #[cfg(test)]
-pub fn load_test() {
+pub(crate) fn load_test() {
     load_test_with_pooler_mode(PoolerMode::Transaction)
 }
 
 #[cfg(test)]
-pub fn load_test_with_pooler_mode(pooler_mode: PoolerMode) {
+pub(crate) fn load_test_with_pooler_mode(pooler_mode: PoolerMode) {
     load_test_with_user_and_pooler_mode("pgdog", pooler_mode, Role::default())
-}
-
-#[cfg(test)]
-pub fn load_test_with_user(user: &str) {
-    load_test_with_user_and_pooler_mode(user, PoolerMode::Transaction, Role::Primary)
 }
 
 #[cfg(test)]
 fn load_test_with_user_and_pooler_mode(user: &str, pooler_mode: PoolerMode, role: Role) {
     use crate::backend::databases::init;
 
-    let mut config = ConfigAndUsers::default();
+    let mut config = ConfigAndUsers::new_test();
     config.config.databases = vec![Database {
         name: "pgdog".into(),
         host: "127.0.0.1".into(),
@@ -308,10 +282,10 @@ fn load_test_with_user_and_pooler_mode(user: &str, pooler_mode: PoolerMode, role
 }
 
 #[cfg(test)]
-pub fn load_test_replicas() {
+pub(crate) fn load_test_replicas() {
     use crate::backend::databases::init;
 
-    let mut config = ConfigAndUsers::default();
+    let mut config = ConfigAndUsers::new_test();
     config.config.databases = vec![
         Database {
             name: "pgdog".into(),
@@ -342,21 +316,23 @@ pub fn load_test_replicas() {
 }
 
 #[cfg(test)]
-pub fn load_test_sharded() {
+pub(crate) fn load_test_sharded() {
     load_test_sharded_n(2);
 }
 
 /// Load 3-shard test configuration.
-pub fn load_test_sharded_3() {
+#[cfg(test)]
+pub(crate) fn load_test_sharded_3() {
     load_test_sharded_n(3);
 }
 
-fn load_test_sharded_n(num_shards: usize) {
-    use pgdog_config::{OmnishardedTables, ShardedSchema};
+#[cfg(test)]
+pub(crate) fn load_test_sharded_n(num_shards: usize) {
+    use pgdog_config::{OmnishardedTables, ShardedSchema, ShardedTableConfig};
 
     use crate::backend::databases::init;
 
-    let mut config = ConfigAndUsers::default();
+    let mut config = ConfigAndUsers::new_test();
     config.config.general.min_pool_size = 0;
     config.config.databases = (0..num_shards)
         .flat_map(|shard| {
@@ -577,5 +553,91 @@ hasher = "sha1"
         let config = config_with_query("SELECT parent FROM tenants WHERE x = $2");
         let err = validate_lookup_queries(&config).unwrap_err();
         assert!(err.to_string().contains("$1"));
+    }
+}
+
+#[cfg(test)]
+mod strict_parse_tests {
+    use pgdog_config::core::parse_toml;
+
+    use super::*;
+
+    const CONFIG: &str = r#"
+[general]
+port = 6433
+
+[[databases]]
+name = "prod"
+host = "127.0.0.1"
+tls_verify = "disabled"
+pool_size_primary = 5
+"#;
+
+    const USERS: &str = r#"
+[[users]]
+name = "alice"
+database = "prod"
+password = "secret"
+pool_size_primary = 5
+"#;
+
+    #[test]
+    fn known_flattened_fields_report_nothing() {
+        let usual: Config = toml::from_str(CONFIG).unwrap();
+        let strict = parse_toml::<Config>(CONFIG).unwrap();
+        assert_eq!(strict.value, usual);
+        assert_eq!(
+            strict.value.databases[0].tls.tls_verify,
+            Some(TlsVerifyMode::Disabled)
+        );
+        assert_eq!(
+            strict.value.databases[0].role_config.pool_size_primary,
+            Some(5)
+        );
+        assert!(strict.unknown_fields.is_empty());
+
+        let usual: Users = toml::from_str(USERS).unwrap();
+        let strict = parse_toml::<Users>(USERS).unwrap();
+        assert_eq!(strict.value, usual);
+        assert_eq!(strict.value.users[0].role_config.pool_size_primary, Some(5));
+        assert!(strict.unknown_fields.is_empty());
+    }
+
+    #[test]
+    fn unknown_config_fields_are_reported() {
+        let cases = [
+            (
+                "unknown_top_level",
+                format!("unknown_top_level = 1\n{CONFIG}"),
+            ),
+            (
+                "unknown_section",
+                format!("{CONFIG}\n[unknown_section]\nkey = 1\n"),
+            ),
+            (
+                "general.unknown_general",
+                CONFIG.replace("port = 6433", "port = 6433\nunknown_general = 1"),
+            ),
+            (
+                "databases.0.unknown_database",
+                format!("{CONFIG}unknown_database = 1\n"),
+            ),
+        ];
+
+        for (path, config) in cases {
+            let usual: Config = toml::from_str(&config).unwrap();
+            let strict = parse_toml::<Config>(&config).unwrap();
+            assert_eq!(strict.value, usual, "{path}");
+            assert_eq!(strict.unknown_fields, [path]);
+        }
+    }
+
+    #[test]
+    fn unknown_users_fields_are_reported() {
+        let users = format!("{USERS}unknown_user = 1\n");
+        let usual: Users = toml::from_str(&users).unwrap();
+        let strict = parse_toml::<Users>(&users).unwrap();
+        assert_eq!(strict.value, usual);
+        assert_eq!(strict.unknown_fields, ["users.0.unknown_user"]);
     }
 }

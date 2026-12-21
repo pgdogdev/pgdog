@@ -65,6 +65,20 @@ mod test {
     use super::*;
 
     #[test]
+    fn test_timestamptz_infinity_roundtrip() {
+        for text in [b"infinity".as_slice(), b"-infinity".as_slice()] {
+            let timestamp = TimestampTz::decode(text, Format::Text)
+                .expect("valid PostgreSQL timestamp with time zone");
+            assert_eq!(timestamp.encode(Format::Text).expect("text encoding"), text);
+            let binary = timestamp.encode(Format::Binary).expect("binary encoding");
+            let decoded = TimestampTz::decode(&binary, Format::Binary).expect("binary decoding");
+            assert_eq!(timestamp, decoded);
+            assert_eq!(timestamp.cmp(&decoded), std::cmp::Ordering::Equal);
+            assert_eq!(decoded.encode(Format::Text).expect("text encoding"), text);
+        }
+    }
+
+    #[test]
     fn test_timestamptz() {
         let ts = "2025-03-05 14:55:02.436109-08".as_bytes();
         let ts = TimestampTz::decode(ts, Format::Text).unwrap();
@@ -106,8 +120,20 @@ mod test {
         let encoded = ts.encode(Format::Text).unwrap();
         assert_eq!(
             std::str::from_utf8(&encoded).unwrap(),
-            "2024-01-15 12:30:45.000000+00"
+            "2024-01-15 12:30:45+00"
         );
+    }
+
+    #[test]
+    fn test_timestamptz_without_fraction_roundtrip() {
+        for text in ["2024-06-15 10:30:00+05", "2024-06-15 10:30:00-08"] {
+            let ts = TimestampTz::decode(text.as_bytes(), Format::Text).expect("valid timestamptz");
+            assert_eq!(ts.micros, 0, "{text}");
+            assert_eq!(
+                ts.encode(Format::Text).expect("text encoding"),
+                text.as_bytes()
+            );
+        }
     }
 
     #[test]
@@ -121,7 +147,7 @@ mod test {
         let encoded = datum.encode(Format::Text).unwrap();
         assert_eq!(
             std::str::from_utf8(&encoded).unwrap(),
-            "2024-06-15 10:30:00.000000+05"
+            "2024-06-15 10:30:00+05"
         );
     }
 

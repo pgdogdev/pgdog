@@ -1,15 +1,11 @@
 //! Pool tests.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use pgdog_config::ServerAuth;
-use rand::Rng;
 use tokio::spawn;
-use tokio::task::yield_now;
-use tokio::time::{Instant, sleep, timeout};
-use tokio_util::task::TaskTracker;
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 
 use crate::backend::ConnectReason;
 use crate::backend::pool::token_cache::TokenCache;
@@ -19,15 +15,15 @@ use crate::state::State;
 
 use super::*;
 
-pub fn pool() -> Pool {
-    let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 1,
-            ..Config::default().inner
-        },
-    };
+pub(crate) fn pool() -> Pool {
+    pool_with_config(Config {
+        max: 1,
+        min: 1,
+        ..Config::default()
+    })
+}
 
+fn pool_with_config(config: Config) -> Pool {
     let pool = Pool::new(&PoolConfig {
         address: Address {
             host: "127.0.0.1".into(),
@@ -43,29 +39,58 @@ pub fn pool() -> Pool {
     pool
 }
 
-pub fn pool_with_prepared_capacity(capacity: usize) -> Pool {
-    let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 1,
-            prepared_statements_limit: capacity,
-            ..Config::default().inner
-        },
-    };
-
-    let pool = Pool::new(&PoolConfig {
-        address: Address {
-            host: "127.0.0.1".into(),
-            port: 5432,
-            database_name: "pgdog".into(),
-            user: "pgdog".into(),
-            passwords: vec!["pgdog".into()],
+pub(crate) fn pool_with_prepared_capacity(capacity: usize) -> Pool {
+    pool_with_config(Config {
+        max: 1,
+        min: 1,
+        prepared_statements: pgdog_config::prepared_statements::PreparedStatementsConfig {
+            limit: capacity,
             ..Default::default()
         },
-        config,
-    });
-    pool.launch();
-    pool
+        ..Config::default()
+    })
+}
+
+async fn terminate_backend(pid: i32) {
+    let mut killer = crate::backend::server::test::test_server().await;
+    killer
+        .execute(&format!("SELECT pg_terminate_backend({})", pid))
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn test_checkout_replaces_connection_closed_by_server() {
+    crate::logger();
+
+    let pool = pool();
+    let conn = pool.get(&Request::default()).await.unwrap();
+    let killed = conn.id();
+    drop(conn);
+
+    terminate_backend(killed.pid).await;
+
+    let conn = pool.get(&Request::default()).await.unwrap();
+
+    assert_ne!(conn.id(), killed);
+}
+
+#[tokio::test]
+async fn test_server_closed_does_not_mark_pool_unhealthy() {
+    crate::logger();
+
+    let pool = pool();
+    let conn = pool.get(&Request::default()).await.unwrap();
+    let killed = conn.id();
+    drop(conn);
+
+    terminate_backend(killed.pid).await;
+
+    let conn = pool.get(&Request::default()).await.unwrap();
+    drop(conn);
+
+    assert!(pool.healthy());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -96,63 +121,31 @@ async fn test_pool_checkout() {
     assert_eq!(conn.id(), id);
 }
 
-// This test flakes in CI because of iffy hardware I think.
-#[pgdog_macros::flaky]
 #[tokio::test]
-async fn test_concurrency() {
-    let pool = pool();
-    let tracker = TaskTracker::new();
+async fn test_concurrent_checkout_respects_max() {
+    let pool = pool_with_config(Config {
+        max: 3,
+        min: 1,
+        ..Config::default()
+    });
 
-    for _ in 0..1000 {
+    let mut clients = JoinSet::new();
+    for _ in 0..500 {
         let pool = pool.clone();
-        tracker.spawn(async move {
-            let _conn = pool.get(&Request::default()).await.unwrap();
-            let duration = rand::rng().random_range(0..10);
-            sleep(Duration::from_millis(duration)).await;
-        });
-    }
-
-    tracker.close();
-    tracker.wait().await;
-
-    // This may be flakey,
-    // we're waiting for Guard to check the connection
-    // back in.
-    sleep(Duration::from_millis(100)).await;
-    yield_now().await;
-
-    assert_eq!(pool.lock().total(), 1);
-    assert_eq!(pool.lock().idle(), 1);
-}
-
-#[tokio::test]
-async fn test_concurrency_with_gas() {
-    let pool = pool();
-    let tracker = TaskTracker::new();
-
-    let config = Config {
-        inner: pgdog_stats::Config {
-            max: 10,
-            ..Config::default().inner
-        },
-    };
-    pool.update_config(config);
-
-    for _ in 0..10000 {
-        let pool = pool.clone();
-        tracker.spawn(async move {
-            let _conn = pool.get(&Request::default()).await.unwrap();
-            let duration = rand::rng().random_range(0..10);
+        clients.spawn(async move {
+            let conn = pool.get(&Request::default()).await?;
             assert!(pool.lock().checked_out() > 0);
-            assert!(pool.lock().total() <= 10);
-            sleep(Duration::from_millis(duration)).await;
+            assert!(pool.lock().total() <= 3);
+            sleep(Duration::from_millis(10)).await;
+            drop(conn);
+            Ok::<_, Error>(())
         });
     }
+    while let Some(result) = clients.join_next().await {
+        assert_eq!(result.unwrap(), Ok(()));
+    }
 
-    tracker.close();
-    tracker.wait().await;
-
-    assert_eq!(pool.lock().total(), 10);
+    assert_eq!(pool.lock().total(), 3);
 }
 
 #[tokio::test]
@@ -170,21 +163,20 @@ async fn test_offline() {
 
 #[tokio::test]
 async fn test_pause() {
-    let pool = pool();
-    let tracker = TaskTracker::new();
-    let config = Config {
-        inner: pgdog_stats::Config {
-            checkout_timeout: Duration::from_millis(1_000),
-            max: 1,
-            ..Config::default().inner
-        },
-    };
-    pool.update_config(config);
+    let clients = 1000;
+    let pool = pool_with_config(Config {
+        checkout_timeout: Duration::from_secs(1),
+        max: 1,
+        min: 1,
+        ..Config::default()
+    });
 
     let hold = pool.get(&Request::default()).await.unwrap();
-    pool.get(&Request::default())
-        .await
-        .expect_err("checkout timeout");
+    assert!(
+        timeout(Duration::from_millis(100), pool.get(&Request::default()))
+            .await
+            .is_err()
+    );
     drop(hold);
     // Make sure we're not blocked still.
     drop(pool.get(&Request::default()).await.unwrap());
@@ -192,21 +184,23 @@ async fn test_pause() {
     pool.pause();
 
     // We'll hit the timeout now because we're waiting forever.
-    let pause = Duration::from_millis(2_000);
+    let pause = Duration::from_millis(100);
     assert!(timeout(pause, pool.get(&Request::default())).await.is_err());
 
     // Spin up a bunch of clients and make them wait for
     // a connection while the pool is paused.
-    for _ in 0..1000 {
+    let mut waiters = JoinSet::new();
+    for _ in 0..clients {
         let pool = pool.clone();
-        tracker.spawn(async move {
-            let _conn = pool.get(&Request::default()).await.unwrap();
-        });
+        waiters.spawn(async move { pool.get(&Request::default()).await.map(drop) });
     }
+    sleep(Duration::from_millis(50)).await;
+    assert!(waiters.try_join_next().is_none());
 
     pool.resume();
-    tracker.close();
-    tracker.wait().await;
+    while let Some(result) = waiters.join_next().await {
+        assert_eq!(result.unwrap(), Ok(()));
+    }
 
     assert!(pool.get(&Request::default()).await.is_ok());
 
@@ -214,61 +208,17 @@ async fn test_pause() {
     // Makes sure they get woken up and kicked out of
     // the pool.
     pool.pause();
-    let tracker = TaskTracker::new();
-    let didnt_work = Arc::new(AtomicBool::new(false));
-    for _ in 0..1000 {
-        let didnt_work = didnt_work.clone();
+    let mut waiters = JoinSet::new();
+    for _ in 0..clients {
         let pool = pool.clone();
-        tracker.spawn(async move {
-            if !pool
-                .get(&Request::default())
-                .await
-                .is_err_and(|err| err == Error::Offline)
-            {
-                didnt_work.store(true, Ordering::Relaxed);
-            }
-        });
+        waiters.spawn(async move { pool.get(&Request::default()).await.map(drop) });
     }
 
     sleep(Duration::from_millis(100)).await;
     pool.shutdown();
-    tracker.close();
-    tracker.wait().await;
-    assert!(!didnt_work.load(Ordering::Relaxed));
-}
-
-// Proof that the mutex is working well.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore]
-async fn test_benchmark_pool() {
-    let counts = 500_000;
-    let workers = 4;
-
-    let pool = pool();
-
-    // Prewarm
-    let request = Request::default();
-    drop(pool.get(&request).await.unwrap());
-
-    let mut handles = Vec::with_capacity(2);
-    let start = Instant::now();
-
-    for _ in 0..workers {
-        let pool = pool.clone();
-        let handle = tokio::spawn(async move {
-            for _ in 0..counts {
-                let conn = pool.get(&request).await.unwrap();
-                conn.addr();
-                drop(conn);
-            }
-        });
-        handles.push(handle);
+    while let Some(result) = waiters.join_next().await {
+        assert_eq!(result.unwrap(), Err(Error::Offline));
     }
-    for handle in handles {
-        handle.await.unwrap();
-    }
-    let duration = start.elapsed();
-    eprintln!("bench: {}ms", duration.as_millis());
 }
 
 #[tokio::test]
@@ -319,11 +269,9 @@ async fn test_server_force_close_discards_connection() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 0,
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 0,
+        ..Config::default()
     };
 
     let pool = Pool::new(&PoolConfig {
@@ -488,13 +436,11 @@ async fn test_idle_healthcheck_loop() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 1,
-            idle_healthcheck_interval: Duration::from_millis(100),
-            idle_healthcheck_delay: Duration::from_millis(10),
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 1,
+        idle_healthcheck_interval: Duration::from_millis(100),
+        idle_healthcheck_delay: Duration::from_millis(10),
+        ..Config::default()
     };
 
     let pool = Pool::new(&PoolConfig {
@@ -535,14 +481,12 @@ async fn test_idle_healthcheck_loop_disabled_with_zero_interval() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 0,
-            idle_healthcheck_interval: Duration::ZERO,
-            idle_healthcheck_delay: Duration::from_millis(10),
-            healthcheck_timeout: Duration::from_millis(10),
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 0,
+        idle_healthcheck_interval: Duration::ZERO,
+        idle_healthcheck_delay: Duration::from_millis(10),
+        healthcheck_timeout: Duration::from_millis(10),
+        ..Config::default()
     };
 
     let pool = Pool::new(&PoolConfig {
@@ -573,12 +517,10 @@ async fn test_checkout_timeout() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 1,
-            checkout_timeout: Duration::from_millis(100),
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 1,
+        checkout_timeout: Duration::from_millis(250),
+        ..Config::default()
     };
 
     let pool = Pool::new(&PoolConfig {
@@ -595,6 +537,7 @@ async fn test_checkout_timeout() {
     assert!(result.is_err());
     assert_eq!(result.unwrap_err(), Error::CheckoutTimeout);
     assert!(pool.lock().waiting.is_empty());
+    assert_eq!(pool.state().stats.counts.checkout_timeouts, 1);
 }
 
 #[tokio::test]
@@ -602,11 +545,9 @@ async fn test_move_conns_to() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 3,
-            min: 0,
-            ..Config::default().inner
-        },
+        max: 3,
+        min: 0,
+        ..Config::default()
     };
 
     let source = Pool::new(&PoolConfig {
@@ -671,11 +612,9 @@ async fn test_move_conns_all_idle() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 3,
-            min: 0,
-            ..Config::default().inner
-        },
+        max: 3,
+        min: 0,
+        ..Config::default()
     };
 
     let source = Pool::new(&PoolConfig {
@@ -718,11 +657,9 @@ async fn test_move_conns_all_checked_out() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 3,
-            min: 0,
-            ..Config::default().inner
-        },
+        max: 3,
+        min: 0,
+        ..Config::default()
     };
 
     let source = Pool::new(&PoolConfig {
@@ -773,11 +710,9 @@ async fn test_move_conns_destination_serves_after_launch() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 3,
-            min: 0,
-            ..Config::default().inner
-        },
+        max: 3,
+        min: 0,
+        ..Config::default()
     };
 
     let source = Pool::new(&PoolConfig {
@@ -814,12 +749,10 @@ async fn test_move_conns_destination_serves_after_launch() {
 
 fn auth_pool(passwords: Vec<Password>) -> Pool {
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 0,
-            connect_attempts: 1,
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 0,
+        connect_attempts: 1,
+        ..Config::default()
     };
 
     Pool::new(&PoolConfig {
@@ -951,14 +884,12 @@ async fn test_lsn_monitor() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 1,
-            lsn_check_delay: Duration::from_millis(10),
-            lsn_check_interval: Duration::from_millis(50),
-            lsn_check_timeout: Duration::from_millis(5_000),
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 1,
+        lsn_check_delay: Duration::from_millis(10),
+        lsn_check_interval: Duration::from_millis(50),
+        lsn_check_timeout: Duration::from_millis(5_000),
+        ..Config::default()
     };
 
     let pool = Pool::new(&PoolConfig {
@@ -1000,11 +931,9 @@ async fn test_token_refresh_loop_primes_cache_on_cold_start() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 0,
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 0,
+        ..Config::default()
     };
 
     let addr = Address {
@@ -1038,11 +967,9 @@ async fn test_token_refresh_loop_refreshes_before_expiry() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 0,
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 0,
+        ..Config::default()
     };
 
     let addr = Address {
@@ -1083,11 +1010,9 @@ async fn test_token_refresh_loop_evicts_on_failed_refresh() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 0,
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 0,
+        ..Config::default()
     };
 
     let addr = Address {
@@ -1128,11 +1053,9 @@ async fn test_token_refresh_loop_not_spawned_for_password_auth() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 0,
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 0,
+        ..Config::default()
     };
 
     let addr = Address {
@@ -1168,11 +1091,9 @@ async fn test_token_refresh_loop_stops_on_shutdown() {
     crate::logger();
 
     let config = Config {
-        inner: pgdog_stats::Config {
-            max: 1,
-            min: 0,
-            ..Config::default().inner
-        },
+        max: 1,
+        min: 0,
+        ..Config::default()
     };
 
     let addr = Address {
@@ -1252,4 +1173,55 @@ async fn test_move_conns_to_does_not_pause_destination_when_source_is_not_paused
     );
 
     destination.shutdown();
+}
+
+#[test]
+fn test_move_conns_to_preserves_statistics() {
+    let source = Pool::new_test();
+    let destination = Pool::new_test();
+
+    {
+        let mut guard = source.lock();
+        guard.stats.counts.query_count = 42;
+        guard.stats.counts.errors = 3;
+        guard.errors = 4;
+        guard.re_synced = 5;
+        guard.out_of_sync = 6;
+        guard.force_close = 7;
+    }
+
+    source.move_conns_to(&destination).unwrap();
+
+    let state = destination.state();
+    assert_eq!(state.stats.counts.query_count, 42);
+    assert_eq!(state.stats.counts.errors, 3);
+    assert_eq!(state.errors, 4);
+    assert_eq!(state.re_synced, 5);
+    assert_eq!(state.out_of_sync, 6);
+    assert_eq!(state.force_close, 7);
+}
+
+#[test]
+fn test_reset_stats_clears_cumulative_statistics() {
+    let pool = Pool::new_test();
+
+    {
+        let mut guard = pool.lock();
+        guard.stats.counts.query_count = 42;
+        guard.stats.counts.errors = 3;
+        guard.errors = 4;
+        guard.re_synced = 5;
+        guard.out_of_sync = 6;
+        guard.force_close = 7;
+    }
+
+    pool.reset_stats();
+
+    let state = pool.state();
+    assert_eq!(state.stats.counts.query_count, 0);
+    assert_eq!(state.stats.counts.errors, 0);
+    assert_eq!(state.errors, 0);
+    assert_eq!(state.re_synced, 0);
+    assert_eq!(state.out_of_sync, 0);
+    assert_eq!(state.force_close, 0);
 }

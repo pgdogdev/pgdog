@@ -3,6 +3,8 @@
 //! Handles notifications from Postgres and sends them out
 //! to a broadcast channel.
 //!
+use crate::parameters::ParameterStore;
+use pgdog_util::SharedStr;
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
@@ -20,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
 use super::{Stats, StatsSnapshot, channel_size};
-use crate::util::safe_sleep;
+use crate::util::{escape_identifier, safe_sleep, sql::quote_literal};
 use crate::{
     backend::{self, ConnectReason, DisconnectReason, Pool, databases::User, pool::Error},
     config::config,
@@ -41,11 +43,18 @@ enum Request {
 impl From<Request> for ProtocolMessage {
     fn from(val: Request) -> Self {
         match val {
-            Request::Unsubscribe(channel) => Query::new(format!("UNLISTEN \"{}\"", channel)).into(),
-            Request::Subscribe(channel) => Query::new(format!("LISTEN \"{}\"", channel)).into(),
-            Request::Notify { channel, payload } => {
-                Query::new(format!("NOTIFY \"{}\", '{}'", channel, payload)).into()
+            Request::Unsubscribe(channel) => {
+                Query::new(format!("UNLISTEN \"{}\"", escape_identifier(&channel))).into()
             }
+            Request::Subscribe(channel) => {
+                Query::new(format!("LISTEN \"{}\"", escape_identifier(&channel))).into()
+            }
+            Request::Notify { channel, payload } => Query::new(format!(
+                "NOTIFY \"{}\", {}",
+                escape_identifier(&channel),
+                quote_literal(&payload)
+            ))
+            .into(),
         }
     }
 }
@@ -55,9 +64,9 @@ impl From<Request> for ProtocolMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct PoolKey {
     /// Database name, as configured in pgdog.
-    pub(crate) database: String,
+    pub(crate) database: SharedStr,
     /// User, as configured in pgdog.
-    pub(crate) user: String,
+    pub(crate) user: SharedStr,
     /// Shard number.
     pub(crate) shard: usize,
 }
@@ -72,10 +81,10 @@ impl PoolKey {
     }
 
     /// Key for one of this pool's channels.
-    fn channel(&self, channel: &str) -> ChannelKey {
+    fn channel(&self, channel: &SharedStr) -> ChannelKey {
         ChannelKey {
             pool: self.clone(),
-            channel: channel.to_owned(),
+            channel: channel.clone(),
         }
     }
 }
@@ -86,10 +95,10 @@ pub(crate) struct ChannelKey {
     /// Pool the channel belongs to.
     pub(crate) pool: PoolKey,
     /// Channel name used by `LISTEN`/`NOTIFY`.
-    pub(crate) channel: String,
+    pub(crate) channel: SharedStr,
 }
 
-type Channels = Arc<Mutex<HashMap<PoolKey, HashMap<String, Channel>>>>;
+type Channels = Arc<Mutex<HashMap<PoolKey, HashMap<SharedStr, Channel>>>>;
 
 static CHANNELS: Lazy<Channels> = Lazy::new(|| Arc::new(Mutex::new(HashMap::new())));
 
@@ -125,7 +134,7 @@ struct Channel {
 }
 
 #[derive(Debug)]
-pub struct Listener {
+pub(crate) struct Listener {
     rx: broadcast::Receiver<NotificationResponse>,
     stats: Arc<Stats>,
 }
@@ -136,7 +145,7 @@ impl Listener {
 
         Self {
             rx: channel.tx.subscribe(),
-            stats: channel.stats.clone(),
+            stats: Arc::clone(&channel.stats),
         }
     }
 
@@ -187,7 +196,7 @@ pub(crate) mod test_support {
         pub(crate) fn listener(&self) -> Listener {
             Listener::new(&Channel {
                 tx: self.tx.clone(),
-                stats: self.stats.clone(),
+                stats: Arc::clone(&self.stats),
             })
         }
 
@@ -212,7 +221,7 @@ struct Comms {
 
 /// Notification listener.
 #[derive(Debug, Clone)]
-pub struct PubSubListener {
+pub(crate) struct PubSubListener {
     id: FrontendPid,
     pool: Pool,
     pool_key: PoolKey,
@@ -227,7 +236,7 @@ impl PubSubListener {
     /// `identifier` and `shard` scope the channels this listener owns. They are
     /// the pgdog-side identity of the pool, so they survive a primary being
     /// promoted underneath us, which the server address would not.
-    pub fn new(pool: &Pool, identifier: &User, shard: usize) -> Self {
+    pub(crate) fn new(pool: &Pool, identifier: &User, shard: usize) -> Self {
         let (tx, mut rx) = mpsc::channel(channel_size());
 
         let pool = pool.clone();
@@ -246,11 +255,11 @@ impl PubSubListener {
         };
 
         let id = listener.id;
-        let channels = listener.channels.clone();
+        let channels = Arc::clone(&listener.channels);
         let pool_key = listener.pool_key.clone();
         let pool = listener.pool.clone();
-        let comms = listener.comms.clone();
-        tasks::spawn("pub sub", async move {
+        let comms = Arc::clone(&listener.comms);
+        tasks::spawn("pub(crate) sub", async move {
             loop {
                 select! {
                     _ = comms.start.notified() => {}
@@ -268,9 +277,11 @@ impl PubSubListener {
                         rx.close(); // Drain remaining messages.
                     }
 
-                    result = Self::run(id, &pool, &pool_key, &mut rx, channels.clone()) => {
+                    result = Self::run(id, &pool, &pool_key, &mut rx, Arc::clone(&channels)) => {
                         if let Err(err) = result {
                             error!("pub/sub error: {} [{}]", err, pool.addr());
+                            // Request restart of listener.
+                            comms.start.notify_one();
                             // Don't reconnect for another connect attempt delay
                             // to avoid connection storms during incidents.
                             select! {
@@ -291,17 +302,17 @@ impl PubSubListener {
     }
 
     /// Launch the listener.
-    pub fn launch(&self) {
+    pub(crate) fn launch(&self) {
         self.comms.start.notify_one();
     }
 
     /// Shutdown the listener.
-    pub fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         self.comms.shutdown.cancel();
     }
 
     /// Listen on a channel.
-    pub async fn listen(&self, channel_name: &str) -> Result<Listener, Error> {
+    pub(crate) async fn listen(&self, channel_name: &str) -> Result<Listener, Error> {
         let listener = {
             let mut guard = self.channels.lock();
             let channels = guard.entry(self.pool_key.clone()).or_default();
@@ -315,11 +326,11 @@ impl PubSubListener {
 
             let channel = Channel {
                 tx,
-                stats: stats.clone(),
+                stats: Arc::clone(&stats),
             };
             let listener = Listener::new(&channel);
 
-            channels.insert(channel_name.to_string(), channel);
+            channels.insert(SharedStr::from(channel_name), channel);
 
             listener
         };
@@ -333,7 +344,7 @@ impl PubSubListener {
     }
 
     /// Notify a channel with payload.
-    pub async fn notify(&self, channel: &str, payload: &str) -> Result<(), Error> {
+    pub(crate) async fn notify(&self, channel: &str, payload: &str) -> Result<(), Error> {
         self.tx
             .send(Request::Notify {
                 channel: channel.to_string(),
@@ -358,10 +369,10 @@ impl PubSubListener {
         server
             .link_client(
                 id,
-                &Parameters::from(vec![Parameter {
+                &ParameterStore::new(Parameters::from(vec![Parameter {
                     name: "application_name".into(),
                     value: "PgDog Pub/Sub Listener".into(),
-                }]),
+                }])),
                 None,
             )
             .await?;
@@ -374,7 +385,7 @@ impl PubSubListener {
             .map(|channels| {
                 channels
                     .keys()
-                    .map(|channel| Request::Subscribe(channel.clone()).into())
+                    .map(|channel| Request::Subscribe(channel.to_string()).into())
                     .collect::<Vec<ProtocolMessage>>()
             })
             .unwrap_or_default();
@@ -543,6 +554,34 @@ mod test {
     }
 
     #[test]
+    fn requests_escape_quotes_in_channel_and_payload() {
+        // `NOTIFY chan, 'it''s here'` reaches the listener decoded by the
+        // parser, so the rebuilt query has to escape it again.
+        assert_request_query(
+            Request::Notify {
+                channel: "events".into(),
+                payload: "it's here".into(),
+            },
+            "NOTIFY \"events\", 'it''s here'",
+        );
+        assert_request_query(
+            Request::Notify {
+                channel: "my\"events".into(),
+                payload: "payload".into(),
+            },
+            "NOTIFY \"my\"\"events\", 'payload'",
+        );
+        assert_request_query(
+            Request::Subscribe("my\"events".into()),
+            "LISTEN \"my\"\"events\"",
+        );
+        assert_request_query(
+            Request::Unsubscribe("my\"events".into()),
+            "UNLISTEN \"my\"\"events\"",
+        );
+    }
+
+    #[test]
     fn listener_drop_updates_listener_count() {
         let channel = TestChannel::new();
         assert_snapshot(channel.stats(), 0, 0, 0);
@@ -603,9 +642,10 @@ mod test {
         right_shard: usize,
     ) {
         let channels: Channels = Arc::new(Mutex::new(HashMap::new()));
-        let (first, mut first_rx) = test_pub_sub_listener_on(channels.clone(), left, left_shard);
+        let (first, mut first_rx) =
+            test_pub_sub_listener_on(Arc::clone(&channels), left, left_shard);
         let (second, mut second_rx) =
-            test_pub_sub_listener_on(channels.clone(), right, right_shard);
+            test_pub_sub_listener_on(Arc::clone(&channels), right, right_shard);
 
         let _first = first.listen("events").await.expect("first listen");
         let _second = second.listen("events").await.expect("second listen");

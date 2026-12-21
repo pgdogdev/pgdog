@@ -1,3 +1,4 @@
+use pgdog_util::deserialize::{UnknownFields, WithUnknownFields};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -5,6 +6,8 @@ use std::{
     ops::{Deref, DerefMut},
     str::FromStr,
 };
+
+use crate::{RoleConfig, ServerTls};
 
 use super::pooling::PoolerMode;
 
@@ -19,6 +22,12 @@ pub enum ReadWriteStrategy {
     Conservative,
     /// Use first statement inside a transaction for determining query route.
     Aggressive,
+}
+
+impl ReadWriteStrategy {
+    pub fn is_aggressive(&self) -> bool {
+        matches!(self, Self::Aggressive)
+    }
 }
 
 impl FromStr for ReadWriteStrategy {
@@ -69,7 +78,9 @@ impl FromStr for LoadBalancingStrategy {
 /// How to handle the separation of read and write queries.
 ///
 /// <https://docs.pgdog.dev/configuration/pgdog.toml/general/#read_write_split>
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Copy, JsonSchema)]
+#[derive(
+    Serialize, Deserialize, Debug, Clone, Default, PartialEq, Copy, JsonSchema, PartialOrd, Ord, Eq,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadWriteSplit {
     /// Uses the primary database as well as the replicas to serve read queries (default).
@@ -83,8 +94,12 @@ pub enum ReadWriteSplit {
     /// query explicitly opts in (`SET pgdog.role`, `SET LOCAL pgdog.role`, or a
     /// `/* pgdog_role: replica */` comment); those opt-in reads go to the replicas.
     PreferPrimary,
+    /// Include primary if all replicas are lagging.
+    #[deprecated = "use `lsn_fallback` in `[load_balancer]` instead"]
+    IncludePrimaryIfReplicaLag,
 }
 
+#[allow(deprecated)]
 impl FromStr for ReadWriteSplit {
     type Err = String;
 
@@ -94,11 +109,13 @@ impl FromStr for ReadWriteSplit {
             "excludeprimary" => Ok(Self::ExcludePrimary),
             "includeprimaryifreplicabanned" => Ok(Self::IncludePrimaryIfReplicaBanned),
             "preferprimary" => Ok(Self::PreferPrimary),
+            "includeprimaryifreplicalag" => Ok(Self::IncludePrimaryIfReplicaLag),
             _ => Err(format!("Invalid read-write split: {}", s)),
         }
     }
 }
 
+#[allow(deprecated)]
 impl Display for ReadWriteSplit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let display = match self {
@@ -106,6 +123,7 @@ impl Display for ReadWriteSplit {
             Self::IncludePrimary => "include_primary",
             Self::IncludePrimaryIfReplicaBanned => "include_primary_if_replica_banned",
             Self::PreferPrimary => "prefer_primary",
+            Self::IncludePrimaryIfReplicaLag => "include_primary_if_replica_lag",
         };
 
         write!(f, "{}", display)
@@ -118,7 +136,7 @@ impl Display for ReadWriteSplit {
 #[derive(
     Serialize, Deserialize, Debug, Clone, Default, PartialEq, Ord, PartialOrd, Eq, JsonSchema,
 )]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct Database {
     /// Name of your database. Clients that connect to PgDog will need to use this name to refer to the database. For multiple entries that are part of the same cluster, use the same value.
     ///
@@ -207,12 +225,39 @@ pub struct Database {
     /// Used for weighted load balancing.
     #[serde(default = "Database::lb_weight")]
     pub lb_weight: u8,
+
+    /// TLS settings for connections to this server, overriding the
+    /// `[general]` settings of the same name.
+    #[serde(flatten, default)]
+    pub tls: ServerTls,
+
+    /// Role-specific settings.
+    #[serde(flatten, default)]
+    pub role_config: RoleConfig,
+
+    /// Labels.
+    #[serde(default)]
+    pub labels: Vec<String>,
+
+    /// Only queries containing labels will be routed to this replica.
+    #[serde(default)]
+    pub label_required: bool,
+
+    /// Keys that no field of this struct recognized.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: UnknownFields,
+}
+
+impl WithUnknownFields for Database {
+    fn unknown_fields(&self) -> impl Iterator<Item = String> + '_ {
+        self.unknown.unknown_fields()
+    }
 }
 
 impl Database {
-    #[allow(dead_code)]
-    fn max_connections() -> usize {
-        usize::MAX
+    pub fn is_role_auto(&self) -> bool {
+        self.role == Role::Auto
     }
 
     fn port() -> u16 {

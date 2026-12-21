@@ -1,77 +1,53 @@
-//! Wrapper around pg_dump.
+//! Schema migration via `pg_dump`.
+//!
+//! Dumps the source, rewrites it for a sharded destination, then applies the
+//! statements for a given [`SyncState`] phase to every destination shard.
+//!
+//! Always dump the whole schema, never `pg_dump --section` since it could
+//! be missing some important data that is required to make the sharding work
+//! e.g. foreign keys widening to `bigint` and others.
 
 use std::{
     collections::{HashMap, HashSet},
-    ops::Deref,
+    fmt::Display,
     str::from_utf8,
-    sync::Arc,
 };
 
 use lazy_static::lazy_static;
-use parking_lot::Mutex;
-#[cfg(not(feature = "new_parser"))]
-use pg_query::{
-    Node, NodeEnum,
-    protobuf::{AlterTableType, ConstrType, ObjectType, ParseResult, RangeVar, String as PgString},
-};
-#[cfg(feature = "new_parser")]
 use pg_raw_parse::{Node, NodeMut, Owned, StmtList, make, nodes};
-#[cfg(not(feature = "new_parser"))]
-use pgdog_config::QueryParserEngine;
 use regex::Regex;
 use tracing::{info, trace, warn};
 
-use super::{Error, progress::Progress};
+use super::SchemaSyncError;
+use crate::backend::replication::logical::run::{RESHARDING_COPY_TABLE, RESHARDING_TABLE};
 use crate::{
-    backend::{
-        self, Cluster,
-        pool::Request,
-        replication::{publisher::PublicationTable, status::SchemaStatement},
-    },
+    backend::{self, Cluster, pool::LbRequest, replication::publisher::PublicationTable},
     config::config,
     frontend::router::parser::{Column, Sequence, Table},
 };
 
-/// Key for looking up column types during pg_dump parsing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ColumnTypeKey<'a> {
-    schema: &'a str,
-    table: &'a str,
-    column: &'a str,
-}
-
-#[cfg(not(feature = "new_parser"))]
-fn deparse_node(node: NodeEnum) -> Result<String, pg_query::Error> {
-    match config().config.general.query_parser_engine {
-        QueryParserEngine::PgQueryProtobuf => node.deparse(),
-        QueryParserEngine::PgQueryRaw => node.deparse_raw(),
-    }
-}
-
-#[cfg(not(feature = "new_parser"))]
-fn parse(query: &str) -> Result<pg_query::ParseResult, pg_query::Error> {
-    match config().config.general.query_parser_engine {
-        QueryParserEngine::PgQueryProtobuf => pg_query::parse(query),
-        QueryParserEngine::PgQueryRaw => pg_query::parse_raw(query),
-    }
-}
-
-#[cfg(feature = "new_parser")]
 fn schema_name(relation: &nodes::RangeVar) -> &str {
     relation.schemaname().unwrap_or("public")
 }
 
-cfg_select! {
-    not(feature = "new_parser") => {
-        fn schema_name(relation: &RangeVar) -> &str {
-            if relation.schemaname.is_empty() {
-                "public"
-            } else {
-                relation.schemaname.as_str()
-            }
-        }
-    }
-    _ => {}
+fn validate_constraint(
+    relation: &nodes::RangeVar,
+    constraint: &str,
+) -> Result<Statement, SchemaSyncError> {
+    // TODO: multiple times we create schema.table identifier,
+    // make it reusable
+    let schema = crate::util::escape_identifier(schema_name(relation));
+    let table = crate::util::escape_identifier(
+        relation
+            .relname()
+            .ok_or_else(|| SchemaSyncError::MissingEntity)?,
+    );
+    let constraint = crate::util::escape_identifier(constraint);
+    let only = if relation.inh { "" } else { "ONLY " };
+
+    Ok(Statement::new(format!(
+        "ALTER TABLE {only}\"{schema}\".\"{table}\" VALIDATE CONSTRAINT \"{constraint}\""
+    )))
 }
 
 fn is_integer_type(type_name: &str) -> bool {
@@ -81,12 +57,15 @@ fn is_integer_type(type_name: &str) -> bool {
     )
 }
 
+fn is_bigint_type(type_name: &str) -> bool {
+    matches!(type_name, "int8" | "bigint")
+}
+
 /// Determine if a column should be converted to bigint.
 ///
 /// A column should be converted if:
 /// 1. It's in the columns_to_convert set (PK/FK that references integer PK), OR
 /// 2. It's a child partition column where the parent has bigint and child has integer
-#[cfg(feature = "new_parser")]
 fn should_convert_to_bigint<'a>(
     col: &Column<'a>,
     col_type_name: Option<&nodes::TypeName>,
@@ -108,13 +87,13 @@ fn should_convert_to_bigint<'a>(
         return false;
     };
 
-    if parent_type != "int8" {
+    if !is_bigint_type(parent_type) {
         return false;
     }
 
     // Parent has bigint, check if child has integer type
     let Some(type_name) = col_type_name
-        .and_then(|n| n.names().iter().last())
+        .and_then(|n| n.names().iter().next_back())
         .and_then(|s| s.sval())
     else {
         return false;
@@ -123,58 +102,15 @@ fn should_convert_to_bigint<'a>(
     is_integer_type(type_name)
 }
 
-cfg_select! {
-    not(feature = "new_parser") => {
-        fn should_convert_to_bigint<'a>(
-            col: &Column<'a>,
-            col_type_name: Option<&pg_query::protobuf::TypeName>,
-            columns_to_convert: &HashSet<Column<'a>>,
-            parent_table: Option<&Table<'a>>,
-            parent_column_types: &HashMap<(Table<'a>, &str), &'static str>,
-        ) -> bool {
-            // Check if this column is directly marked for conversion (PK/FK)
-            if columns_to_convert.contains(col) {
-                return true;
-            }
+use tokio::process::Command;
 
-            // Check if this is a child partition where parent has bigint
-            let Some(parent) = parent_table else {
-                return false;
-            };
-
-            let Some(&parent_type) = parent_column_types.get(&(*parent, col.name)) else {
-                return false;
-            };
-
-            if parent_type != "int8" {
-                return false;
-            }
-
-            // Parent has bigint, check if child has integer type
-            let Some(type_name) = col_type_name else {
-                return false;
-            };
-
-            let Some(last) = type_name.names.last() else {
-                return false;
-            };
-
-            let Some(NodeEnum::String(PgString { sval })) = &last.node else {
-                return false;
-            };
-
-            is_integer_type(sval.as_str())
-        }
-    }
-    _ => {}
-}
-
-use tokio::{process::Command, task::JoinSet};
-
+/// A pending dump of one source cluster's schema. Every [`PgDump::dump`]
+/// refetches the schema again
 #[derive(Debug, Clone)]
-pub struct PgDump {
+pub(crate) struct PgDump {
     source: Cluster,
     publication: String,
+    publication_tables_only: bool,
 }
 
 fn build_pg_dump_command(
@@ -184,9 +120,14 @@ fn build_pg_dump_command(
 ) -> Command {
     let mut command = Command::new(pg_dump_path);
     command
+        .kill_on_drop(true)
         .arg("--schema-only")
+        .arg("--exclude-table")
+        .arg(table_pattern("pgdog", RESHARDING_TABLE))
+        .arg("--exclude-table")
+        .arg(table_pattern("pgdog", RESHARDING_COPY_TABLE))
         .arg("-h")
-        .arg(&addr.host)
+        .arg(addr.host.as_str())
         .arg("-p")
         .arg(addr.port.to_string())
         .arg("-U")
@@ -202,12 +143,60 @@ fn build_pg_dump_command(
     command
 }
 
+/// `pg_dump --table` pattern matching exactly one table.
+fn table_pattern(schema: &str, name: &str) -> String {
+    format!(
+        "\"{}\".\"{}\"",
+        crate::util::escape_identifier(schema),
+        crate::util::escape_identifier(name)
+    )
+}
+
 impl PgDump {
-    pub fn new(source: &Cluster, publication: &str) -> Self {
+    /// With `publication_tables_only`, dump just the publication's tables
+    /// (and their partition parents) instead of the whole database.
+    pub(crate) fn new(source: &Cluster, publication: &str, publication_tables_only: bool) -> Self {
         Self {
             source: source.clone(),
             publication: publication.to_string(),
+            publication_tables_only,
         }
+    }
+
+    fn table_patterns(tables: &[PublicationTable]) -> Vec<String> {
+        let mut patterns = vec![];
+        for table in tables {
+            for pattern in [
+                table_pattern(table.destination_schema(), table.destination_name()),
+                table_pattern(&table.schema, &table.name),
+            ] {
+                if !patterns.contains(&pattern) {
+                    patterns.push(pattern);
+                }
+            }
+        }
+        patterns
+    }
+
+    /// `pg_dump --table` doesn't dump the schemas the tables are in.
+    fn create_schemas(tables: &[PublicationTable]) -> String {
+        let mut schemas = vec![];
+        for table in tables {
+            for schema in [table.destination_schema(), table.schema.as_str()] {
+                if !schemas.contains(&schema) {
+                    schemas.push(schema);
+                }
+            }
+        }
+        schemas
+            .into_iter()
+            .map(|schema| {
+                format!(
+                    "CREATE SCHEMA IF NOT EXISTS \"{}\";\n",
+                    crate::util::escape_identifier(schema)
+                )
+            })
+            .collect()
     }
 
     fn clean(source: &str) -> String {
@@ -219,17 +208,24 @@ impl PgDump {
         cleaned.to_string()
     }
 
-    /// Dump schema from source cluster.
-    pub async fn dump(&self) -> Result<PgDumpOutput, Error> {
+    /// Dump the source schema.
+    ///
+    /// Cross-checks the publication's table list on every shard, then runs
+    /// `pg_dump --schema-only` against shard 0 only: all shards are assumed to
+    /// share a schema, so a mismatch only warns.
+    pub(crate) async fn dump(
+        &self,
+        destination_version: i64,
+    ) -> Result<PgDumpOutput, SchemaSyncError> {
         let mut comparison: Vec<PublicationTable> = vec![];
         let addr = self
             .source
             .shards()
             .first()
-            .ok_or(Error::NoDatabases)?
+            .ok_or_else(|| SchemaSyncError::NoDatabases)?
             .pools()
             .first()
-            .ok_or(Error::NoDatabases)?
+            .ok_or_else(|| SchemaSyncError::NoDatabases)?
             .addr()
             .clone();
 
@@ -241,7 +237,7 @@ impl PgDump {
         );
 
         for (num, shard) in self.source.shards().iter().enumerate() {
-            let mut server = shard.primary_or_replica(&Request::default()).await?;
+            let mut server = shard.primary_or_replica(&LbRequest::default()).await?;
             let tables = PublicationTable::load(&self.publication, &mut server).await?;
             if comparison.is_empty() {
                 comparison.extend(tables);
@@ -256,7 +252,9 @@ impl PgDump {
         }
 
         if comparison.is_empty() {
-            return Err(Error::PublicationNoTables(self.publication.clone()));
+            return Err(SchemaSyncError::PublicationNoTables(
+                self.publication.clone(),
+            ));
         }
 
         info!("dumping schema [{}, {}]", comparison.len(), addr,);
@@ -273,119 +271,112 @@ impl PgDump {
         let mut command = build_pg_dump_command(
             pg_dump_path,
             &addr,
-            auth_secret
-                .first()
-                .ok_or(Error::PgDump("server has no configured passwords".into()))?,
+            auth_secret.first().ok_or_else(|| {
+                SchemaSyncError::PgDump("server has no configured passwords".into())
+            })?,
         );
+        if self.publication_tables_only {
+            for pattern in Self::table_patterns(&comparison) {
+                command.arg("--table").arg(pattern);
+            }
+        }
         let output = command.output().await?;
 
         if !output.status.success() {
             let err = from_utf8(&output.stderr)?;
-            return Err(Error::PgDump(err.to_string()));
+            return Err(SchemaSyncError::PgDump(err.to_string()));
         }
 
         let original = from_utf8(&output.stdout)?.to_string();
         trace!("[pg_dump (original)] {}", original);
 
-        let cleaned = Self::clean(&original);
+        let mut cleaned = Self::clean(&original);
+        if self.publication_tables_only {
+            cleaned.insert_str(0, &Self::create_schemas(&comparison));
+        }
         trace!("[pg_dump (clean)] {}", cleaned);
 
-        #[cfg(not(feature = "new_parser"))]
-        let stmts = parse(&cleaned)?.protobuf;
-        #[cfg(feature = "new_parser")]
         let stmts = pg_raw_parse::parse(&cleaned)?.into_inner();
 
         Ok(PgDumpOutput {
             stmts,
             original: cleaned,
+            destination_version,
         })
     }
 }
 
+/// A parsed pg_dump output that every phase of one migration can reuse.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "new_parser"), derive(Clone))]
-pub struct PgDumpOutput {
-    #[cfg(not(feature = "new_parser"))]
-    stmts: ParseResult,
-    #[cfg(feature = "new_parser")]
+pub(crate) struct PgDumpOutput {
     stmts: Owned<StmtList>,
+    /// The cleaned SQL text the parse came from. [`PgDumpOutput::statements`]
+    /// slices it by each statement's location to recover source verbatim
+    /// instead of deparsing, so any change to `clean` must preserve the byte
+    /// offsets the parser saw.
     original: String,
+    destination_version: i64,
 }
 
-#[cfg(feature = "new_parser")]
-impl Clone for PgDumpOutput {
-    fn clone(&self) -> Self {
-        Self {
-            stmts: make::owned(|mem| mem.make_unique(&*self.stmts)),
-            original: self.original.clone(),
+pub(crate) use pgdog_stats::SchemaSyncStatement as Statement;
+pub(crate) use pgdog_stats::SyncState;
+
+/// The deparsed SQL is copied out: it lives in a Postgres memory context that
+/// is freed when the [`pg_raw_parse::DeparseResult`] drops.
+fn deparsed<'n, N: Into<Node<'n>>>(node: N) -> Result<Statement, SchemaSyncError> {
+    Ok(Statement::new(pg_raw_parse::deparse(node)?.as_str()))
+}
+
+macro_rules! deparsed_with {
+    ($stmt:expr, $setter:ident) => {
+        deparsed(&*make::owned(|mem| {
+            let mut stmt = mem.make_unique($stmt);
+            stmt.as_mut().$setter(true);
+            stmt
+        }))
+    };
+}
+
+/// SQL longer than this is cut short in the log, with an ellipsis. The full
+/// text of every statement is available from `schema-sync --dry-run`.
+const LOG_CHARS: usize = 200;
+
+pub(crate) struct Collapsed<'a>(pub(crate) &'a str);
+
+impl Display for Collapsed<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let words = self
+            .0
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("--"))
+            .flat_map(|line| line.split_whitespace());
+
+        let mut text = String::new();
+        for word in words {
+            if needs_space(&text, word) {
+                text.push(' ');
+            }
+            text.push_str(word);
+        }
+
+        match text.char_indices().nth(LOG_CHARS) {
+            Some((cut, _)) => write!(f, "{}…", &text[..cut]),
+            None => f.write_str(&text),
         }
     }
 }
 
-pub use pgdog_stats::SyncState;
-
-#[derive(Debug)]
-pub(crate) enum Statement<'a> {
-    Index { table: Table<'a>, sql: String },
-
-    Table { table: Table<'a>, sql: String },
-
-    Other { sql: String, idempotent: bool },
-
-    SequenceOwner { sql: &'a str },
-
-    SequenceSetMax { sql: String },
-}
-
-impl Statement<'_> {
-    pub(crate) fn sql(&self) -> &str {
-        match self {
-            Self::Index { sql, .. } => sql.as_str(),
-            Self::Other { sql, .. } => sql.as_str(),
-            Self::SequenceOwner { sql, .. } => sql,
-            Self::SequenceSetMax { sql, .. } => sql.as_str(),
-            Self::Table { sql, .. } => sql.as_str(),
-        }
-    }
-}
-
-impl<'a> Deref for Statement<'a> {
-    type Target = str;
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Index { sql, .. } => sql,
-            Self::Table { sql, .. } => sql,
-            Self::SequenceOwner { sql, .. } => sql,
-            Self::Other { sql, .. } => sql,
-            Self::SequenceSetMax { sql, .. } => sql.as_str(),
-        }
-    }
-}
-
-impl<'a> From<&'a str> for Statement<'a> {
-    fn from(value: &'a str) -> Self {
-        Self::Other {
-            sql: value.to_string(),
-            idempotent: true,
-        }
-    }
-}
-
-impl<'a> From<String> for Statement<'a> {
-    fn from(value: String) -> Self {
-        Self::Other {
-            sql: value,
-            idempotent: true,
-        }
-    }
+fn needs_space(text: &str, word: &str) -> bool {
+    !text.is_empty() && !text.ends_with(['(', '[']) && !word.starts_with([')', ']', ',', ';'])
 }
 
 impl PgDumpOutput {
-    /// Get integer primary key columns (columns that are part of PRIMARY KEY
-    /// constraints and have integer types like int4, int2, serial, etc.).
-    #[cfg(feature = "new_parser")]
-    pub(crate) fn integer_primary_key_columns(&self) -> HashSet<Column<'_>> {
-        let column_types = self.column_types();
+    /// Get primary key columns that will be bigint on the destination.
+    fn integer_primary_key_columns(
+        &self,
+        column_types: &HashMap<Column<'_>, &str>,
+    ) -> HashSet<Column<'_>> {
         let mut result = HashSet::new();
 
         for stmt in self.stmts.stmts() {
@@ -422,23 +413,16 @@ impl PgDumpOutput {
                         continue;
                     };
 
-                    let type_key = ColumnTypeKey {
-                        schema,
-                        table: table_name,
-                        column: col_name,
+                    let column = Column {
+                        name: col_name,
+                        table: Some(table_name),
+                        schema: Some(schema),
                     };
-
-                    let is_integer = column_types
-                        .get(&type_key)
-                        .map(|t| is_integer_type(t))
-                        .unwrap_or(false);
-
-                    if is_integer {
-                        result.insert(Column {
-                            name: col_name,
-                            table: Some(table_name),
-                            schema: Some(schema),
-                        });
+                    if column_types
+                        .get(&column)
+                        .is_some_and(|t| is_integer_type(t) || is_bigint_type(t))
+                    {
+                        result.insert(column);
                     }
                 }
             }
@@ -447,86 +431,11 @@ impl PgDumpOutput {
         result
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            pub(crate) fn integer_primary_key_columns(&self) -> HashSet<Column<'_>> {
-                let column_types = self.column_types();
-                let mut result = HashSet::new();
-
-                for stmt in &self.stmts.stmts {
-                    let Some(ref node) = stmt.stmt else {
-                        continue;
-                    };
-                    let Some(NodeEnum::AlterTableStmt(ref alter_stmt)) = node.node else {
-                        continue;
-                    };
-
-                    let Some(ref relation) = alter_stmt.relation else {
-                        continue;
-                    };
-
-                    for cmd in &alter_stmt.cmds {
-                        let Some(NodeEnum::AlterTableCmd(ref cmd)) = cmd.node else {
-                            continue;
-                        };
-
-                        if cmd.subtype() != AlterTableType::AtAddConstraint {
-                            continue;
-                        }
-
-                        let Some(ref def) = cmd.def else {
-                            continue;
-                        };
-
-                        let Some(NodeEnum::Constraint(ref cons)) = def.node else {
-                            continue;
-                        };
-
-                        if cons.contype() != ConstrType::ConstrPrimary {
-                            continue;
-                        }
-
-                        let schema = schema_name(relation);
-                        let table_name = relation.relname.as_str();
-
-                        for key in &cons.keys {
-                            let Some(NodeEnum::String(PgString { sval })) = &key.node else {
-                                continue;
-                            };
-
-                            let col_name = sval.as_str();
-                            let type_key = ColumnTypeKey {
-                                schema,
-                                table: table_name,
-                                column: col_name,
-                            };
-
-                            let is_integer = column_types
-                                .get(&type_key)
-                                .map(|t| is_integer_type(t))
-                                .unwrap_or(false);
-
-                            if is_integer {
-                                result.insert(Column {
-                                    name: col_name,
-                                    table: Some(table_name),
-                                    schema: Some(schema),
-                                });
-                            }
-                        }
-                    }
-                }
-
-                result
-            }
-        }
-        _ => {}
-    }
-
     /// Get integer foreign key columns (FK columns that reference integer PKs).
-    #[cfg(feature = "new_parser")]
-    pub(crate) fn integer_foreign_key_columns(&self) -> HashSet<Column<'_>> {
-        let integer_pks = self.integer_primary_key_columns();
+    fn integer_foreign_key_columns(
+        &self,
+        integer_pks: &HashSet<Column<'_>>,
+    ) -> HashSet<Column<'_>> {
         let mut result = HashSet::new();
 
         for stmt in self.stmts.stmts() {
@@ -589,88 +498,7 @@ impl PgDumpOutput {
         result
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            pub(crate) fn integer_foreign_key_columns(&self) -> HashSet<Column<'_>> {
-                let integer_pks = self.integer_primary_key_columns();
-                let mut result = HashSet::new();
-
-                for stmt in &self.stmts.stmts {
-                    let Some(ref node) = stmt.stmt else {
-                        continue;
-                    };
-                    let Some(NodeEnum::AlterTableStmt(ref alter_stmt)) = node.node else {
-                        continue;
-                    };
-
-                    let Some(ref fk_table) = alter_stmt.relation else {
-                        continue;
-                    };
-
-                    for cmd in &alter_stmt.cmds {
-                        let Some(NodeEnum::AlterTableCmd(ref cmd)) = cmd.node else {
-                            continue;
-                        };
-
-                        if cmd.subtype() != AlterTableType::AtAddConstraint {
-                            continue;
-                        }
-
-                        let Some(ref def) = cmd.def else {
-                            continue;
-                        };
-
-                        let Some(NodeEnum::Constraint(ref cons)) = def.node else {
-                            continue;
-                        };
-
-                        if cons.contype() != ConstrType::ConstrForeign {
-                            continue;
-                        }
-
-                        let Some(ref pk_table) = cons.pktable else {
-                            continue;
-                        };
-
-                        let pk_schema = schema_name(pk_table);
-                        let pk_table_name = pk_table.relname.as_str();
-                        let fk_schema = schema_name(fk_table);
-                        let fk_table_name = fk_table.relname.as_str();
-
-                        for (pk_attr, fk_attr) in cons.pk_attrs.iter().zip(cons.fk_attrs.iter()) {
-                            let (
-                                Some(NodeEnum::String(PgString { sval: pk_col })),
-                                Some(NodeEnum::String(PgString { sval: fk_col })),
-                            ) = (&pk_attr.node, &fk_attr.node)
-                            else {
-                                continue;
-                            };
-
-                            let pk_column = Column {
-                                name: pk_col.as_str(),
-                                table: Some(pk_table_name),
-                                schema: Some(pk_schema),
-                            };
-
-                            if integer_pks.contains(&pk_column) {
-                                result.insert(Column {
-                                    name: fk_col.as_str(),
-                                    table: Some(fk_table_name),
-                                    schema: Some(fk_schema),
-                                });
-                            }
-                        }
-                    }
-                }
-
-                result
-            }
-        }
-        _ => {}
-    }
-
     /// Get partitioned parent tables (tables with PARTITION BY).
-    #[cfg(feature = "new_parser")]
     fn partitioned_tables(&self) -> HashSet<Table<'_>> {
         let mut result = HashSet::new();
 
@@ -690,36 +518,8 @@ impl PgDumpOutput {
         result
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn partitioned_tables(&self) -> HashSet<Table<'_>> {
-                let mut result = HashSet::new();
-
-                for stmt in &self.stmts.stmts {
-                    let Some(ref node) = stmt.stmt else {
-                        continue;
-                    };
-                    let Some(NodeEnum::CreateStmt(ref create_stmt)) = node.node else {
-                        continue;
-                    };
-
-                    // Tables with partspec are partitioned parent tables
-                    if create_stmt.partspec.is_some()
-                        && let Some(ref relation) = create_stmt.relation
-                    {
-                        result.insert(Table::from(relation));
-                    }
-                }
-
-                result
-            }
-        }
-        _ => {}
-    }
-
     /// Get parent-child relationships from ATTACH PARTITION statements.
     /// Returns a map from child table to parent table.
-    #[cfg(feature = "new_parser")]
     fn partition_parents(&self) -> HashMap<Table<'_>, Table<'_>> {
         let mut result = HashMap::new();
 
@@ -758,59 +558,8 @@ impl PgDumpOutput {
         result
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn partition_parents(&self) -> HashMap<Table<'_>, Table<'_>> {
-                let mut result = HashMap::new();
-
-                for stmt in &self.stmts.stmts {
-                    let Some(ref node) = stmt.stmt else {
-                        continue;
-                    };
-                    let Some(NodeEnum::AlterTableStmt(ref alter_stmt)) = node.node else {
-                        continue;
-                    };
-
-                    let Some(ref parent_relation) = alter_stmt.relation else {
-                        continue;
-                    };
-
-                    for cmd in &alter_stmt.cmds {
-                        let Some(NodeEnum::AlterTableCmd(ref cmd)) = cmd.node else {
-                            continue;
-                        };
-
-                        if cmd.subtype() != AlterTableType::AtAttachPartition {
-                            continue;
-                        }
-
-                        let Some(ref def) = cmd.def else {
-                            continue;
-                        };
-
-                        let Some(NodeEnum::PartitionCmd(ref partition_cmd)) = def.node else {
-                            continue;
-                        };
-
-                        let Some(ref child_relation) = partition_cmd.name else {
-                            continue;
-                        };
-
-                        let parent = Table::from(parent_relation);
-                        let child = Table::from(child_relation);
-                        result.insert(child, parent);
-                    }
-                }
-
-                result
-            }
-        }
-        _ => {}
-    }
-
     /// Get column types for partitioned parent tables after bigint conversion.
     /// Returns a map from (parent_table, column_name) to the converted type.
-    #[cfg(feature = "new_parser")]
     fn partitioned_parent_column_types(
         &self,
         columns_to_convert: &HashSet<Column<'_>>,
@@ -850,12 +599,12 @@ impl PgDumpOutput {
                 if columns_to_convert.contains(&col) {
                     result.insert((table, col_def.colname().unwrap_or_default()), "int8");
                 } else if let Some(type_name) = col_def.type_name()
-                    && let Some(last_name) = type_name.names().iter().last()
+                    && let Some(last_name) = type_name.names().iter().next_back()
                 {
                     // Store original type for non-converted columns
                     let type_str = match last_name.sval() {
                         Some("int4") => "int4",
-                        Some("int8") => "int8",
+                        Some(name) if is_bigint_type(name) => "int8",
                         _ => continue, // Only track integer types
                     };
                     result.insert((table, col_def.colname().unwrap_or_default()), type_str);
@@ -866,71 +615,8 @@ impl PgDumpOutput {
         result
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn partitioned_parent_column_types(
-                &self,
-                columns_to_convert: &HashSet<Column<'_>>,
-            ) -> HashMap<(Table<'_>, &str), &'static str> {
-                let mut result = HashMap::new();
-                let partitioned = self.partitioned_tables();
-
-                for stmt in &self.stmts.stmts {
-                    let Some(ref node) = stmt.stmt else {
-                        continue;
-                    };
-                    let Some(NodeEnum::CreateStmt(ref create_stmt)) = node.node else {
-                        continue;
-                    };
-
-                    let Some(ref relation) = create_stmt.relation else {
-                        continue;
-                    };
-
-                    let table = Table::from(relation);
-                    if !partitioned.contains(&table) {
-                        continue;
-                    }
-
-                    let schema = table.schema().map(|s| s.name).unwrap_or("public");
-                    let table_name = table.name;
-
-                    for elt in &create_stmt.table_elts {
-                        if let Some(NodeEnum::ColumnDef(ref col_def)) = elt.node {
-                            let col = Column {
-                                name: col_def.colname.as_str(),
-                                table: Some(table_name),
-                                schema: Some(schema),
-                            };
-
-                            // Check if this column needs conversion
-                            if columns_to_convert.contains(&col) {
-                                result.insert((table, col_def.colname.as_str()), "int8");
-                            } else if let Some(ref type_name) = col_def.type_name
-                                && let Some(last_name) = type_name.names.last()
-                                && let Some(NodeEnum::String(PgString { sval })) = &last_name.node
-                            {
-                                // Store original type for non-converted columns
-                                let type_str: &'static str = match sval.as_str() {
-                                    "int4" => "int4",
-                                    "int8" => "int8",
-                                    _ => continue, // Only track integer types
-                                };
-                                result.insert((table, col_def.colname.as_str()), type_str);
-                            }
-                        }
-                    }
-                }
-
-                result
-            }
-        }
-        _ => {}
-    }
-
     /// Get all column types from CREATE TABLE statements.
-    #[cfg(feature = "new_parser")]
-    fn column_types(&self) -> HashMap<ColumnTypeKey<'_>, &str> {
+    fn column_types(&self) -> HashMap<Column<'_>, &str> {
         let mut result = HashMap::new();
 
         for stmt in self.stmts.stmts() {
@@ -951,13 +637,13 @@ impl PgDumpOutput {
                 };
 
                 if let Some(type_name) = col_def.type_name()
-                    && let Some(last_name) = type_name.names().iter().last()
+                    && let Some(last_name) = type_name.names().iter().next_back()
                 {
                     result.insert(
-                        ColumnTypeKey {
-                            schema,
-                            table: table_name,
-                            column: col_def.colname().unwrap_or_default(),
+                        Column {
+                            schema: Some(schema),
+                            table: Some(table_name),
+                            name: col_def.colname().unwrap_or_default(),
                         },
                         last_name.sval().unwrap_or_default(),
                     );
@@ -968,75 +654,31 @@ impl PgDumpOutput {
         result
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn column_types(&self) -> HashMap<ColumnTypeKey<'_>, &str> {
-                let mut result = HashMap::new();
-
-                for stmt in &self.stmts.stmts {
-                    let Some(ref node) = stmt.stmt else {
-                        continue;
-                    };
-                    let Some(NodeEnum::CreateStmt(ref create_stmt)) = node.node else {
-                        continue;
-                    };
-
-                    let Some(ref relation) = create_stmt.relation else {
-                        continue;
-                    };
-
-                    let schema = schema_name(relation);
-                    let table_name = relation.relname.as_str();
-
-                    for elt in &create_stmt.table_elts {
-                        if let Some(NodeEnum::ColumnDef(col_def)) = &elt.node
-                            && let Some(ref type_name) = col_def.type_name
-                            && let Some(last_name) = type_name.names.last()
-                            && let Some(NodeEnum::String(PgString { sval })) = &last_name.node
-                        {
-                            result.insert(
-                                ColumnTypeKey {
-                                    schema,
-                                    table: table_name,
-                                    column: col_def.colname.as_str(),
-                                },
-                                sval.as_str(),
-                            );
-                        }
-                    }
-                }
-
-                result
-            }
-        }
-        _ => {}
-    }
-
-    /// Get schema statements to execute before data sync,
-    /// e.g., CREATE TABLE, primary key.
-    #[cfg(feature = "new_parser")]
-    pub(crate) fn statements(&self, state: SyncState) -> Result<Vec<Statement<'_>>, Error> {
+    /// Rewrite the schema and return the slice of it belonging to `state`.
+    pub(crate) fn statements(&self, state: SyncState) -> Result<Vec<Statement>, SchemaSyncError> {
         let mut result = vec![];
 
         // Get integer PK and FK columns that need bigint conversion
-        let columns_to_convert: HashSet<Column<'_>> = self
-            .integer_primary_key_columns()
-            .union(&self.integer_foreign_key_columns())
-            .copied()
-            .collect();
+        let column_types = self.column_types();
+        let integer_pks = self.integer_primary_key_columns(&column_types);
+        let mut columns_to_convert = self.integer_foreign_key_columns(&integer_pks);
+        columns_to_convert.extend(integer_pks);
+        columns_to_convert.retain(|col| column_types.get(col).is_some_and(|t| is_integer_type(t)));
 
         // Get partitioned parent column types and parent-child relationships
         let parent_column_types = self.partitioned_parent_column_types(&columns_to_convert);
         let partition_parents = self.partition_parents();
+        let partitioned_tables = if self.destination_version < 180_000 {
+            self.partitioned_tables()
+        } else {
+            HashSet::new()
+        };
 
         for stmt in self.stmts.into_iter() {
-            let (_, original_start) = self
+            let original = self
                 .original
-                .split_at_checked(stmt.stmt_location as usize)
-                .ok_or(Error::StmtOutOfBounds)?;
-            let (original, _) = original_start
-                .split_at_checked(stmt.stmt_len as usize)
-                .ok_or(Error::StmtOutOfBounds)?;
+                .get(stmt.stmt_location as usize..(stmt.stmt_location + stmt.stmt_len) as usize)
+                .ok_or_else(|| SchemaSyncError::StmtOutOfBounds)?;
 
             match stmt.stmt() {
                 Node::CreateStmt(create_stmt) => {
@@ -1083,48 +725,25 @@ impl PgDumpOutput {
                     });
 
                     if state == SyncState::PreData {
-                        let sql = pg_raw_parse::deparse(&*stmt)?;
-                        result.push(Statement::Table {
-                            table,
-                            sql: sql.as_str().to_owned(),
-                        });
+                        result.push(deparsed(&*stmt)?);
                     }
                 }
 
                 Node::CreateSeqStmt(stmt) => {
-                    let stmt = make::owned(|mem| {
-                        let mut stmt = mem.make_unique(&*stmt);
-                        stmt.as_mut().set_if_not_exists(true);
-                        stmt
-                    });
-                    let sql = pg_raw_parse::deparse(&*stmt)?;
                     if state == SyncState::PreData {
-                        // Bring sequences over.
-                        result.push(sql.as_str().to_owned().into());
+                        result.push(deparsed_with!(stmt, set_if_not_exists)?);
                     }
                 }
 
                 Node::CreateExtensionStmt(stmt) => {
-                    let stmt = make::owned(|mem| {
-                        let mut stmt = mem.make_unique(&*stmt);
-                        stmt.as_mut().set_if_not_exists(true);
-                        stmt
-                    });
-                    let sql = pg_raw_parse::deparse(&*stmt)?;
                     if state == SyncState::PreData {
-                        result.push(sql.as_str().to_owned().into());
+                        result.push(deparsed_with!(stmt, set_if_not_exists)?);
                     }
                 }
 
                 Node::CreateSchemaStmt(stmt) => {
-                    let stmt = make::owned(|mem| {
-                        let mut stmt = mem.make_unique(&*stmt);
-                        stmt.as_mut().set_if_not_exists(true);
-                        stmt
-                    });
-                    let sql = pg_raw_parse::deparse(&*stmt)?;
                     if state == SyncState::PreData {
-                        result.push(sql.as_str().to_owned().into());
+                        result.push(deparsed_with!(stmt, set_if_not_exists)?);
                     }
                 }
 
@@ -1144,26 +763,55 @@ impl PgDumpOutput {
                                             // Integer PKs are already tracked and converted
                                             // to bigint in CreateStmt handler
                                             if state == SyncState::PreData {
-                                                result.push(Statement::Other {
-                                                    sql: original.to_string(),
-                                                    idempotent: false,
-                                                });
+                                                result.push(
+                                                    Statement::new(original).set_skip_if_exists(),
+                                                );
                                             }
                                         } else if cons.contype == nodes::ConstrType::CONSTR_FOREIGN
                                         {
-                                            // FK columns referencing integer PKs are
-                                            // computed from fk_columns at the end
-                                            if state == SyncState::PostData {
-                                                result.push(Statement::Other {
-                                                    sql: original.to_string(),
-                                                    idempotent: false,
+                                            let partitioned =
+                                                stmt.relation().is_some_and(|relation| {
+                                                    partitioned_tables
+                                                        .contains(&Table::from(relation))
                                                 });
-                                            }
+                                            let defer_validation =
+                                                !cons.skip_validation && !partitioned;
+
+                                            let statement = match (state, defer_validation) {
+                                                (SyncState::PostData, true) => {
+                                                    Statement::new(format!(
+                                                        "{} NOT VALID",
+                                                        original.trim_end().trim_end_matches(';')
+                                                    ))
+                                                    .set_skip_if_exists()
+                                                }
+                                                (SyncState::PostData, false) => {
+                                                    let statement = Statement::new(original)
+                                                        .set_skip_if_exists();
+                                                    if partitioned {
+                                                        statement.set_ignore_errors()
+                                                    } else {
+                                                        statement
+                                                    }
+                                                }
+                                                (SyncState::PostDataValidation, true) => {
+                                                    let relation =
+                                                        stmt.relation().ok_or_else(|| {
+                                                            SchemaSyncError::MissingEntity
+                                                        })?;
+                                                    let constraint =
+                                                        cons.conname().ok_or_else(|| {
+                                                            SchemaSyncError::MissingEntity
+                                                        })?;
+                                                    validate_constraint(relation, constraint)?
+                                                }
+                                                _ => continue,
+                                            };
+                                            result.push(statement);
                                         } else if state == SyncState::PostData {
-                                            result.push(Statement::Other {
-                                                sql: original.to_string(),
-                                                idempotent: false,
-                                            });
+                                            result.push(
+                                                Statement::new(original).set_skip_if_exists(),
+                                            );
                                         }
                                     }
                                 }
@@ -1173,10 +821,9 @@ impl PgDumpOutput {
                                         // which we create in the post-data step.
                                         nodes::ObjectType::OBJECT_INDEX => {
                                             if state == SyncState::PostData {
-                                                result.push(Statement::Other {
-                                                    sql: original.to_string(),
-                                                    idempotent: false,
-                                                });
+                                                result.push(
+                                                    Statement::new(original).set_skip_if_exists(),
+                                                );
                                             }
                                         }
 
@@ -1184,19 +831,17 @@ impl PgDumpOutput {
                                         // after the partition tables are created.
                                         nodes::ObjectType::OBJECT_TABLE => {
                                             if state == SyncState::PreData {
-                                                result.push(Statement::Other {
-                                                    sql: original.to_string(),
-                                                    idempotent: false,
-                                                });
+                                                result.push(
+                                                    Statement::new(original).set_skip_if_exists(),
+                                                );
                                             }
                                         }
 
                                         _ => {
                                             if state == SyncState::PreData {
-                                                result.push(Statement::Other {
-                                                    sql: original.to_string(),
-                                                    idempotent: false,
-                                                });
+                                                result.push(
+                                                    Statement::new(original).set_skip_if_exists(),
+                                                );
                                             }
                                         }
                                     }
@@ -1204,17 +849,48 @@ impl PgDumpOutput {
 
                                 nodes::AlterTableType::AT_ColumnDefault => {
                                     if state == SyncState::PreData {
-                                        result.push(original.into())
+                                        result.push(Statement::new(original));
                                     }
                                 }
 
                                 nodes::AlterTableType::AT_AddIdentity => (),
+
+                                // REPLICA IDENTITY USING INDEX references an
+                                // index, which is created in the post-data
+                                // step. In pre-data it fails, and a restore
+                                // that ignores errors silently leaves the
+                                // table with its default identity. FULL,
+                                // NOTHING and DEFAULT ride along: the table
+                                // exists either way.
+                                nodes::AlterTableType::AT_ReplicaIdentity => {
+                                    if state == SyncState::PostData {
+                                        result.push(Statement::new(original));
+                                    }
+                                }
+
+                                nodes::AlterTableType::AT_AddInherit => {
+                                    if state == SyncState::PreData {
+                                        result.push(Statement::new(original).set_skip_if_exists());
+                                    }
+                                }
+
+                                nodes::AlterTableType::AT_ClusterOn => {
+                                    if state == SyncState::PostData {
+                                        result.push(Statement::new(original));
+                                    }
+                                }
+
                                 // AlterTableType::AtChangeOwner => {
                                 //     continue; // Don't change owners, for now.
                                 // }
                                 _ => {
-                                    if state == SyncState::PreData {
-                                        result.push(original.into());
+                                    let phase = if stmt.objtype == nodes::ObjectType::OBJECT_INDEX {
+                                        SyncState::PostData
+                                    } else {
+                                        SyncState::PreData
+                                    };
+                                    if state == phase {
+                                        result.push(Statement::new(original));
                                     }
                                 }
                             }
@@ -1223,40 +899,29 @@ impl PgDumpOutput {
                 }
 
                 Node::CreateTrigStmt(stmt) => {
-                    let stmt = make::owned(|mem| {
-                        let mut stmt = mem.make_unique(&*stmt);
-                        stmt.as_mut().set_replace(true);
-                        stmt
-                    });
-
                     if state == SyncState::PreData {
-                        result.push(pg_raw_parse::deparse(&*stmt)?.as_str().to_owned().into());
+                        if stmt.isconstraint {
+                            result.push(Statement::new(original).set_skip_if_exists());
+                        } else {
+                            result.push(deparsed_with!(stmt, set_replace)?);
+                        }
                     }
                 }
 
                 Node::CreatePublicationStmt(stmt) => {
                     if state == SyncState::PreData {
                         // DROP first for idempotency
-                        result.push(Statement::Other {
-                            sql: format!(
-                                "DROP PUBLICATION IF EXISTS \"{}\"",
-                                crate::util::escape_identifier(stmt.pubname().unwrap_or_default())
-                            ),
-                            idempotent: true,
-                        });
-                        result.push(Statement::Other {
-                            sql: original.to_string(),
-                            idempotent: false,
-                        });
+                        result.push(Statement::new(format!(
+                            "DROP PUBLICATION IF EXISTS \"{}\"",
+                            crate::util::escape_identifier(stmt.pubname().unwrap_or_default())
+                        )));
+                        result.push(Statement::new(original).set_skip_if_exists());
                     }
                 }
 
                 Node::AlterPublicationStmt(_) => {
                     if state == SyncState::PreData {
-                        result.push(Statement::Other {
-                            sql: original.to_string(),
-                            idempotent: false,
-                        });
+                        result.push(Statement::new(original).set_skip_if_exists());
                     }
                 }
 
@@ -1268,18 +933,22 @@ impl PgDumpOutput {
                         let sequence = stmt
                             .sequence()
                             .map(Table::from)
-                            .ok_or(Error::MissingEntity)?;
+                            .ok_or_else(|| SchemaSyncError::MissingEntity)?;
                         let sequence = Sequence::from(sequence);
-                        let column = stmt.options().first().ok_or(Error::MissingEntity)?;
-                        let column = Column::try_from(column).map_err(|_| Error::MissingEntity)?;
+                        let column = stmt
+                            .options()
+                            .first()
+                            .ok_or_else(|| SchemaSyncError::MissingEntity)?;
+                        let column =
+                            Column::try_from(column).map_err(|_| SchemaSyncError::MissingEntity)?;
 
                         if state == SyncState::PreData {
-                            result.push(Statement::SequenceOwner { sql: original });
+                            result.push(Statement::new(original));
                         } else if state == SyncState::Cutover {
                             let sql = sequence
                                 .setval_from_column(&column)
-                                .map_err(|_| Error::MissingEntity)?;
-                            result.push(Statement::SequenceSetMax { sql })
+                                .map_err(|_| SchemaSyncError::MissingEntity)?;
+                            result.push(Statement::new(sql))
                         }
                     }
                 }
@@ -1293,580 +962,130 @@ impl PgDumpOutput {
                             stmt.as_mut().set_if_not_exists(true);
                             stmt
                         });
-                        let sql = pg_raw_parse::deparse(&*changed_stmt)?;
-
-                        let table = stmt.relation().map(Table::from).unwrap_or_default();
 
                         let index_schema = stmt.relation().map(schema_name).unwrap_or("public");
-                        result.push(Statement::Other {
-                            sql: format!(
+                        result.push(
+                            Statement::new(format!(
                                 "DROP INDEX IF EXISTS \"{}\".\"{}\"",
                                 index_schema,
                                 stmt.idxname().expect("name always present"),
-                            ),
-                            idempotent: true,
-                        });
+                            ))
+                            .set_ignore_errors(),
+                        );
 
-                        result.push(Statement::Index {
-                            table,
-                            sql: sql.as_str().to_owned(),
-                        });
+                        result.push(deparsed(&*changed_stmt)?);
                     }
                 }
 
                 Node::ViewStmt(stmt) => {
-                    let stmt = make::owned(|mem| {
-                        let mut stmt = mem.make_unique(&*stmt);
-                        stmt.as_mut().set_replace(true);
-                        stmt
-                    });
-
                     if state == SyncState::PreData {
-                        result.push(Statement::Other {
-                            sql: pg_raw_parse::deparse(&*stmt)?.as_str().to_owned(),
-                            idempotent: true,
-                        });
+                        result.push(deparsed_with!(stmt, set_replace)?);
                     }
                 }
 
                 Node::CreateTableAsStmt(stmt) => {
-                    let stmt = make::owned(|mem| {
-                        let mut stmt = mem.make_unique(&*stmt);
-                        stmt.as_mut().set_if_not_exists(true);
-                        stmt
-                    });
-
                     if state == SyncState::PreData {
-                        result.push(Statement::Other {
-                            sql: pg_raw_parse::deparse(&*stmt)?.as_str().to_owned(),
-                            idempotent: true,
-                        });
+                        result.push(deparsed_with!(stmt, set_if_not_exists)?);
                     }
                 }
 
                 Node::CreateFunctionStmt(stmt) => {
-                    let stmt = make::owned(|mem| {
-                        let mut stmt = mem.make_unique(&*stmt);
-                        stmt.as_mut().set_replace(true);
-                        stmt
-                    });
-
                     if state == SyncState::PreData {
-                        result.push(Statement::Other {
-                            sql: pg_raw_parse::deparse(&*stmt)?.as_str().to_owned(),
-                            idempotent: true,
-                        });
+                        result.push(deparsed_with!(stmt, set_replace)?);
                     }
                 }
 
-                Node::AlterOwnerStmt(stmt) => {
-                    if stmt.object_type != nodes::ObjectType::OBJECT_PUBLICATION
-                        && state == SyncState::PreData
-                    {
-                        result.push(Statement::Other {
-                            sql: original.to_string(),
-                            idempotent: true,
-                        });
+                Node::DefineStmt(stmt) if stmt.kind == nodes::ObjectType::OBJECT_AGGREGATE => {
+                    if state == SyncState::PreData {
+                        result.push(deparsed_with!(stmt, set_replace)?);
                     }
                 }
+
+                Node::AlterOwnerStmt(stmt) => match stmt.object_type {
+                    nodes::ObjectType::OBJECT_PUBLICATION => continue,
+                    nodes::ObjectType::OBJECT_EVENT_TRIGGER => {
+                        if state == SyncState::PostData {
+                            result.push(Statement::new(original).set_ignore_errors());
+                        }
+                    }
+                    _ => {
+                        if state == SyncState::PreData {
+                            result.push(Statement::new(original));
+                        }
+                    }
+                },
 
                 Node::CreateEnumStmt(_)
                 | Node::CreateDomainStmt(_)
-                | Node::CompositeTypeStmt(_) => {
+                | Node::CompositeTypeStmt(_)
+                | Node::CreateRangeStmt(_)
+                | Node::DefineStmt(_)
+                | Node::CreateCastStmt(_)
+                | Node::CreateOpClassStmt(_)
+                | Node::CreateOpFamilyStmt(_)
+                | Node::CreateConversionStmt(_)
+                | Node::CreateAmStmt(_)
+                | Node::CreatePolicyStmt(_)
+                | Node::RuleStmt(_)
+                | Node::CreateStatsStmt(_)
+                | Node::CreateFdwStmt(_)
+                | Node::CreateForeignServerStmt(_)
+                | Node::CreateUserMappingStmt(_) => {
                     if state == SyncState::PreData {
-                        result.push(Statement::Other {
-                            sql: original.to_owned(),
-                            idempotent: false,
-                        });
+                        result.push(Statement::new(original).set_skip_if_exists());
                     }
                 }
 
-                Node::VariableSetStmt(_) => continue,
+                Node::CreateEventTrigStmt(_) => {
+                    if state == SyncState::PostData {
+                        result.push(
+                            Statement::new(original)
+                                .set_skip_if_exists()
+                                .set_ignore_errors(),
+                        );
+                    }
+                }
+
+                Node::AlterEventTrigStmt(_) => {
+                    if state == SyncState::PostData {
+                        result.push(Statement::new(original).set_ignore_errors());
+                    }
+                }
+
+                Node::Invalid(node) if node.type_ == nodes::NodeTag::T_CreateForeignTableStmt => {
+                    if state == SyncState::PreData {
+                        result.push(Statement::new(original).set_skip_if_exists());
+                    }
+                }
+
+                Node::VariableSetStmt(stmt) => {
+                    if state == SyncState::PreData && stmt.name() == Some("check_function_bodies") {
+                        result.push(Statement::new(original));
+                    }
+                }
+                Node::CommentStmt(stmt)
+                    if matches!(
+                        stmt.objtype,
+                        nodes::ObjectType::OBJECT_INDEX
+                            | nodes::ObjectType::OBJECT_TABCONSTRAINT
+                            | nodes::ObjectType::OBJECT_EVENT_TRIGGER
+                    ) =>
+                {
+                    if state == SyncState::PostData {
+                        result.push(Statement::new(original).set_ignore_errors());
+                    }
+                }
+
                 Node::SelectStmt(_) => continue,
                 _ => {
                     if state == SyncState::PreData {
-                        result.push(original.into());
+                        result.push(Statement::new(original));
                     }
                 }
             }
         }
 
         Ok(result)
-    }
-
-    cfg_select! {
-        not(feature = "new_parser") => {
-            pub(crate) fn statements(&self, state: SyncState) -> Result<Vec<Statement<'_>>, Error> {
-                let mut result = vec![];
-
-                // Get integer PK and FK columns that need bigint conversion
-                let columns_to_convert: HashSet<Column<'_>> = self
-                    .integer_primary_key_columns()
-                    .union(&self.integer_foreign_key_columns())
-                    .copied()
-                    .collect();
-
-                // Get partitioned parent column types and parent-child relationships
-                let parent_column_types = self.partitioned_parent_column_types(&columns_to_convert);
-                let partition_parents = self.partition_parents();
-
-                for stmt in &self.stmts.stmts {
-                    let (_, original_start) = self
-                        .original
-                        .split_at_checked(stmt.stmt_location as usize)
-                        .ok_or(Error::StmtOutOfBounds)?;
-                    let (original, _) = original_start
-                        .split_at_checked(stmt.stmt_len as usize)
-                        .ok_or(Error::StmtOutOfBounds)?;
-
-                    if let Some(ref node) = stmt.stmt
-                        && let Some(ref node) = node.node
-                    {
-                        match node {
-                            NodeEnum::CreateStmt(create_stmt) => {
-                                let mut stmt = create_stmt.clone();
-                                stmt.if_not_exists = true;
-
-                                // Get table info
-                                let table = create_stmt
-                                    .relation
-                                    .as_ref()
-                                    .map(Table::from)
-                                    .unwrap_or_default();
-                                let schema = table.schema().map(|s| s.name).unwrap_or("public");
-                                let table_name = table.name;
-
-                                // Check if this table is a child partition
-                                let parent_table = partition_parents.get(&table);
-
-                                // Convert integer PK/FK columns to bigint
-                                for elt in &mut stmt.table_elts {
-                                    if let Some(NodeEnum::ColumnDef(ref mut col_def)) = elt.node {
-                                        let col = Column {
-                                            name: col_def.colname.as_str(),
-                                            table: Some(table_name),
-                                            schema: Some(schema),
-                                        };
-
-                                        if should_convert_to_bigint(
-                                            &col,
-                                            col_def.type_name.as_ref(),
-                                            &columns_to_convert,
-                                            parent_table,
-                                            &parent_column_types,
-                                        ) && let Some(ref mut type_name) = col_def.type_name
-                                        {
-                                            type_name.names = vec![
-                                                Node {
-                                                    node: Some(NodeEnum::String(PgString {
-                                                        sval: "pg_catalog".to_owned(),
-                                                    })),
-                                                },
-                                                Node {
-                                                    node: Some(NodeEnum::String(PgString {
-                                                        sval: "int8".to_owned(),
-                                                    })),
-                                                },
-                                            ];
-                                        }
-                                    }
-                                }
-
-                                if state == SyncState::PreData {
-                                    let sql = deparse_node(NodeEnum::CreateStmt(stmt))?;
-                                    result.push(Statement::Table { table, sql });
-                                }
-                            }
-
-                            NodeEnum::CreateSeqStmt(stmt) => {
-                                let mut stmt = stmt.clone();
-                                stmt.if_not_exists = true;
-                                let sql = deparse_node(NodeEnum::CreateSeqStmt(stmt))?;
-                                if state == SyncState::PreData {
-                                    // Bring sequences over.
-                                    result.push(sql.into());
-                                }
-                            }
-
-                            NodeEnum::CreateExtensionStmt(stmt) => {
-                                let mut stmt = stmt.clone();
-                                stmt.if_not_exists = true;
-                                let sql = deparse_node(NodeEnum::CreateExtensionStmt(stmt))?;
-                                if state == SyncState::PreData {
-                                    result.push(sql.into());
-                                }
-                            }
-
-                            NodeEnum::CreateSchemaStmt(stmt) => {
-                                let mut stmt = stmt.clone();
-                                stmt.if_not_exists = true;
-                                let sql = deparse_node(NodeEnum::CreateSchemaStmt(stmt))?;
-                                if state == SyncState::PreData {
-                                    result.push(sql.into());
-                                }
-                            }
-
-                            NodeEnum::AlterTableStmt(stmt) => {
-                                for cmd in &stmt.cmds {
-                                    if let Some(NodeEnum::AlterTableCmd(ref cmd)) = cmd.node {
-                                        match cmd.subtype() {
-                                            AlterTableType::AtAddConstraint => {
-                                                if let Some(ref def) = cmd.def
-                                                    && let Some(NodeEnum::Constraint(ref cons)) = def.node
-                                                {
-                                                    // Only allow primary key constraints.
-                                                    if matches!(
-                                                        cons.contype(),
-                                                        ConstrType::ConstrPrimary
-                                                            | ConstrType::ConstrNotnull
-                                                            | ConstrType::ConstrNull
-                                                    ) {
-                                                        // Integer PKs are already tracked and converted
-                                                        // to bigint in CreateStmt handler
-                                                        if state == SyncState::PreData {
-                                                            result.push(Statement::Other {
-                                                                sql: original.to_string(),
-                                                                idempotent: false,
-                                                            });
-                                                        }
-                                                    } else if cons.contype() == ConstrType::ConstrForeign {
-                                                        // FK columns referencing integer PKs are
-                                                        // computed from fk_columns at the end
-                                                        if state == SyncState::PostData {
-                                                            result.push(Statement::Other {
-                                                                sql: original.to_string(),
-                                                                idempotent: false,
-                                                            });
-                                                        }
-                                                    } else if state == SyncState::PostData {
-                                                        result.push(Statement::Other {
-                                                            sql: original.to_string(),
-                                                            idempotent: false,
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                            AlterTableType::AtAttachPartition => {
-                                                match stmt.objtype() {
-                                                    // Index partitions need to be attached to indexes,
-                                                    // which we create in the post-data step.
-                                                    ObjectType::ObjectIndex => {
-                                                        if state == SyncState::PostData {
-                                                            result.push(Statement::Other {
-                                                                sql: original.to_string(),
-                                                                idempotent: false,
-                                                            });
-                                                        }
-                                                    }
-
-                                                    // Table partitions are attached in pre-data
-                                                    // after the partition tables are created.
-                                                    ObjectType::ObjectTable => {
-                                                        if state == SyncState::PreData {
-                                                            result.push(Statement::Other {
-                                                                sql: original.to_string(),
-                                                                idempotent: false,
-                                                            });
-                                                        }
-                                                    }
-
-                                                    _ => {
-                                                        if state == SyncState::PreData {
-                                                            result.push(Statement::Other {
-                                                                sql: original.to_string(),
-                                                                idempotent: false,
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            AlterTableType::AtColumnDefault => {
-                                                if state == SyncState::PreData {
-                                                    result.push(original.into())
-                                                }
-                                            }
-
-                                            AlterTableType::AtAddIdentity => (),
-                                            // AlterTableType::AtChangeOwner => {
-                                            //     continue; // Don't change owners, for now.
-                                            // }
-                                            _ => {
-                                                if state == SyncState::PreData {
-                                                    result.push(original.into());
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            NodeEnum::CreateTrigStmt(stmt) => {
-                                let mut stmt = stmt.clone();
-                                stmt.replace = true;
-
-                                if state == SyncState::PreData {
-                                    result.push(deparse_node(NodeEnum::CreateTrigStmt(stmt))?.into());
-                                }
-                            }
-
-                            NodeEnum::CreatePublicationStmt(stmt) => {
-                                if state == SyncState::PreData {
-                                    // DROP first for idempotency
-                                    result.push(Statement::Other {
-                                        sql: format!(
-                                            "DROP PUBLICATION IF EXISTS \"{}\"",
-                                            crate::util::escape_identifier(&stmt.pubname)
-                                        ),
-                                        idempotent: true,
-                                    });
-                                    result.push(Statement::Other {
-                                        sql: original.to_string(),
-                                        idempotent: false,
-                                    });
-                                }
-                            }
-
-                            NodeEnum::AlterPublicationStmt(_) => {
-                                if state == SyncState::PreData {
-                                    result.push(Statement::Other {
-                                        sql: original.to_string(),
-                                        idempotent: false,
-                                    });
-                                }
-                            }
-
-                            // Skip these.
-                            NodeEnum::CreateSubscriptionStmt(_) | NodeEnum::AlterSubscriptionStmt(_) => (),
-
-                            NodeEnum::AlterSeqStmt(stmt) => {
-                                if matches!(state, SyncState::PreData | SyncState::Cutover) {
-                                    let sequence = stmt
-                                        .sequence
-                                        .as_ref()
-                                        .map(Table::from)
-                                        .ok_or(Error::MissingEntity)?;
-                                    let sequence = Sequence::from(sequence);
-                                    let column = stmt.options.first().ok_or(Error::MissingEntity)?;
-                                    let column =
-                                        Column::try_from(column).map_err(|_| Error::MissingEntity)?;
-
-                                    if state == SyncState::PreData {
-                                        result.push(Statement::SequenceOwner { sql: original });
-                                    } else if state == SyncState::Cutover {
-                                        let sql = sequence
-                                            .setval_from_column(&column)
-                                            .map_err(|_| Error::MissingEntity)?;
-                                        result.push(Statement::SequenceSetMax { sql })
-                                    }
-                                }
-                            }
-
-                            NodeEnum::IndexStmt(stmt) => {
-                                if state == SyncState::PostData {
-                                    let sql = {
-                                        let mut stmt = stmt.clone();
-                                        stmt.concurrent = stmt
-                                            .relation
-                                            .as_ref()
-                                            .map(|relation| relation.inh) // ONLY used for partitioned tables, which can't be created concurrently.
-                                            .unwrap_or(false);
-                                        stmt.if_not_exists = true;
-                                        deparse_node(NodeEnum::IndexStmt(stmt))?
-                                    };
-
-                                    let table = stmt.relation.as_ref().map(Table::from).unwrap_or_default();
-
-                                    let index_schema =
-                                        stmt.relation.as_ref().map(schema_name).unwrap_or("public");
-                                    result.push(Statement::Other {
-                                        sql: format!(
-                                            "DROP INDEX IF EXISTS \"{}\".\"{}\"",
-                                            index_schema, stmt.idxname
-                                        ),
-                                        idempotent: true,
-                                    });
-
-                                    result.push(Statement::Index { table, sql });
-                                }
-                            }
-
-                            NodeEnum::ViewStmt(stmt) => {
-                                let mut stmt = stmt.clone();
-                                stmt.replace = true;
-
-                                if state == SyncState::PreData {
-                                    result.push(Statement::Other {
-                                        sql: deparse_node(NodeEnum::ViewStmt(stmt))?,
-                                        idempotent: true,
-                                    });
-                                }
-                            }
-
-                            NodeEnum::CreateTableAsStmt(stmt) => {
-                                let mut stmt = stmt.clone();
-                                stmt.if_not_exists = true;
-
-                                if state == SyncState::PreData {
-                                    result.push(Statement::Other {
-                                        sql: deparse_node(NodeEnum::CreateTableAsStmt(stmt))?,
-                                        idempotent: true,
-                                    });
-                                }
-                            }
-
-                            NodeEnum::CreateFunctionStmt(stmt) => {
-                                let mut stmt = stmt.clone();
-                                stmt.replace = true;
-
-                                if state == SyncState::PreData {
-                                    result.push(Statement::Other {
-                                        sql: deparse_node(NodeEnum::CreateFunctionStmt(stmt))?,
-                                        idempotent: true,
-                                    });
-                                }
-                            }
-
-                            NodeEnum::AlterOwnerStmt(stmt) => {
-                                if stmt.object_type() != ObjectType::ObjectPublication
-                                    && state == SyncState::PreData
-                                {
-                                    result.push(Statement::Other {
-                                        sql: original.to_string(),
-                                        idempotent: true,
-                                    });
-                                }
-                            }
-
-                            NodeEnum::CreateEnumStmt(_)
-                            | NodeEnum::CreateDomainStmt(_)
-                            | NodeEnum::CompositeTypeStmt(_) => {
-                                if state == SyncState::PreData {
-                                    result.push(Statement::Other {
-                                        sql: original.to_owned(),
-                                        idempotent: false,
-                                    });
-                                }
-                            }
-
-                            NodeEnum::VariableSetStmt(_) => continue,
-                            NodeEnum::SelectStmt(_) => continue,
-                            _ => {
-                                if state == SyncState::PreData {
-                                    result.push(original.into());
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Ok(result)
-            }
-        }
-        _ => {}
-    }
-
-    /// Create objects in destination cluster.
-    pub async fn restore(
-        &self,
-        dest: &Cluster,
-        ignore_errors: bool,
-        state: SyncState,
-    ) -> Result<(), Error> {
-        let stmts = self.statements(state)?;
-        let trackers = Arc::new(Mutex::new(
-            (0..dest.shards().len())
-                .map(|shard| {
-                    stmts
-                        .iter()
-                        .map(|stmt| {
-                            (
-                                stmt.sql().to_string(),
-                                SchemaStatement::new(dest, stmt, shard, state),
-                            )
-                        })
-                        .collect::<HashMap<_, _>>()
-                })
-                .collect::<Vec<_>>(),
-        ));
-        // A JoinSet aborts every in-flight per-shard sync when it is dropped,
-        // so cancelling the task (dropping this future) actually stops the
-        // schema apply instead of leaving detached spawns running in the
-        // background against the destination.
-        let mut set: JoinSet<Result<(), Error>> = JoinSet::new();
-
-        for (num, shard) in dest.shards().iter().enumerate() {
-            let mut primary = shard.primary(&Request::default()).await?;
-
-            info!(
-                "syncing schema into shard {} [{}, {}]",
-                num,
-                primary.addr(),
-                dest.name()
-            );
-
-            let trackers = trackers.clone();
-            let output = self.clone();
-
-            set.spawn(async move {
-                let stmts = output.statements(state)?;
-
-                let mut progress = Progress::new(stmts.len());
-
-                for stmt in &stmts {
-                    progress.next(stmt);
-
-                    let mut tracker = trackers
-                        .lock()
-                        .get_mut(num)
-                        .and_then(|trackers| trackers.remove(stmt.sql()));
-
-                    if let Some(ref mut tracker) = tracker {
-                        tracker.running();
-                    }
-
-                    if let Err(err) = primary.execute(stmt.deref()).await {
-                        if let backend::Error::ExecutionError(ref err) = err {
-                            let code = &err.code;
-
-                            if let Statement::Other { idempotent, .. } = stmt
-                                && !idempotent
-                            {
-                                if matches!(code.as_str(), "42P16" | "42710" | "42809" | "42P07") {
-                                    warn!("entity already exists, skipping");
-                                    continue;
-                                } else if !ignore_errors {
-                                    if let Some(ref mut tracker) = tracker {
-                                        tracker.error(err);
-                                    }
-                                    return Err(Error::Backend(backend::Error::ExecutionError(
-                                        err.clone(),
-                                    )));
-                                } else {
-                                    warn!("skipping: {}", err);
-                                }
-                            }
-                        } else {
-                            return Err(err.into());
-                        }
-                        if ignore_errors {
-                            warn!("skipping: {}", err);
-                        } else {
-                            return Err(err.into());
-                        }
-                    }
-                    progress.done();
-                }
-
-                Ok::<(), Error>(())
-            });
-        }
-
-        while let Some(joined) = set.join_next().await {
-            joined??;
-        }
-
-        Ok(())
     }
 }
 
@@ -1881,7 +1100,53 @@ mod test {
     #[tokio::test]
     async fn test_pg_dump_execute() {
         let cluster = Cluster::new_test_single_shard(&config());
-        let _pg_dump = PgDump::new(&cluster, "test_pg_dump_execute");
+        let _pg_dump = PgDump::new(&cluster, "test_pg_dump_execute", false);
+    }
+
+    #[test]
+    fn test_table_patterns_and_schemas_include_partition_parents() {
+        let tables = [
+            PublicationTable {
+                schema: "sales".into(),
+                name: "orders".into(),
+                ..Default::default()
+            },
+            PublicationTable {
+                schema: "sales".into(),
+                name: "events_2026".into(),
+                parent_schema: "sales".into(),
+                parent_name: "events".into(),
+                ..Default::default()
+            },
+            PublicationTable {
+                schema: "sales".into(),
+                name: "events_2027".into(),
+                parent_schema: "sales".into(),
+                parent_name: "events".into(),
+                ..Default::default()
+            },
+            PublicationTable {
+                schema: "My \"Schema\"".into(),
+                name: "T".into(),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            PgDump::table_patterns(&tables),
+            [
+                r#""sales"."orders""#,
+                r#""sales"."events""#,
+                r#""sales"."events_2026""#,
+                r#""sales"."events_2027""#,
+                r#""My ""Schema"""."T""#,
+            ]
+        );
+        assert_eq!(
+            PgDump::create_schemas(&tables),
+            "CREATE SCHEMA IF NOT EXISTS \"sales\";\n\
+             CREATE SCHEMA IF NOT EXISTS \"My \"\"Schema\"\"\";\n"
+        );
     }
 
     #[test]
@@ -1904,6 +1169,27 @@ mod test {
             .and_then(|(_, value)| value);
 
         assert_eq!(sslmode, None);
+    }
+
+    #[test]
+    fn test_build_pg_dump_command_excludes_resharding_tables() {
+        let addr = backend::pool::Address::new_test();
+        let command = build_pg_dump_command("pg_dump", &addr, "secret");
+
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let excluded: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--exclude-table")
+            .map(|pair| pair[1])
+            .collect();
+
+        assert_eq!(
+            excluded,
+            [
+                OsStr::new(&table_pattern("pgdog", RESHARDING_TABLE)),
+                OsStr::new(&table_pattern("pgdog", RESHARDING_COPY_TABLE)),
+            ]
+        );
     }
 
     #[test]
@@ -1989,10 +1275,185 @@ ALTER TABLE ONLY public.users
 
 \unrestrict nu6jB5ogH2xGMn2dB3dMyMbSZ2PsVDqB2IaWK6zZVjngeba0UrnmxMy6s63SwzR
 "#;
-        #[cfg(not(feature = "new_parser"))]
-        let _parse = pg_query::parse(&PgDump::clean(dump)).unwrap();
-        #[cfg(feature = "new_parser")]
         let _parse = pg_raw_parse::parse(&PgDump::clean(dump)).unwrap();
+    }
+
+    #[test]
+    fn test_check_function_bodies_is_restored_before_functions() {
+        let output = parse(
+            r#"
+SET statement_timeout = 0;
+SET check_function_bodies = false;
+CREATE FUNCTION t_count() RETURNS bigint LANGUAGE sql STABLE AS $$ SELECT count(*) FROM t $$;
+CREATE TABLE t (id bigint PRIMARY KEY);"#,
+        );
+
+        let statements = output.statements(SyncState::PreData).unwrap();
+
+        assert_eq!(statements.len(), 3);
+        assert_eq!(statements[0].sql, "SET check_function_bodies = false");
+        assert!(
+            statements[1]
+                .sql
+                .starts_with("CREATE OR REPLACE FUNCTION t_count()")
+        );
+        assert!(
+            statements[2]
+                .sql
+                .starts_with("CREATE TABLE IF NOT EXISTS t")
+        );
+    }
+
+    #[test]
+    fn test_view_time_zone_json_path_keeps_parentheses() {
+        let output = parse(
+            r#"
+CREATE VIEW public.v AS
+SELECT id, ((summary ->> 'ts'::text)::timestamp with time zone AT TIME ZONE ((summary -> 'stop'::text) ->> 'tz'::text))::date AS d
+FROM public.s;"#,
+        );
+
+        let statements = output.statements(SyncState::PreData).unwrap();
+
+        assert_eq!(statements.len(), 1);
+        assert_eq!(
+            statements[0].sql,
+            "CREATE OR REPLACE VIEW public.v AS SELECT id, ((summary ->> 'ts'::text)::timestamp with time zone AT TIME ZONE (summary -> 'stop'::text ->> 'tz'::text))::date AS d FROM public.s"
+        );
+    }
+
+    #[test]
+    fn test_event_triggers_run_after_post_data_ddl() {
+        let output = parse(
+            r#"
+CREATE FUNCTION public.evt() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
+CREATE TABLE public.t (id bigint NOT NULL);
+CREATE INDEX t_id_idx ON public.t USING btree (id);
+CREATE EVENT TRIGGER et ON ddl_command_end
+   EXECUTE FUNCTION public.evt();
+ALTER EVENT TRIGGER et DISABLE;
+ALTER EVENT TRIGGER et OWNER TO pgdog;
+COMMENT ON EVENT TRIGGER et IS 'probe';"#,
+        );
+
+        let pre_data = output.statements(SyncState::PreData).unwrap();
+        assert_eq!(pre_data.len(), 2);
+        assert!(
+            pre_data[0]
+                .sql
+                .starts_with("CREATE OR REPLACE FUNCTION public.evt()")
+        );
+        assert!(
+            pre_data[1]
+                .sql
+                .starts_with("CREATE TABLE IF NOT EXISTS public.t")
+        );
+
+        let post_data = output.statements(SyncState::PostData).unwrap();
+        let sql: Vec<_> = post_data.iter().map(|s| s.sql.as_str()).collect();
+        assert_eq!(
+            sql,
+            [
+                "DROP INDEX IF EXISTS \"public\".\"t_id_idx\"",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS t_id_idx ON public.t USING btree (id)",
+                "CREATE EVENT TRIGGER et ON ddl_command_end\n   EXECUTE FUNCTION public.evt()",
+                "ALTER EVENT TRIGGER et DISABLE",
+                "ALTER EVENT TRIGGER et OWNER TO pgdog",
+                "COMMENT ON EVENT TRIGGER et IS 'probe'",
+            ]
+        );
+        assert!(post_data[2].skip_if_exists);
+
+        for state in [SyncState::Cutover, SyncState::PostDataValidation] {
+            assert!(output.statements(state).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_index_dependent_statements_run_after_indexes() {
+        let output = parse(
+            r#"
+CREATE TABLE zz.orders (id bigint NOT NULL, n integer);
+COMMENT ON TABLE zz.orders IS 'orders';
+CREATE INDEX orders_expr_idx ON zz.orders USING btree (((n + 1)));
+ALTER INDEX zz.orders_expr_idx ALTER COLUMN 1 SET STATISTICS 500;
+CREATE INDEX orders_n_idx ON zz.orders USING btree (n);
+ALTER TABLE zz.orders CLUSTER ON orders_n_idx;
+COMMENT ON INDEX zz.orders_n_idx IS 'by n';
+COMMENT ON CONSTRAINT orders_fk ON zz.orders IS 'fk';"#,
+        );
+
+        let pre_data: Vec<_> = output
+            .statements(SyncState::PreData)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.sql)
+            .collect();
+        let post_data: Vec<_> = output
+            .statements(SyncState::PostData)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.sql)
+            .collect();
+
+        assert_eq!(
+            pre_data,
+            [
+                "CREATE TABLE IF NOT EXISTS zz.orders (id bigint NOT NULL, n int)",
+                "COMMENT ON TABLE zz.orders IS 'orders'",
+            ]
+        );
+        assert_eq!(
+            post_data,
+            [
+                "DROP INDEX IF EXISTS \"zz\".\"orders_expr_idx\"",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_expr_idx ON zz.orders USING btree ((n + 1))",
+                "ALTER INDEX zz.orders_expr_idx ALTER COLUMN 1 SET STATISTICS 500",
+                "DROP INDEX IF EXISTS \"zz\".\"orders_n_idx\"",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_n_idx ON zz.orders USING btree (n)",
+                "ALTER TABLE zz.orders CLUSTER ON orders_n_idx",
+                "COMMENT ON INDEX zz.orders_n_idx IS 'by n'",
+                "COMMENT ON CONSTRAINT orders_fk ON zz.orders IS 'fk'",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_constraint_trigger_is_not_replace() {
+        let output = parse(
+            r#"
+CREATE TRIGGER t_before BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.f();
+CREATE CONSTRAINT TRIGGER t_after AFTER INSERT ON public.t DEFERRABLE FOR EACH ROW EXECUTE FUNCTION public.f();"#,
+        );
+
+        let statements = output.statements(SyncState::PreData).unwrap();
+
+        assert_eq!(statements.len(), 2);
+        assert!(
+            statements[0]
+                .sql
+                .starts_with("CREATE OR REPLACE TRIGGER t_before")
+        );
+        assert!(
+            statements[1]
+                .sql
+                .starts_with("CREATE CONSTRAINT TRIGGER t_after")
+        );
+        assert!(statements[1].skip_if_exists);
+    }
+
+    #[test]
+    fn test_create_aggregate_is_replace() {
+        let output =
+            parse("CREATE AGGREGATE public.pgdog_sum(integer) (SFUNC = int4_sum, STYPE = bigint);");
+
+        let statements = output.statements(SyncState::PreData).unwrap();
+
+        assert_eq!(statements.len(), 1);
+        assert_eq!(
+            statements[0].sql,
+            "CREATE OR REPLACE AGGREGATE public.pgdog_sum (int) (sfunc = int4_sum, stype = bigint)"
+        );
     }
 
     #[test]
@@ -2021,24 +1482,6 @@ ALTER TABLE ONLY public.users
     }
 
     #[test]
-    fn test_generated_identity_post_cutover() {
-        let output = parse(
-            "ALTER TABLE public.users ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
-            SEQUENCE NAME public.users_id_seq
-            START WITH 1
-            INCREMENT BY 1
-            NO MINVALUE
-            NO MAXVALUE
-            CACHE 1
-        );",
-        );
-
-        // PostCutover should skip identity constraints
-        let statements = output.statements(SyncState::PostCutover).unwrap();
-        assert!(statements.is_empty());
-    }
-
-    #[test]
     fn test_integer_primary_key_columns() {
         let output = parse(
             r#"
@@ -2046,7 +1489,7 @@ CREATE TABLE users (id INTEGER, name TEXT);
 ALTER TABLE users ADD CONSTRAINT users_pkey PRIMARY KEY (id);"#,
         );
 
-        let pk_columns = output.integer_primary_key_columns();
+        let pk_columns = output.integer_primary_key_columns(&output.column_types());
 
         // Should have one integer primary key column
         assert_eq!(pk_columns.len(), 1);
@@ -2065,7 +1508,7 @@ CREATE TABLE users (id UUID, name TEXT);
 ALTER TABLE users ADD CONSTRAINT users_pkey PRIMARY KEY (id);"#,
         );
 
-        let pk_columns = output.integer_primary_key_columns();
+        let pk_columns = output.integer_primary_key_columns(&output.column_types());
 
         // UUID primary key should not be included
         assert_eq!(pk_columns.len(), 0);
@@ -2081,7 +1524,8 @@ ALTER TABLE parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id);
 ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id);"#,
         );
 
-        let fk_columns = output.integer_foreign_key_columns();
+        let pk_columns = output.integer_primary_key_columns(&output.column_types());
+        let fk_columns = output.integer_foreign_key_columns(&pk_columns);
 
         // Should have one integer FK column
         assert_eq!(fk_columns.len(), 1);
@@ -2102,7 +1546,8 @@ ALTER TABLE parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id1, id2);
 ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id1, parent_id2) REFERENCES parent(id1, id2);"#,
         );
 
-        let fk_columns = output.integer_foreign_key_columns();
+        let pk_columns = output.integer_primary_key_columns(&output.column_types());
+        let fk_columns = output.integer_foreign_key_columns(&pk_columns);
 
         // Should have two integer FK columns
         assert_eq!(fk_columns.len(), 2);
@@ -2126,7 +1571,7 @@ CREATE TABLE order_items (order_id INTEGER, item_id INTEGER, quantity INTEGER);
 ALTER TABLE order_items ADD CONSTRAINT order_items_pkey PRIMARY KEY (order_id, item_id);"#,
         );
 
-        let pk_columns = output.integer_primary_key_columns();
+        let pk_columns = output.integer_primary_key_columns(&output.column_types());
 
         // Should have two integer primary key columns
         assert_eq!(pk_columns.len(), 2);
@@ -2155,18 +1600,12 @@ ALTER TABLE test ADD CONSTRAINT id_pkey PRIMARY KEY (id);"#,
 
         // Integer PK column should be converted to bigint directly in CREATE TABLE
         assert_eq!(
-            statements[0].deref(),
+            statements[0].sql,
             "CREATE TABLE IF NOT EXISTS test (id bigint, value text)"
         );
-        #[cfg(feature = "new_parser")]
         assert_eq!(
-            statements[1].deref(),
+            statements[1].sql,
             "ALTER TABLE test ADD CONSTRAINT id_pkey PRIMARY KEY (id)"
-        );
-        #[cfg(not(feature = "new_parser"))]
-        assert_eq!(
-            statements[1].deref(),
-            "\nALTER TABLE test ADD CONSTRAINT id_pkey PRIMARY KEY (id)"
         );
     }
 
@@ -2177,7 +1616,7 @@ ALTER TABLE test ADD CONSTRAINT id_pkey PRIMARY KEY (id);"#,
 CREATE TABLE parent (id INTEGER, name TEXT);
 CREATE TABLE child (id INTEGER, parent_id INTEGER);
 ALTER TABLE parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id);
-ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id);"#,
+ALTER TABLE ONLY child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id);"#,
         );
 
         let statements = output.statements(SyncState::PreData).unwrap();
@@ -2185,23 +1624,149 @@ ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFEREN
 
         // PK column converted to bigint in CREATE TABLE
         assert_eq!(
-            statements[0].deref(),
+            statements[0].sql,
             "CREATE TABLE IF NOT EXISTS parent (id bigint, name text)"
         );
         // FK column also converted to bigint in CREATE TABLE
         assert_eq!(
-            statements[1].deref(),
+            statements[1].sql,
             "CREATE TABLE IF NOT EXISTS child (id int, parent_id bigint)"
         );
-        #[cfg(feature = "new_parser")]
         assert_eq!(
-            statements[2].deref(),
+            statements[2].sql,
             "ALTER TABLE parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id)"
         );
-        #[cfg(not(feature = "new_parser"))]
         assert_eq!(
-            statements[2].deref(),
-            "\nALTER TABLE parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id)"
+            output.statements(SyncState::PostData).unwrap()[0].sql,
+            "ALTER TABLE ONLY child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id) NOT VALID"
+        );
+        assert!(output.statements(SyncState::Cutover).unwrap().is_empty());
+        assert_eq!(
+            output.statements(SyncState::PostDataValidation).unwrap()[0].sql,
+            "ALTER TABLE ONLY \"public\".\"child\" VALIDATE CONSTRAINT \"child_parent_fk\""
+        );
+    }
+
+    #[test]
+    fn test_integer_foreign_key_referencing_bigint_primary_key() {
+        let output = parse(
+            "CREATE TABLE parents (id bigint);
+             CREATE TABLE children (parent_id integer, quantity integer);
+             ALTER TABLE parents ADD CONSTRAINT parents_pkey PRIMARY KEY (id);
+             ALTER TABLE children ADD CONSTRAINT children_parent_fk FOREIGN KEY (parent_id) REFERENCES parents(id);",
+        );
+
+        let statements = output.statements(SyncState::PreData).expect("pre-data SQL");
+        assert_eq!(
+            statements[1].sql,
+            "CREATE TABLE IF NOT EXISTS children (parent_id bigint, quantity int)"
+        );
+    }
+
+    #[test]
+    fn test_foreign_key_not_valid_preserves_options() {
+        let sql = "ALTER TABLE child ADD CONSTRAINT child_parent_fk \
+                   FOREIGN KEY (tenant_id, parent_id) REFERENCES parent(tenant_id, id) \
+                   MATCH FULL ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED NOT VALID;";
+        let output = parse(sql);
+        let statements = output.statements(SyncState::PostData).unwrap();
+
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].sql, sql.trim_end_matches(';'));
+        assert!(output.statements(SyncState::PreData).unwrap().is_empty());
+        assert!(output.statements(SyncState::Cutover).unwrap().is_empty());
+        assert!(
+            output
+                .statements(SyncState::PostDataValidation)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_foreign_key_preserves_postdata_order() {
+        let output = parse(
+            "ALTER TABLE parent ADD CONSTRAINT parent_key UNIQUE (code);
+             ALTER TABLE child ADD CONSTRAINT child_parent_fk
+                 FOREIGN KEY (parent_code) REFERENCES parent(code);
+             ALTER TABLE child ADD CONSTRAINT child_key UNIQUE (id);",
+        );
+        let statements = output.statements(SyncState::PostData).unwrap();
+
+        assert_eq!(statements.len(), 3);
+        assert_eq!(
+            statements[0].sql,
+            "ALTER TABLE parent ADD CONSTRAINT parent_key UNIQUE (code)"
+        );
+        assert!(statements[1].sql.contains("CONSTRAINT child_parent_fk"));
+        assert!(statements[1].sql.ends_with("NOT VALID"));
+        assert_eq!(
+            statements[2].sql,
+            "ALTER TABLE child ADD CONSTRAINT child_key UNIQUE (id)"
+        );
+    }
+
+    #[test]
+    fn test_partitioned_foreign_key_not_valid() {
+        let mut output = parse(
+            "CREATE TABLE parent (id BIGINT PRIMARY KEY);
+             CREATE TABLE child (id BIGINT, parent_id BIGINT) PARTITION BY RANGE (id);
+             CREATE TABLE child_0 PARTITION OF child FOR VALUES FROM (0) TO (100);
+             ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id);",
+        );
+        for (version, expected, validation) in [
+            (
+                170_009,
+                "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id)",
+                None,
+            ),
+            (
+                180_000,
+                "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id) NOT VALID",
+                Some("ALTER TABLE \"public\".\"child\" VALIDATE CONSTRAINT \"child_parent_fk\""),
+            ),
+        ] {
+            output.destination_version = version;
+            let statements = output.statements(SyncState::PostData).unwrap();
+            assert_eq!(statements.len(), 1);
+            assert_eq!(statements[0].sql.trim(), expected);
+            assert!(output.statements(SyncState::Cutover).unwrap().is_empty());
+            assert_eq!(
+                output
+                    .statements(SyncState::PostDataValidation)
+                    .unwrap()
+                    .first()
+                    .map(|statement| statement.sql.as_str()),
+                validation
+            );
+        }
+    }
+
+    #[test]
+    fn test_old_destination_foreign_keys_use_referencing_table() {
+        let mut output = parse(
+            "CREATE TABLE public.parent (id BIGINT PRIMARY KEY);
+             CREATE TABLE public.child (id BIGINT, parent_id BIGINT);
+             CREATE TABLE other.child (id BIGINT, parent_id BIGINT) PARTITION BY RANGE (id);
+             ALTER TABLE public.child ADD CONSTRAINT ordinary_fk FOREIGN KEY (parent_id) REFERENCES public.parent(id);
+             ALTER TABLE other.child ADD CONSTRAINT partitioned_fk FOREIGN KEY (parent_id) REFERENCES public.parent(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;",
+        );
+        output.destination_version = 170_009;
+        let statements = output.statements(SyncState::PostData).unwrap();
+        assert_eq!(statements.len(), 2);
+        assert_eq!(
+            statements[0].sql.trim(),
+            "ALTER TABLE public.child ADD CONSTRAINT ordinary_fk FOREIGN KEY (parent_id) REFERENCES public.parent(id) NOT VALID"
+        );
+        assert_eq!(
+            statements[1].sql.trim(),
+            "ALTER TABLE other.child ADD CONSTRAINT partitioned_fk FOREIGN KEY (parent_id) REFERENCES public.parent(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED"
+        );
+        assert!(!statements[0].ignore_errors);
+        assert!(statements[1].ignore_errors);
+        assert_eq!(
+            output.statements(SyncState::PostDataValidation).unwrap()[0].sql,
+            "ALTER TABLE \"public\".\"child\" VALIDATE CONSTRAINT \"ordinary_fk\""
         );
     }
 
@@ -2222,10 +1787,59 @@ ALTER TABLE ONLY parent ATTACH PARTITION parent_2024 FOR VALUES FROM ('2024-01-0
         assert_eq!(pre_data.len(), 3);
 
         // ATTACH PARTITION for tables should be in pre-data, not post-data
-        assert!(pre_data[2].deref().contains("ATTACH PARTITION"));
+        assert!(pre_data[2].sql.contains("ATTACH PARTITION"));
 
         // No statements in post-data for table partitions
         assert!(post_data.is_empty());
+    }
+
+    #[test]
+    fn test_replica_identity_runs_after_indexes() {
+        // pg_dump emits REPLICA IDENTITY USING INDEX right after the
+        // index it references, which is created in the post-data step.
+        // Running it in pre-data fails, and a restore that ignores
+        // errors silently leaves the table with its default identity.
+        let output = parse(
+            r#"
+CREATE TABLE commands (id BIGINT NOT NULL, organization_id BIGINT NOT NULL);
+CREATE UNIQUE INDEX commands_org_idx ON commands (id, organization_id);
+ALTER TABLE ONLY commands REPLICA IDENTITY USING INDEX commands_org_idx;
+CREATE TABLE events (id BIGINT NOT NULL);
+ALTER TABLE ONLY events REPLICA IDENTITY FULL;"#,
+        );
+
+        let pre_data = output.statements(SyncState::PreData).unwrap();
+        let post_data = output.statements(SyncState::PostData).unwrap();
+
+        assert!(
+            pre_data
+                .iter()
+                .all(|stmt| !stmt.sql.contains("REPLICA IDENTITY")),
+            "replica identity must not run before its index exists"
+        );
+
+        let identities: Vec<_> = post_data
+            .iter()
+            .filter(|stmt| stmt.sql.contains("REPLICA IDENTITY"))
+            .collect();
+        assert_eq!(identities.len(), 2);
+        assert!(
+            identities[0]
+                .sql
+                .contains("REPLICA IDENTITY USING INDEX commands_org_idx")
+        );
+        assert!(identities[1].sql.contains("REPLICA IDENTITY FULL"));
+
+        // The index it references is created earlier in the same step.
+        let index_position = post_data
+            .iter()
+            .position(|stmt| stmt.sql.contains("CREATE UNIQUE INDEX"))
+            .expect("the index restores in post-data");
+        let identity_position = post_data
+            .iter()
+            .position(|stmt| stmt.sql.contains("REPLICA IDENTITY USING INDEX"))
+            .expect("the identity restores in post-data");
+        assert!(index_position < identity_position);
     }
 
     #[test]
@@ -2236,12 +1850,9 @@ ALTER TABLE ONLY parent ATTACH PARTITION parent_2024 FOR VALUES FROM ('2024-01-0
 
         // Should have DROP and CREATE statements
         assert_eq!(statements.len(), 2);
+        assert_eq!(statements[0].sql, "DROP PUBLICATION IF EXISTS \"my_pub\"");
         assert_eq!(
-            statements[0].deref(),
-            "DROP PUBLICATION IF EXISTS \"my_pub\""
-        );
-        assert_eq!(
-            statements[1].deref(),
+            statements[1].sql,
             "CREATE PUBLICATION my_pub FOR TABLE users, orders"
         );
     }
@@ -2256,7 +1867,7 @@ ALTER TABLE ONLY parent ATTACH PARTITION parent_2024 FOR VALUES FROM ('2024-01-0
         assert_eq!(statements.len(), 1);
         assert!(
             statements[0]
-                .deref()
+                .sql
                 .contains("ALTER PUBLICATION my_pub ADD TABLE")
         );
     }
@@ -2280,13 +1891,11 @@ ALTER TABLE ONLY orders ATTACH PARTITION orders_2024 FOR VALUES FROM ('2024-01-0
         let statements = output.statements(SyncState::PreData).unwrap();
 
         // Find the parent table statement
-        let parent_stmt = statements
+        let parent_sql = statements
             .iter()
-            .find(|s| s.contains("orders") && !s.contains("orders_2024"))
+            .map(|stmt| stmt.sql.as_str())
+            .find(|sql| sql.contains("orders") && !sql.contains("orders_2024"))
             .expect("should find parent table");
-
-        // Parent should have id and user_id converted to bigint
-        let parent_sql: &str = parent_stmt;
         assert!(
             parent_sql.contains("id bigint"),
             "parent id should be bigint: {}",
@@ -2299,14 +1908,11 @@ ALTER TABLE ONLY orders ATTACH PARTITION orders_2024 FOR VALUES FROM ('2024-01-0
         );
 
         // Find the child table statement
-        let child_stmt = statements
+        let child_sql = statements
             .iter()
-            .find(|s| s.contains("orders_2024"))
+            .map(|stmt| stmt.sql.as_str())
+            .find(|sql| sql.contains("orders_2024"))
             .expect("should find child table");
-
-        // Child should also have id and user_id converted to bigint
-        // because parent has them as bigint
-        let child_sql: &str = child_stmt;
         assert!(
             child_sql.contains("id bigint"),
             "child id should be bigint: {}",
@@ -2319,23 +1925,119 @@ ALTER TABLE ONLY orders ATTACH PARTITION orders_2024 FOR VALUES FROM ('2024-01-0
         );
     }
 
-    #[cfg(feature = "new_parser")]
+    fn collapsed(sql: &str) -> String {
+        Collapsed(sql).to_string()
+    }
+
+    #[test]
+    fn test_collapsed_joins_lines_with_one_space() {
+        assert_eq!(
+            collapsed(
+                r#"CREATE TABLE test
+    (id bigint,
+
+     name text)"#
+            ),
+            "CREATE TABLE test (id bigint, name text)"
+        );
+    }
+
+    #[test]
+    fn test_collapsed_drops_comments_and_blank_lines() {
+        assert_eq!(
+            collapsed(
+                r#"-- a comment
+SELECT 1
+
+   -- another
+FROM t"#
+            ),
+            "SELECT 1 FROM t"
+        );
+    }
+
+    #[test]
+    fn test_collapsed_has_no_space_inside_brackets() {
+        assert_eq!(
+            collapsed(
+                r#"CREATE TYPE geo AS (
+    lat numeric(9,6),
+    lon numeric(9,6)
+)"#
+            ),
+            "CREATE TYPE geo AS (lat numeric(9,6), lon numeric(9,6))"
+        );
+        assert_eq!(
+            collapsed(
+                r#"SELECT tags[
+    1
+]"#
+            ),
+            "SELECT tags[1]"
+        );
+    }
+
+    #[test]
+    fn test_collapsed_has_no_space_before_comma_or_semicolon() {
+        assert_eq!(
+            collapsed(
+                r#"SELECT a
+,
+b
+;"#
+            ),
+            "SELECT a, b;"
+        );
+    }
+
+    #[test]
+    fn test_collapsed_trims_edges() {
+        assert_eq!(
+            collapsed(
+                r#"
+   SELECT 1
+
+"#
+            ),
+            "SELECT 1"
+        );
+        assert_eq!(
+            collapsed(
+                r#"
+
+"#
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn test_collapsed_treats_tabs_as_spaces() {
+        assert_eq!(collapsed("\tSELECT\t\t1\t"), "SELECT 1");
+    }
+
+    #[test]
+    fn test_collapsed_truncates_long_sql() {
+        let long = format!("SELECT {}", "a".repeat(500));
+        let collapsed = collapsed(&long);
+
+        assert!(collapsed.starts_with("SELECT aaa"));
+        assert!(collapsed.ends_with('…'));
+        assert_eq!(collapsed.chars().count(), LOG_CHARS + 1);
+    }
+
+    #[test]
+    fn test_collapsed_keeps_sql_at_the_limit_whole() {
+        let exact = "a".repeat(LOG_CHARS);
+
+        assert_eq!(collapsed(&exact), exact);
+    }
+
     fn parse(query: &str) -> PgDumpOutput {
         PgDumpOutput {
             stmts: pg_raw_parse::parse(query).unwrap().into_inner(),
             original: query.to_owned(),
+            destination_version: 180_000,
         }
-    }
-
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn parse(query: &str) -> PgDumpOutput {
-                PgDumpOutput {
-                    stmts: super::parse(query).unwrap().protobuf,
-                    original: query.to_owned(),
-                }
-            }
-        }
-        _ => {}
     }
 }

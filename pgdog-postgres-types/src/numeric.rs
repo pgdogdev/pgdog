@@ -1,10 +1,4 @@
-use std::{
-    cmp::Ordering,
-    fmt::Display,
-    hash::Hash,
-    ops::{Add, AddAssign, Mul},
-    str::FromStr,
-};
+use std::{cmp::Ordering, fmt::Display, hash::Hash, str::FromStr};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use postgres_types::{FromSql, ToSql, Type};
@@ -14,21 +8,25 @@ use crate::Data;
 
 use super::*;
 
-/// Internal sign representation of NaN
+/// PostgreSQL's binary NUMERIC sign codes for non-finite values.
 const POSTGRES_NAN: u16 = 0xC000;
+const POSTGRES_POSITIVE_INFINITY: u16 = 0xD000;
+const POSTGRES_NEGATIVE_INFINITY: u16 = 0xF000;
 
-/// Enum to represent different numeric values including NaN.
+/// Finite and non-finite PostgreSQL numeric values.
 #[derive(Copy, Clone, Debug)]
 enum NumericValue {
     Number(Decimal),
     NaN,
+    PositiveInfinity,
+    NegativeInfinity,
 }
 
 /// PostgreSQL NUMERIC type representation using exact decimal arithmetic.
 ///
 /// Note: rust_decimal has a maximum of 28 decimal digits of precision.
 /// Values exceeding this will return an error.
-/// Supports special NaN (Not-a-Number) value following PostgreSQL semantics.
+/// Supports NaN and both infinities following PostgreSQL semantics.
 #[derive(Copy, Clone, Debug)]
 #[repr(C)]
 pub struct Numeric {
@@ -40,6 +38,8 @@ impl Display for Numeric {
         match self.value {
             NumericValue::Number(n) => write!(f, "{}", n),
             NumericValue::NaN => write!(f, "NaN"),
+            NumericValue::PositiveInfinity => f.write_str("Infinity"),
+            NumericValue::NegativeInfinity => f.write_str("-Infinity"),
         }
     }
 }
@@ -54,6 +54,8 @@ impl Hash for Numeric {
             NumericValue::NaN => {
                 1u8.hash(state); // Discriminant for NaN
             }
+            NumericValue::PositiveInfinity => 2u8.hash(state),
+            NumericValue::NegativeInfinity => 3u8.hash(state),
         }
     }
 }
@@ -63,7 +65,9 @@ impl PartialEq for Numeric {
         match (&self.value, &other.value) {
             (NumericValue::Number(a), NumericValue::Number(b)) => a == b,
             // PostgreSQL treats NaN as equal to NaN for indexing purposes
-            (NumericValue::NaN, NumericValue::NaN) => true,
+            (NumericValue::NaN, NumericValue::NaN)
+            | (NumericValue::PositiveInfinity, NumericValue::PositiveInfinity)
+            | (NumericValue::NegativeInfinity, NumericValue::NegativeInfinity) => true,
             _ => false,
         }
     }
@@ -85,35 +89,14 @@ impl Ord for Numeric {
             (NumericValue::NaN, NumericValue::NaN) => Ordering::Equal,
             (NumericValue::NaN, _) => Ordering::Greater,
             (_, NumericValue::NaN) => Ordering::Less,
-        }
-    }
-}
-
-impl Add for Numeric {
-    type Output = Self;
-
-    fn add(self, rhs: Self) -> Self::Output {
-        match (self.value, rhs.value) {
-            (NumericValue::Number(a), NumericValue::Number(b)) => Self::new(a + b),
-            // Any operation with NaN yields NaN
-            _ => Self::nan(),
-        }
-    }
-}
-
-impl AddAssign for Numeric {
-    fn add_assign(&mut self, rhs: Self) {
-        *self = *self + rhs;
-    }
-}
-
-impl Mul<Decimal> for Numeric {
-    type Output = Self;
-
-    fn mul(self, rhs: Decimal) -> Self::Output {
-        match self.value {
-            NumericValue::Number(n) => Self::from(n * rhs),
-            NumericValue::NaN => self,
+            (NumericValue::NegativeInfinity, NumericValue::NegativeInfinity)
+            | (NumericValue::PositiveInfinity, NumericValue::PositiveInfinity) => Ordering::Equal,
+            (NumericValue::NegativeInfinity, _) | (_, NumericValue::PositiveInfinity) => {
+                Ordering::Less
+            }
+            (NumericValue::PositiveInfinity, _) | (_, NumericValue::NegativeInfinity) => {
+                Ordering::Greater
+            }
         }
     }
 }
@@ -129,12 +112,23 @@ impl FromDataType for Numeric {
                     }),
                     Err(e) => {
                         // Check for special PostgreSQL values
-                        match s.to_uppercase().as_str() {
-                            "NAN" => Ok(Self {
-                                value: NumericValue::NaN,
-                            }),
-                            "INFINITY" | "+INFINITY" | "-INFINITY" => Err(Error::UnexpectedPayload),
-                            _ => Err(Error::NotFloat(e.to_string().parse::<f64>().unwrap_err())),
+                        if s.eq_ignore_ascii_case("nan") {
+                            Ok(Self::nan())
+                        } else if ["infinity", "+infinity", "inf", "+inf"]
+                            .iter()
+                            .any(|value| s.eq_ignore_ascii_case(value))
+                        {
+                            Ok(Self::infinity())
+                        } else if s.eq_ignore_ascii_case("-infinity")
+                            || s.eq_ignore_ascii_case("-inf")
+                        {
+                            Ok(Self::negative_infinity())
+                        } else {
+                            Err(Error::NotFloat(
+                                e.to_string()
+                                    .parse::<f64>()
+                                    .expect_err("decimal error message is not a number"),
+                            ))
                         }
                     }
                 }
@@ -166,9 +160,15 @@ impl FromDataType for Numeric {
                     return Err(Error::UnexpectedPayload);
                 }
 
-                if sign == POSTGRES_NAN {
+                let special = match sign {
+                    POSTGRES_NAN => Some(Self::nan()),
+                    POSTGRES_POSITIVE_INFINITY => Some(Self::infinity()),
+                    POSTGRES_NEGATIVE_INFINITY => Some(Self::negative_infinity()),
+                    _ => None,
+                };
+                if let Some(special) = special {
                     if ndigits == 0 {
-                        Ok(Self::nan())
+                        Ok(special)
                     } else {
                         Err(Error::UnexpectedPayload)
                     }
@@ -185,26 +185,30 @@ impl FromDataType for Numeric {
         match encoding {
             Format::Text => match self.value {
                 NumericValue::Number(n) => Ok(Bytes::copy_from_slice(n.to_string().as_bytes())),
-                NumericValue::NaN => Ok(Bytes::copy_from_slice(b"NaN")),
+                NumericValue::NaN => Ok(Bytes::from_static(b"NaN")),
+                NumericValue::PositiveInfinity => Ok(Bytes::from_static(b"Infinity")),
+                NumericValue::NegativeInfinity => Ok(Bytes::from_static(b"-Infinity")),
             },
-            Format::Binary => match self.value {
-                NumericValue::NaN => {
-                    // NaN encoding: ndigits=0, weight=0, sign=0xC000, dscale=0
-                    let mut buf = BytesMut::new();
-                    buf.put_i16(0); // ndigits
-                    buf.put_i16(0); // weight
-                    buf.put_u16(POSTGRES_NAN); // NaN sign
-                    buf.put_i16(0); // dscale
-                    Ok(buf.freeze())
-                }
-                NumericValue::Number(decimal) => {
-                    let mut buf = BytesMut::new();
-                    decimal
-                        .to_sql(&Type::NUMERIC, &mut buf)
-                        .map(|_| buf.freeze())
-                        .map_err(|_| Error::UnexpectedPayload)
-                }
-            },
+            Format::Binary => {
+                let sign = match self.value {
+                    NumericValue::Number(decimal) => {
+                        let mut buf = BytesMut::new();
+                        return decimal
+                            .to_sql(&Type::NUMERIC, &mut buf)
+                            .map(|_| buf.freeze())
+                            .map_err(|_| Error::UnexpectedPayload);
+                    }
+                    NumericValue::NaN => POSTGRES_NAN,
+                    NumericValue::PositiveInfinity => POSTGRES_POSITIVE_INFINITY,
+                    NumericValue::NegativeInfinity => POSTGRES_NEGATIVE_INFINITY,
+                };
+                let mut buf = BytesMut::with_capacity(8);
+                buf.put_i16(0); // ndigits
+                buf.put_i16(0); // weight
+                buf.put_u16(sign);
+                buf.put_i16(0); // dscale
+                Ok(buf.freeze())
+            }
         }
     }
 }
@@ -237,6 +241,10 @@ impl From<f32> for Numeric {
             Self {
                 value: NumericValue::NaN,
             }
+        } else if value == f32::INFINITY {
+            Self::infinity()
+        } else if value == f32::NEG_INFINITY {
+            Self::negative_infinity()
         } else {
             Self {
                 // Note: This may lose precision
@@ -254,6 +262,10 @@ impl From<f64> for Numeric {
             Self {
                 value: NumericValue::NaN,
             }
+        } else if value == f64::INFINITY {
+            Self::infinity()
+        } else if value == f64::NEG_INFINITY {
+            Self::negative_infinity()
         } else {
             Self {
                 // Note: This may lose precision
@@ -287,24 +299,76 @@ impl Numeric {
         }
     }
 
+    /// Create a positive infinity Numeric value.
+    pub fn infinity() -> Self {
+        Self {
+            value: NumericValue::PositiveInfinity,
+        }
+    }
+
+    /// Create a negative infinity Numeric value.
+    pub fn negative_infinity() -> Self {
+        Self {
+            value: NumericValue::NegativeInfinity,
+        }
+    }
+
     /// Check if this is a NaN value
     pub fn is_nan(&self) -> bool {
         matches!(self.value, NumericValue::NaN)
     }
 
-    /// Get the underlying Decimal value if not NaN
-    pub fn as_decimal(&self) -> Option<&Decimal> {
-        match &self.value {
-            NumericValue::Number(n) => Some(n),
-            NumericValue::NaN => None,
+    /// Adds `rhs`.
+    ///
+    /// Returns `None` when two finite values overflow [`Decimal`]. Non-finite
+    /// values follow PostgreSQL: `NaN` and opposite infinities add to `NaN`,
+    /// and infinity absorbs a finite value.
+    pub fn checked_add(self, rhs: Self) -> Option<Self> {
+        match (self.value, rhs.value) {
+            (NumericValue::Number(a), NumericValue::Number(b)) => a.checked_add(b).map(Self::new),
+            (NumericValue::NaN, _)
+            | (_, NumericValue::NaN)
+            | (NumericValue::PositiveInfinity, NumericValue::NegativeInfinity)
+            | (NumericValue::NegativeInfinity, NumericValue::PositiveInfinity) => Some(Self::nan()),
+            (NumericValue::PositiveInfinity, _) | (_, NumericValue::PositiveInfinity) => {
+                Some(Self::infinity())
+            }
+            (NumericValue::NegativeInfinity, _) | (_, NumericValue::NegativeInfinity) => {
+                Some(Self::negative_infinity())
+            }
         }
     }
 
-    /// Get the underlying Decimal value if not NaN
+    /// Multiplies by a finite decimal.
+    ///
+    /// Returns `None` when a finite product does not fit in [`Decimal`].
+    /// Non-finite values follow PostgreSQL numeric multiplication.
+    pub fn checked_mul(self, rhs: Decimal) -> Option<Self> {
+        match self.value {
+            NumericValue::Number(n) => n.checked_mul(rhs).map(Self::from),
+            NumericValue::NaN => Some(self),
+            _ if rhs.is_zero() => Some(Self::nan()),
+            NumericValue::PositiveInfinity if rhs.is_sign_negative() => {
+                Some(Self::negative_infinity())
+            }
+            NumericValue::NegativeInfinity if rhs.is_sign_negative() => Some(Self::infinity()),
+            _ => Some(self),
+        }
+    }
+
+    /// Get the underlying Decimal value if finite.
+    pub fn as_decimal(&self) -> Option<&Decimal> {
+        match &self.value {
+            NumericValue::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Get the underlying Decimal value if finite.
     pub fn as_decimal_mut(&mut self) -> Option<&mut Decimal> {
         match &mut self.value {
             NumericValue::Number(n) => Some(n),
-            NumericValue::NaN => None,
+            _ => None,
         }
     }
 
@@ -317,9 +381,14 @@ impl Numeric {
                 n.to_f64()
             }
             NumericValue::NaN => Some(f64::NAN),
+            NumericValue::PositiveInfinity => Some(f64::INFINITY),
+            NumericValue::NegativeInfinity => Some(f64::NEG_INFINITY),
         }
     }
 }
+
+#[cfg(test)]
+mod infinity_tests;
 
 #[cfg(test)]
 mod tests {
@@ -344,9 +413,20 @@ mod tests {
     fn test_numeric_precision() {
         let a = Numeric::from(Decimal::from_str("0.1").unwrap());
         let b = Numeric::from(Decimal::from_str("0.2").unwrap());
-        let c = a + b;
+        let c = a.checked_add(b).expect("0.1 + 0.2 fits in Decimal");
 
         assert_eq!(c.to_string(), "0.3");
+    }
+
+    #[test]
+    fn checked_arithmetic_reports_overflow() {
+        let max = Numeric::from(Decimal::MAX);
+        let min = Numeric::from(Decimal::MIN);
+        assert_eq!(max.checked_add(Numeric::from(Decimal::ZERO)), Some(max));
+        assert!(max.checked_add(Numeric::from(Decimal::ONE)).is_none());
+        assert!(min.checked_add(Numeric::from(-1)).is_none());
+        assert_eq!(max.checked_mul(Decimal::ONE), Some(max));
+        assert!(max.checked_mul(Decimal::from(2)).is_none());
     }
 
     #[test]
@@ -645,13 +725,13 @@ mod tests {
         let num = Numeric::from(42);
 
         // Any operation with NaN yields NaN
-        let result = nan + num;
+        let result = nan.checked_add(num).expect("NaN addition is defined");
         assert!(result.is_nan());
 
-        let result = num + nan;
+        let result = num.checked_add(nan).expect("NaN addition is defined");
         assert!(result.is_nan());
 
-        let result = nan + nan;
+        let result = nan.checked_add(nan).expect("NaN addition is defined");
         assert!(result.is_nan());
     }
 

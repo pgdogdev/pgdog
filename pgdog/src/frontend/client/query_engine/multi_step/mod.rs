@@ -1,13 +1,19 @@
 pub(crate) mod error;
-pub mod forward_check;
-pub mod insert;
-pub mod state;
-pub mod update;
+pub(crate) mod fetch;
+pub(crate) mod forward_check;
+mod having;
+pub(crate) mod insert;
+pub(crate) mod state;
+pub(crate) mod subquery;
+pub(crate) mod update;
 
 pub(crate) use error::{Error, UpdateError};
+pub(crate) use fetch::fetch_rows;
 pub(crate) use forward_check::*;
+pub(super) use having::HavingMulti;
 pub(crate) use insert::InsertMulti;
-pub use state::{CommandType, MultiServerState};
+pub(crate) use state::{CommandType, MultiServerState};
+pub(crate) use subquery::SubqueryMulti;
 pub(crate) use update::UpdateMulti;
 
 #[cfg(test)]

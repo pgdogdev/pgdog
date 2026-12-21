@@ -11,11 +11,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum PasswordSource {
+pub(crate) enum PasswordSource {
     Config,
     RdsIam,
     AzureIdentity,
+    GcpIam,
     Vault,
+    ClientToken,
 }
 
 impl Display for PasswordSource {
@@ -24,13 +26,15 @@ impl Display for PasswordSource {
             Self::Config => write!(f, "config"),
             Self::RdsIam => write!(f, "rds iam"),
             Self::AzureIdentity => write!(f, "azure workload identity"),
+            Self::GcpIam => write!(f, "gcp iam"),
             Self::Vault => write!(f, "vault"),
+            Self::ClientToken => write!(f, "client token"),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Password {
+pub(crate) struct Password {
     pub(crate) password: String,
     pub(crate) valid: Arc<AtomicBool>,
     pub(crate) source: PasswordSource,

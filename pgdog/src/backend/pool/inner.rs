@@ -3,11 +3,15 @@
 use std::cmp::max;
 use std::collections::VecDeque;
 use std::fmt::Display;
+use std::time::Duration;
 
 use crate::backend::{ConnectReason, DisconnectReason};
 use crate::backend::{Server, stats::Counts as BackendCounts};
 use crate::net::messages::{BackendKeyData, BackendPid, FrontendPid};
 
+use fnv::FnvHashSet;
+use pgdog_config::Role;
+use pgdog_stats::RoleSpecificConfig;
 use tokio::time::Instant;
 
 use super::{Config, Error, Pool, Request, Stats, Taken, Waiter, lsn_monitor::ReplicaLag};
@@ -17,9 +21,11 @@ use super::{Config, Error, Pool, Request, Stats, Taken, Waiter, lsn_monitor::Rep
 pub(super) struct Inner {
     /// Idle server connections.
     #[allow(clippy::vec_box)]
-    idle_connections: Vec<Box<Server>>,
+    idle_connections: VecDeque<Box<Server>>,
     /// Server connections currently checked out.
     taken: Taken,
+    /// Backends being cancelled.
+    cancelled: FnvHashSet<i32>,
     /// Pool configuration.
     pub(super) config: Config,
     /// Number of clients waiting for a connection.
@@ -28,6 +34,10 @@ pub(super) struct Inner {
     pub(super) online: bool,
     /// Pool is paused.
     pub(super) paused: bool,
+    /// Pool is in draining mode and is about to be shut down.
+    /// Do not create new connections unless a client requests one. Close
+    /// all checked-in connections immediately.
+    pub(super) draining: bool,
     /// Track out of sync terminations.
     pub(super) out_of_sync: usize,
     /// How many times servers had to be re-synced
@@ -49,6 +59,8 @@ pub(super) struct Inner {
     /// Bumped each time Vault credentials rotate. Connections stamped with
     /// an older generation are closed on check-in rather than reused.
     pub(super) credentials_generation: u64,
+    /// Pool role.
+    pub(super) role: Role,
 }
 
 impl std::fmt::Debug for Inner {
@@ -67,12 +79,14 @@ impl Inner {
     /// New inner structure.
     pub(super) fn new(config: Config, id: u64) -> Self {
         Self {
-            idle_connections: Vec::new(),
+            idle_connections: Default::default(),
             taken: Taken::default(),
+            cancelled: Default::default(),
             config,
             waiting: VecDeque::new(),
             online: false,
             paused: false,
+            draining: false,
             force_close: 0,
             out_of_sync: 0,
             re_synced: 0,
@@ -82,55 +96,68 @@ impl Inner {
             id,
             replica_lag: ReplicaLag::default(),
             credentials_generation: 0,
+            role: Role::Auto,
         }
     }
     /// Total number of connections managed by the pool.
-    #[inline]
     pub(super) fn total(&self) -> usize {
         self.idle() + self.checked_out()
     }
 
     /// The pool is full and will not
     /// create any more connections.
-    #[inline]
     pub(super) fn full(&self) -> bool {
         self.total() >= self.max()
     }
 
     /// Number of idle connections in the pool.
-    #[inline]
     pub(super) fn idle(&self) -> usize {
         self.idle_connections.len()
     }
 
     #[cfg(test)]
-    pub(super) fn idle_conns(&self) -> &[Box<Server>] {
+    pub(super) fn idle_conns(&self) -> &VecDeque<Box<Server>> {
         &self.idle_connections
     }
 
     /// Number of connections checked out of the pool
     /// by clients.
-    #[inline]
     pub(super) fn checked_out(&self) -> usize {
         self.taken.len()
     }
 
     /// Number of checked-out connections currently pinned to their client.
-    #[inline]
     pub(super) fn count_locked_connections(&self) -> usize {
         self.taken.locked_count()
     }
 
     /// Mark a checked-out backend as pinned (or release the pin)
-    #[inline]
     pub(super) fn set_locked(&mut self, backend: BackendPid, locked: bool) {
         self.taken.set_locked(backend, locked);
     }
 
     /// Cancel key for the server currently assigned to this client.
-    #[inline]
-    pub(super) fn cancel_key(&self, client: FrontendPid) -> Option<&BackendKeyData> {
-        self.taken.cancel_key(client)
+    pub(super) fn cancel_key(&mut self, client: FrontendPid) -> Option<&BackendKeyData> {
+        let key = self.taken.cancel_key(client);
+        if let Some(key) = key {
+            // Only allow cancellation if there isn't one running already.
+            let new = self.cancelled.insert(key.pid);
+            if new { Some(key) } else { None }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn cancel_done(&mut self, pid: &i32) {
+        self.cancelled.remove(pid);
+        let conn = self
+            .idle_connections
+            .iter()
+            .position(|conn| conn.id().pid == *pid);
+        if let Some(conn) = conn {
+            let conn = self.idle_connections.remove(conn).unwrap();
+            self.put(conn, Instant::now());
+        }
     }
 
     /// All cancel keys for currently checked-out server connections.
@@ -140,7 +167,6 @@ impl Inner {
 
     /// How many connections can be removed from the pool
     /// without affecting the minimum connection requirement.
-    #[inline]
     pub(super) fn can_remove(&self) -> usize {
         let total = self.total() as i64;
         let min = self.min() as i64;
@@ -149,23 +175,40 @@ impl Inner {
     }
 
     /// Minimum number of connections the pool should keep open.
-    #[inline]
     pub(super) fn min(&self) -> usize {
-        self.config.min
+        RoleSpecificConfig {
+            value: self.config.min,
+            value_primary: self.config.min_primary,
+            value_replica: self.config.min_replica,
+        }
+        .value(self.role)
     }
 
     /// Maximum number of connections in the pool.
-    #[inline]
     pub(super) fn max(&self) -> usize {
-        self.config.max
+        RoleSpecificConfig {
+            value: self.config.max,
+            value_primary: self.config.max_primary,
+            value_replica: self.config.max_replica,
+        }
+        .value(self.role)
+    }
+
+    /// Close connections that have been idle for longer than this.
+    pub(super) fn idle_timeout(&self) -> Duration {
+        RoleSpecificConfig {
+            value: self.config.idle_timeout,
+            value_primary: self.config.idle_timeout_primary,
+            value_replica: self.config.idle_timeout_replica,
+        }
+        .value(self.role)
     }
 
     /// The pool should create more connections now.
-    #[inline]
     pub(super) fn should_create(&self) -> ShouldCreate {
         let below_min = self.total() < self.min();
         let below_max = self.total() < self.max();
-        let maintain_min = below_min && below_max;
+        let maintain_min = !self.draining && below_min && below_max;
         let client_needs =
             below_max && !self.waiting.is_empty() && self.idle_connections.is_empty();
         let maintenance_on = self.online && !self.paused;
@@ -191,7 +234,6 @@ impl Inner {
     }
 
     /// Close connections that have exceeded the max age.
-    #[inline]
     pub(crate) fn close_old(&mut self, now: Instant) -> usize {
         let base_max_age = self.config.max_age;
         let mut removed = 0;
@@ -213,10 +255,9 @@ impl Inner {
 
     /// Close connections that have been idle for too long
     /// without affecting the minimum pool size requirement.
-    #[inline]
     pub(crate) fn close_idle(&mut self, now: Instant) -> usize {
         let (mut remove, mut removed) = (self.can_remove(), 0);
-        let idle_timeout = self.config.idle_timeout;
+        let idle_timeout = self.idle_timeout();
 
         self.idle_connections.retain_mut(|c| {
             let idle_for = c.idle_for(now);
@@ -240,33 +281,63 @@ impl Inner {
     }
 
     /// Pool configuration options.
-    #[inline]
     pub(super) fn config(&self) -> &Config {
         &self.config
     }
 
     /// Take connection from the idle pool.
-    #[inline(always)]
     pub(super) fn take(&mut self, request: &Request) -> Result<Option<Box<Server>>, Error> {
-        match self.idle_connections.pop() {
-            Some(conn) => {
-                let cancel_key = conn.key().clone();
-                self.taken.take(request.id, conn.id(), cancel_key);
-
-                Ok(Some(conn))
-            }
-            _ => Ok(None),
+        let conn = self.take_idle();
+        if let Some(ref conn) = conn {
+            self.taken.take(request.id, conn.id(), conn.key().clone());
         }
+        Ok(conn)
+    }
+
+    /// Remove an idle connection that is not being cancelled.
+    fn take_idle(&mut self) -> Option<Box<Server>> {
+        let max = self.idle_connections.len();
+
+        for _ in 0..max {
+            match self.idle_connections.pop_back() {
+                Some(conn) => {
+                    if self.cancelled.contains(&conn.id().pid) {
+                        // Push the connection to the front of the queue,
+                        // so it's less likely to be picked by the next client.
+                        self.idle_connections.push_front(conn);
+                        continue;
+                    }
+
+                    return Some(conn);
+                }
+                _ => return None,
+            }
+        }
+
+        None
+    }
+
+    /// Register a waiter and assign available connections under the same lock.
+    pub(super) fn add_waiter(&mut self, waiter: Waiter, now: Instant) -> Result<(), Error> {
+        self.waiting.push_back(waiter);
+        while !self.waiting.is_empty() {
+            let Some(conn) = self.take_idle() else {
+                break;
+            };
+            self.put(conn, now);
+        }
+        Ok(())
     }
 
     /// Place connection back into the pool
     /// or give it to a waiting client.
-    #[inline]
-    pub(super) fn put(&mut self, mut conn: Box<Server>, now: Instant) -> Result<(), Error> {
+    pub(super) fn put(&mut self, mut conn: Box<Server>, now: Instant) {
         // Try to give it to a client that's been waiting, if any.
         let cancel_key = conn.key().clone();
         let server_id = conn.id();
-        while let Some(waiter) = self.waiting.pop_front() {
+        let cancelled = self.cancelled.contains(&conn.id().pid);
+
+        while !cancelled && let Some(waiter) = self.waiting.pop_front() {
             match waiter.tx.send(Ok(conn)) {
                 Err(conn_ret) => {
                     conn = conn_ret.unwrap(); // SAFETY: We sent Ok(conn), we'll get back Ok(conn) if channel is closed.
@@ -275,49 +346,46 @@ impl Inner {
                     self.taken.take(waiter.request.id, server_id, cancel_key);
                     self.stats.counts.server_assignment_count += 1;
                     self.stats.counts.wait_time += now.duration_since(waiter.request.created_at);
-                    return Ok(());
+                    return;
                 }
             }
         }
 
         // No waiters, put connection in idle list.
-        self.idle_connections.push(conn);
-
-        Ok(())
+        self.idle_connections.push_back(conn);
     }
 
-    #[inline]
     pub(super) fn set_taken(&mut self, taken: Taken) {
         self.taken = taken;
     }
 
-    #[inline]
     pub(super) fn credentials_generation(&self) -> u64 {
         self.credentials_generation
     }
 
     /// Rotate credentials generation: evict all idle connections and bump the
     /// counter so checked-out connections are closed on check-in.
-    #[inline]
     pub(super) fn bump_credentials_generation(&mut self) {
         self.credentials_generation += 1;
         self.dump_idle();
     }
 
     /// Dump all idle connections.
-    #[inline]
-    pub(super) fn dump_idle(&mut self) {
+    pub(super) fn dump_idle(&mut self) -> usize {
         for conn in &mut self.idle_connections {
             conn.disconnect_reason(DisconnectReason::Offline);
         }
+        let total = self.idle_connections.len();
+
         self.idle_connections.clear();
+
+        total
     }
 
     /// Take all idle connections and tell active ones to
     /// be returned to a different pool instance.
-    #[inline]
     #[allow(clippy::vec_box)] // Server is a very large struct, reading it when moving between containers is expensive.
-    pub(super) fn move_conns_to(&mut self, destination: &Pool) -> (Vec<Box<Server>>, Taken) {
+    pub(super) fn move_conns_to(&mut self, destination: &Pool) -> (VecDeque<Box<Server>>, Taken) {
         self.moved = Some(destination.clone());
         let mut idle = std::mem::take(&mut self.idle_connections);
         let taken = std::mem::take(&mut self.taken);
@@ -334,7 +402,6 @@ impl Inner {
     /// Otherwise, drop the connection and close it.
     ///
     /// Return: true if the pool should be banned, false otherwise.
-    #[inline(always)]
     pub(super) fn maybe_check_in(
         &mut self,
         mut server: Box<Server>,
@@ -352,7 +419,7 @@ impl Inner {
             // Prevents deadlocks.
             if moved.id() != self.id {
                 server.stats_mut().set_pool_id(moved.id());
-                server.stats().update();
+                server.stats_mut().update();
                 server.replace_oids(&moved.inner().oids);
                 moved.lock().maybe_check_in(server, now, stats, true)?;
                 return Ok(result);
@@ -374,7 +441,7 @@ impl Inner {
         }
 
         // Pool is offline or paused, connection should be closed.
-        if !self.online && !moving || self.paused {
+        if !self.online && !moving || self.paused || self.draining {
             result.replenish = false;
             return Ok(result);
         }
@@ -386,7 +453,7 @@ impl Inner {
         }
 
         // Force close the connection.
-        if server.force_close() {
+        if server.is_force_close() {
             self.force_close += 1;
             server.disconnect_reason(DisconnectReason::ForceClose);
             return Ok(result);
@@ -414,7 +481,7 @@ impl Inner {
         // Finally, if the server is ok,
         // place the connection back into the idle list.
         if server.can_check_in() {
-            self.put(server, now)?;
+            self.put(server, now);
             result.replenish = false;
         } else {
             self.out_of_sync += 1;
@@ -428,7 +495,6 @@ impl Inner {
     ///
     /// This happens if the waiter timed out, e.g. checkout timeout,
     /// or the caller got cancelled.
-    #[inline]
     pub(super) fn remove_waiter(&mut self, id: FrontendPid) {
         if let Some(waiter) = self.waiting.pop_front()
             && waiter.request.id != id
@@ -447,11 +513,17 @@ impl Inner {
         }
     }
 
-    #[inline]
     pub(super) fn close_waiters(&mut self, err: Error) {
         for waiter in self.waiting.drain(..) {
             let _ = waiter.tx.send(Err(err));
         }
+    }
+
+    pub(super) fn set_role(&mut self, role: Role) -> bool {
+        let changed = role != self.role;
+        self.role = role;
+
+        changed
     }
 }
 
@@ -565,6 +637,28 @@ mod test {
     }
 
     #[test]
+    fn test_draining_pool_closes_returned_connection() {
+        let pool = Pool::new_test();
+        let server = {
+            let mut inner = pool.lock();
+            inner.online = true;
+            inner.put(Box::new(Server::default()), Instant::now());
+            inner
+                .take(&Request::default())
+                .expect("checkout should succeed")
+                .expect("connection should be available")
+        };
+
+        assert_eq!(pool.lock().checked_out(), 1);
+        assert_eq!(pool.drain(), 0);
+        pool.checkin(server).expect("check-in should succeed");
+
+        let inner = pool.lock();
+        assert_eq!(inner.checked_out(), 0);
+        assert_eq!(inner.idle(), 0);
+    }
+
+    #[test]
     fn test_online_pool_accepts_connections() {
         let mut inner = Inner {
             online: true,
@@ -664,6 +758,32 @@ mod test {
     }
 
     #[test]
+    fn test_role_specific_min_and_idle_timeout() {
+        let mut inner = Inner {
+            role: Role::Auto,
+            ..Default::default()
+        };
+        inner.config.min = 1;
+        inner.config.min_primary = Some(2);
+        inner.config.min_replica = Some(3);
+        inner.config.idle_timeout = Duration::from_millis(10);
+        inner.config.idle_timeout_primary = Some(Duration::from_millis(20));
+        inner.config.idle_timeout_replica = Some(Duration::from_millis(30));
+
+        // Auto targets use replica settings until role detection completes.
+        assert_eq!(inner.min(), 3);
+        assert_eq!(inner.idle_timeout(), Duration::from_millis(30));
+
+        inner.set_role(Role::Primary);
+        assert_eq!(inner.min(), 2);
+        assert_eq!(inner.idle_timeout(), Duration::from_millis(20));
+
+        inner.set_role(Role::Replica);
+        assert_eq!(inner.min(), 3);
+        assert_eq!(inner.idle_timeout(), Duration::from_millis(30));
+    }
+
+    #[test]
     fn test_should_not_create_at_max() {
         let mut inner = Inner {
             online: true,
@@ -674,8 +794,12 @@ mod test {
         assert!(!inner.full());
 
         // Add 2 idle connections and 1 checked out connection to reach max
-        inner.idle_connections.push(Box::new(Server::default()));
-        inner.idle_connections.push(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
         inner.taken.take(
             FrontendPid::new(),
             BackendPid::for_test(1),
@@ -697,9 +821,15 @@ mod test {
         inner.config.idle_timeout = Duration::from_millis(5_000);
 
         // Add connections to max
-        inner.idle_connections.push(Box::new(Server::default()));
-        inner.idle_connections.push(Box::new(Server::default()));
-        inner.idle_connections.push(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
 
         // Close idle connections - shouldn't close any initially
         inner.close_idle(Instant::now());
@@ -799,7 +929,7 @@ mod test {
         let mut inner = Inner::default();
         let client_id = FrontendPid::new();
         let server_id = BackendPid::for_test(1);
-        let cancel_key = BackendKeyData::legacy(server_id.pid(), 0);
+        let cancel_key = BackendKeyData::legacy(server_id.pid, 0);
 
         assert_eq!(inner.cancel_key(client_id), None);
 
@@ -813,7 +943,7 @@ mod test {
         let mut taken = Taken::default();
         let client_id = FrontendPid::new();
         let server_id = BackendPid::for_test(1);
-        let cancel_key = BackendKeyData::legacy(server_id.pid(), 0);
+        let cancel_key = BackendKeyData::legacy(server_id.pid, 0);
 
         // No mapping yet
         assert_eq!(taken.cancel_key(client_id), None);
@@ -823,7 +953,7 @@ mod test {
 
         // Cancel key should be returned for mapped client, pid matches server_id
         let stored = taken.cancel_key(client_id).unwrap();
-        assert_eq!(stored.pid(), server_id.pid());
+        assert_eq!(stored.pid(), server_id.pid);
         assert_eq!(stored, &cancel_key);
 
         // Different client should return None
@@ -839,13 +969,19 @@ mod test {
 
         assert_eq!(inner.can_remove(), 0); // total=0, min=2
 
-        inner.idle_connections.push(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
         assert_eq!(inner.can_remove(), 0); // total=1, min=2
 
-        inner.idle_connections.push(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
         assert_eq!(inner.can_remove(), 0); // total=2, min=2
 
-        inner.idle_connections.push(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
         assert_eq!(inner.can_remove(), 1); // total=3, min=2
     }
 
@@ -856,7 +992,9 @@ mod test {
 
         assert!(inner.take(&request).unwrap().is_none());
 
-        inner.idle_connections.push(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
         let server = inner.take(&request);
         assert!(server.unwrap().is_some());
         assert_eq!(inner.idle(), 0);
@@ -875,7 +1013,7 @@ mod test {
         });
 
         let server = Box::new(Server::default());
-        inner.put(server, Instant::now()).unwrap();
+        inner.put(server, Instant::now());
 
         assert_eq!(inner.idle(), 0); // Connection given to waiter, not idle
         assert_eq!(inner.checked_out(), 1); // Connection now checked out to waiter
@@ -890,7 +1028,7 @@ mod test {
         let mut inner = Inner::default();
         let server = Box::new(Server::default());
 
-        inner.put(server, Instant::now()).unwrap();
+        inner.put(server, Instant::now());
 
         assert_eq!(inner.idle(), 1); // Connection added to idle pool
         assert_eq!(inner.checked_out(), 0);
@@ -900,8 +1038,12 @@ mod test {
     #[test]
     fn test_dump_idle() {
         let mut inner = Inner::default();
-        inner.idle_connections.push(Box::new(Server::default()));
-        inner.idle_connections.push(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
+        inner
+            .idle_connections
+            .push_back(Box::new(Server::default()));
 
         assert_eq!(inner.idle(), 2);
         inner.dump_idle();
@@ -1027,7 +1169,7 @@ mod test {
         assert_eq!(inner.checked_out(), 0);
 
         let mut taken = Taken::default();
-        taken.take(client, server, BackendKeyData::legacy(server.pid(), 0));
+        taken.take(client, server, BackendKeyData::legacy(server.pid, 0));
 
         inner.set_taken(taken);
         assert_eq!(inner.checked_out(), 1);
@@ -1065,7 +1207,7 @@ mod test {
         assert_eq!(inner.waiting.len(), 3);
 
         let server = Box::new(Server::default());
-        inner.put(server, Instant::now()).unwrap();
+        inner.put(server, Instant::now());
 
         // All waiters should be removed from queue since we tried each one
         assert_eq!(inner.waiting.len(), 0);
@@ -1102,7 +1244,7 @@ mod test {
         assert_eq!(inner.waiting.len(), 2);
 
         let server = Box::new(Server::default());
-        inner.put(server, Instant::now()).unwrap();
+        inner.put(server, Instant::now());
 
         // All waiters should be removed since they were all dropped
         assert_eq!(inner.waiting.len(), 0);
@@ -1125,8 +1267,8 @@ mod test {
         let server1_id = server1.id();
         let server2 = Box::new(Server::default());
         let server2_id = server2.id();
-        inner.idle_connections.push(server1);
-        inner.idle_connections.push(server2);
+        inner.idle_connections.push_back(server1);
+        inner.idle_connections.push_back(server2);
 
         assert_eq!(inner.idle(), 2);
         assert_eq!(inner.checked_out(), 0);

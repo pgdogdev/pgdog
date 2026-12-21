@@ -1,45 +1,30 @@
 //! Table.
 
-use std::time::Duration;
+use std::collections::HashMap;
 
-use pgdog_config::QueryParserEngine;
-use tokio::select;
-use tracing::error;
-
-use crate::backend::pool::Address;
 use crate::backend::replication::publisher::Lsn;
-use crate::backend::replication::publisher::progress::Progress;
-
-use crate::backend::replication::status::TableCopy;
-use crate::backend::{Cluster, Server, ShardedTables};
-use crate::config::config;
+use crate::backend::{Server, ShardedTables};
 use crate::frontend::router::parser::Column;
-use crate::net::replication::StatusUpdate;
 use crate::util::escape_identifier;
 
-use super::super::{
-    Error, TableValidationError, TableValidationErrorKind, subscriber::CopySubscriber,
-};
+use super::super::{Error, TableValidationError, TableValidationErrorKind};
 use super::non_identity_columns_presence::NonIdentityColumnsPresence;
-use super::{Copy, PublicationTable, PublicationTableColumn, ReplicaIdentity, ReplicationSlot};
-use tokio_util::sync::CancellationToken;
+use super::{PublicationTable, PublicationTableColumn, ReplicaIdentity};
 
-use tracing::info;
+pub(crate) type ShardTables = HashMap<usize, Vec<Table>>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Table {
+#[derive(Debug, Clone)]
+pub(crate) struct Table {
     /// Name of the table publication.
-    pub publication: String,
+    pub(crate) publication: String,
     /// Table data.
-    pub table: PublicationTable,
+    pub(crate) table: PublicationTable,
     /// Table replica identity.
-    pub identity: ReplicaIdentity,
+    pub(crate) identity: ReplicaIdentity,
     /// Table columns.
-    pub columns: Vec<PublicationTableColumn>,
+    pub(crate) columns: Vec<PublicationTableColumn>,
     /// Table data as of this LSN.
-    pub lsn: Lsn,
-    /// Query parser engine.
-    pub query_parser_engine: QueryParserEngine,
+    pub(crate) lsn: Lsn,
 }
 
 /// An enumerated view over a subset of a table's columns.
@@ -141,11 +126,7 @@ where
 }
 
 impl Table {
-    pub async fn load(
-        publication: &str,
-        server: &mut Server,
-        query_parser_engine: QueryParserEngine,
-    ) -> Result<Vec<Self>, Error> {
+    pub(crate) async fn load(publication: &str, server: &mut Server) -> Result<Vec<Self>, Error> {
         let tables = PublicationTable::load(publication, server).await?;
         let mut results = vec![];
 
@@ -159,16 +140,14 @@ impl Table {
                 identity,
                 columns,
                 lsn: Lsn::default(),
-                query_parser_engine,
             });
         }
 
         Ok(results)
     }
 
-    /// Key used for duplicate check.
-    pub(super) fn key(&self) -> (String, String) {
-        (self.table.schema.clone(), self.table.name.clone())
+    pub(crate) fn key_ref(&self) -> (&String, &String) {
+        (&self.table.schema, &self.table.name)
     }
 
     /// Check that the table supports replication.
@@ -176,7 +155,7 @@ impl Table {
     /// - FULL (`"f"`): valid — identity comes from `update.old`/`delete.old`, not column metadata.
     /// - NOTHING (`"n"`): permanently invalid — UPDATE/DELETE carry no row identity.
     /// - DEFAULT/INDEX: valid only when at least one column carries `identity = true`.
-    pub fn valid(&self) -> Result<(), TableValidationError> {
+    pub(crate) fn valid(&self) -> Result<(), TableValidationError> {
         match self.identity.identity.as_str() {
             "f" => Ok(()),
             "n" => Err(TableValidationError {
@@ -242,7 +221,7 @@ impl Table {
     /// Generate the query for the insertion. Use all the columns in the query.
     /// The related [bind](crate::net::messages::replication::TupleData::to_bind) should set all
     /// the values in the default column order
-    pub fn insert(&self) -> String {
+    pub(crate) fn insert(&self) -> String {
         format!(
             "INSERT INTO \"{}\".\"{}\" ({}) VALUES ({})",
             escape_identifier(self.table.destination_schema()),
@@ -252,32 +231,53 @@ impl Table {
         )
     }
 
-    /// Generate the upsert query (INSERT … ON CONFLICT DO UPDATE).
-    /// Uses all columns in VALUES; DO UPDATE SET reuses the same `$N` positions — no reindex.
-    /// The related [bind](crate::net::messages::replication::TupleData::to_bind) should set all
-    /// the values in the default column order
-    pub fn upsert(&self) -> String {
+    /// Generate the upsert query:
+    ///
+    /// ```sql
+    /// INSERT [...] ON CONFLICT DO UPDATE SET [...])
+    /// ```
+    ///
+    /// If all columns are covered by a primary key constraint, the statement
+    /// is rewritten to do nothing.
+    ///
+    pub(crate) fn upsert(&self) -> String {
+        let assignments = self.non_identity_columns().into_assignments();
+        let action = if assignments.is_empty() {
+            "DO NOTHING".to_owned()
+        } else {
+            format!("DO UPDATE SET {assignments}")
+        };
         format!(
-            "INSERT INTO \"{}\".\"{}\" ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {}",
+            "INSERT INTO \"{}\".\"{}\" ({}) VALUES ({}) ON CONFLICT ({}) {}",
             escape_identifier(self.table.destination_schema()),
             escape_identifier(self.table.destination_name()),
             self.all_columns().into_names(),
             self.all_columns().into_placeholders(),
             self.identity_columns().into_names(),
-            self.non_identity_columns().into_assignments(),
+            action,
         )
     }
 
     /// Generate the UPDATE query for all columns.
-    /// Identity columns are in the WHERE part and non-identity in the SET part.
+    /// Identity columns are in the WHERE clause and non-identity columns in the SET clause.
+    ///
     /// The related [bind](crate::net::messages::replication::TupleData::to_bind) should set all
-    /// the values in the default column order
-    pub fn update(&self) -> String {
+    /// the values in the default column order.
+    pub(crate) fn update(&self) -> String {
+        let assignments = self.non_identity_columns().into_assignments();
+        let assignments = if assignments.is_empty() {
+            // Key changes use DELETE + INSERT. This statement only runs when the
+            // key is unchanged, so assigning its values preserves the row while
+            // keeping the statement valid and binding every column.
+            self.identity_columns().into_assignments()
+        } else {
+            assignments
+        };
         format!(
             "UPDATE \"{}\".\"{}\" SET {} WHERE {}",
             escape_identifier(self.table.destination_schema()),
             escape_identifier(self.table.destination_name()),
-            self.non_identity_columns().into_assignments(),
+            assignments,
             self.identity_columns().into_predicates(),
         )
     }
@@ -287,9 +287,9 @@ impl Table {
     /// The ordering of columns corresponds with the whole column ordering after filtering
     /// the unchanged-toasted fields.
     ///
-    /// Paired with [`Update::partial_new`](crate::net::messages::replication::Update::partial_new) to
+    /// Paired with [`Update::partial_new`](crate::net::messages::replication::logical::update::Update::partial_new) to
     /// generate proper [bind](crate::net::messages::replication::TupleData::to_bind) with proper order.
-    pub fn update_partial(&self, present: &NonIdentityColumnsPresence) -> String {
+    pub(crate) fn update_partial(&self, present: &NonIdentityColumnsPresence) -> String {
         debug_assert!(
             !present.no_non_identity_present(),
             "update_partial called with no non-identity columns present — would emit empty SET clause"
@@ -312,7 +312,7 @@ impl Table {
     /// Identity columns are in the WHERE part.
     /// Paired with [`Delete::key_non_null`](crate::net::messages::replication::Delete::key_non_null)
     /// to generate proper [bind](crate::net::messages::replication::TupleData::to_bind) with proper order.
-    pub fn delete(&self) -> String {
+    pub(crate) fn delete(&self) -> String {
         format!(
             "DELETE FROM \"{}\".\"{}\" WHERE {}",
             escape_identifier(self.table.destination_schema()),
@@ -322,7 +322,7 @@ impl Table {
     }
 
     /// `INSERT … ON CONFLICT DO NOTHING`. For FULL omni tables; deduplicates overlap-window rows.
-    pub fn upsert_full_identity(&self) -> String {
+    pub(crate) fn upsert_full_identity(&self) -> String {
         format!(
             "INSERT INTO \"{}\".\"{}\" ({}) VALUES ({}) ON CONFLICT DO NOTHING",
             escape_identifier(self.table.destination_schema()),
@@ -334,7 +334,7 @@ impl Table {
 
     /// DELETE for REPLICA IDENTITY FULL tables.
     /// Targets exactly one row via a ctid subquery to handle tables with duplicate rows correctly.
-    pub fn delete_full_identity(&self) -> String {
+    pub(crate) fn delete_full_identity(&self) -> String {
         format!(
             "DELETE FROM \"{}\".\"{}\" WHERE (tableoid, ctid) = {}",
             escape_identifier(self.table.destination_schema()),
@@ -351,7 +351,7 @@ impl Table {
     ///
     /// Targets exactly one row via ctid to handle tables with duplicate rows correctly.
     /// Bind with `full_identity_bind_tuple(&old_full, &update.new)` → 2n params.
-    pub fn update_full_identity(&self) -> String {
+    pub(crate) fn update_full_identity(&self) -> String {
         let n = self.columns.len();
         format!(
             "UPDATE \"{}\".\"{}\" SET {} WHERE (tableoid, ctid) = {}",
@@ -370,7 +370,10 @@ impl Table {
     ///
     /// Targets exactly one row via ctid to handle tables with duplicate rows correctly.
     /// Bind with `full_identity_bind_tuple(&old_full, &partial_new)` → n+k params.
-    pub fn update_full_identity_partial_set(&self, present: &NonIdentityColumnsPresence) -> String {
+    pub(crate) fn update_full_identity_partial_set(
+        &self,
+        present: &NonIdentityColumnsPresence,
+    ) -> String {
         debug_assert!(
             !present.no_non_identity_present(),
             "update_full_identity_partial_set called with no present columns — would emit empty SET clause"
@@ -403,7 +406,7 @@ impl Table {
     }
 
     /// Reload table data inside the transaction.
-    pub async fn reload(&mut self, server: &mut Server) -> Result<(), Error> {
+    pub(crate) async fn reload(&mut self, server: &mut Server) -> Result<(), Error> {
         if !server.in_transaction() {
             return Err(Error::TransactionNotStarted);
         }
@@ -415,12 +418,12 @@ impl Table {
     }
 
     /// `true` when the table uses `REPLICA IDENTITY FULL`.
-    pub fn is_identity_full(&self) -> bool {
+    pub(crate) fn is_identity_full(&self) -> bool {
         self.identity.identity == "f"
     }
 
     /// Check if this table is sharded.
-    pub fn is_sharded(&self, tables: &ShardedTables) -> bool {
+    pub(crate) fn is_sharded(&self, tables: &ShardedTables) -> bool {
         for column in &self.columns {
             let c = Column {
                 name: &column.name,
@@ -435,91 +438,6 @@ impl Table {
 
         false
     }
-
-    pub async fn data_sync(
-        &mut self,
-        source: &Address,
-        source_cluster: &Cluster,
-        dest: &Cluster,
-        cancel: &CancellationToken,
-        tracker: &TableCopy,
-    ) -> Result<Lsn, Error> {
-        info!(
-            "data sync for \"{}\".\"{}\" started [{}]",
-            self.table.schema, self.table.name, source
-        );
-
-        // Sync data using COPY.
-        // Publisher uses COPY [...] TO STDOUT.
-        // Subscriber uses COPY [...] FROM STDIN.
-        let copy = Copy::new(self, config().config.general.resharding_copy_format);
-
-        tracker.update_sql(&copy.statement().copy_out());
-
-        // Create new standalone connection for the copy.
-        // let mut server = Server::connect(source, ServerOptions::new_replication()).await?;
-        let mut copy_sub = CopySubscriber::new(
-            copy.statement(),
-            source_cluster,
-            dest,
-            #[cfg(not(feature = "new_parser"))]
-            self.query_parser_engine,
-        )?;
-        copy_sub.connect().await?;
-
-        // Create sync slot.
-        let mut slot = ReplicationSlot::data_sync(&self.publication, source);
-        slot.connect().await?;
-        self.lsn = slot.create_slot().await?;
-
-        // Reload table info just to be sure it's consistent.
-        self.reload(slot.server()?).await?;
-
-        // Copy rows over.
-        copy.start(slot.server()?).await?;
-        copy_sub.start_copy().await?;
-        let progress = Progress::new_data_sync(&self.table);
-
-        while let Some(data_row) = copy.data(slot.server()?).await? {
-            select! {
-                _ = cancel.cancelled() =>  {
-                    error!("aborting data sync for table {}", self.table);
-
-                    return Err(Error::CopyAborted(self.table.clone()))
-                },
-                result = copy_sub.copy_data(data_row) => {
-                    let (rows, bytes) = result?;
-                    progress.update(copy_sub.bytes_sharded(), slot.lsn().lsn);
-                    tracker.update_progress(bytes, rows);
-                }
-            }
-        }
-
-        copy_sub.copy_done().await?;
-
-        copy_sub.disconnect().await?;
-        progress.done();
-
-        slot.server()?.execute("COMMIT").await?;
-
-        // Close slot.
-        slot.start_replication().await?;
-        slot.status_update(StatusUpdate::new_reply(self.lsn))
-            .await?;
-        slot.stop_replication().await?;
-
-        // Drain slot
-        while slot.replicate(Duration::MAX).await?.is_some() {}
-
-        // Slot is temporary and will be dropped when the connection closes.
-
-        info!(
-            "data sync for \"{}\".\"{}\" finished at lsn {} [{}]",
-            self.table.schema, self.table.name, self.lsn, source
-        );
-
-        Ok(self.lsn)
-    }
 }
 
 #[cfg(test)]
@@ -530,12 +448,8 @@ mod test {
         replication::logical::publisher::queries::{PublicationTableColumn, ReplicaIdentity},
         server::test::test_server,
     };
-    #[cfg(not(feature = "new_parser"))]
-    use pg_query::parse;
-    #[cfg(feature = "new_parser")]
     use pg_raw_parse::parse;
 
-    use crate::config::config;
     use crate::net::messages::replication::logical::tuple_data::{
         TupleData, text_col, toasted_col,
     };
@@ -567,7 +481,6 @@ mod test {
                 })
                 .collect(),
             lsn: Lsn::default(),
-            query_parser_engine: QueryParserEngine::default(),
         }
     }
 
@@ -687,6 +600,41 @@ mod test {
             table.upsert(),
             r#"INSERT INTO "public"."test_table" ("id", "name", "value") VALUES ($1, $2, $3) ON CONFLICT ("id") DO UPDATE SET "name" = $2, "value" = $3"#,
         );
+    }
+
+    #[test]
+    fn test_upsert_all_identity_columns() {
+        for columns in [vec![("id", true)], vec![("a", true), ("b", true)]] {
+            let table = make_table(columns);
+            let sql = table.upsert();
+            assert!(parse(&sql).is_ok(), "upsert: {sql}");
+            assert_eq!(
+                sql,
+                format!(
+                    "{} ON CONFLICT ({}) DO NOTHING",
+                    table.insert(),
+                    table.identity_columns().into_names(),
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn test_update_all_identity_columns() {
+        for (columns, expected) in [
+            (
+                vec![("id", true)],
+                r#"UPDATE "public"."test_table" SET "id" = $1 WHERE "id" = $1"#,
+            ),
+            (
+                vec![("a", true), ("b", true)],
+                r#"UPDATE "public"."test_table" SET "a" = $1, "b" = $2 WHERE "a" = $1 AND "b" = $2"#,
+            ),
+        ] {
+            let sql = make_table(columns).update();
+            assert!(parse(&sql).is_ok(), "update: {sql}");
+            assert_eq!(sql, expected);
+        }
     }
 
     #[test]
@@ -843,13 +791,9 @@ mod test {
         crate::logger();
 
         let mut publication = setup_publication().await;
-        let tables = Table::load(
-            "publication_test",
-            &mut publication.server,
-            config().config.general.query_parser_engine,
-        )
-        .await
-        .unwrap();
+        let tables = Table::load("publication_test", &mut publication.server)
+            .await
+            .unwrap();
 
         assert_eq!(tables.len(), 2);
 
@@ -887,8 +831,48 @@ mod test {
             identity,
             columns,
             lsn: Lsn::default(),
-            query_parser_engine: QueryParserEngine::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn test_all_identity_columns_prepared_statements() {
+        let mut server = test_server().await;
+        server.execute_checked("BEGIN").await.expect("begin");
+        server
+            .execute_checked("CREATE TABLE public.key_only_test (a INT, b INT, PRIMARY KEY (a, b))")
+            .await
+            .expect("create table");
+        let table = load_table(&mut server, "key_only_test").await;
+
+        // Both statements are prepared when a relation enters the stream,
+        // including tables that never receive UPDATEs.
+        for (name, sql) in [
+            ("key_only_upsert", table.upsert()),
+            ("key_only_update", table.update()),
+        ] {
+            server
+                .execute_checked(format!("PREPARE {name} AS {sql}"))
+                .await
+                .expect("prepare key-only statement");
+        }
+        for sql in [
+            "EXECUTE key_only_upsert(1, 2)",
+            "EXECUTE key_only_upsert(1, 2)",
+            "EXECUTE key_only_upsert(1, 3)",
+            "EXECUTE key_only_update(1, 2)",
+            "EXECUTE key_only_update(9, 9)",
+        ] {
+            server
+                .execute_checked(sql)
+                .await
+                .expect("execute statement");
+        }
+        let rows = server
+            .fetch_all::<i64>("SELECT b::bigint FROM public.key_only_test ORDER BY a, b")
+            .await
+            .expect("fetch rows");
+        assert_eq!(rows, vec![2, 3]);
+        server.execute_checked("ROLLBACK").await.expect("rollback");
     }
 
     #[tokio::test]

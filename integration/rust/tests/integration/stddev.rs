@@ -1,6 +1,45 @@
-use crate::setup::{admin_sqlx, connections_sqlx};
+use crate::setup::{admin_sqlx, connection_sqlx_direct, connections_sqlx};
 use rust_decimal::prelude::*;
 use sqlx::{Executor, Pool, Postgres, Row};
+
+#[tokio::test]
+async fn test_variance_sparse_inputs() {
+    let conns = connections_sqlx().await;
+    let postgres = connection_sqlx_direct().await;
+    for data_type in ["int4", "int8", "numeric", "real", "float8"] {
+        let table = format!("test_variance_sparse_{data_type}");
+        setup_schema(&conns, &table, data_type).await;
+        let query = unsafe_sql!(
+            "SELECT var_pop(value), var_samp(value), stddev_pop(value), stddev_samp(value) FROM {table}"
+        );
+        for values in [&[][..], &["NULL"][..], &["42"][..], &["42", "NULL"][..]] {
+            setup_data(&conns, &table, values).await;
+            let expected = postgres
+                .fetch_one(query.clone())
+                .await
+                .expect("PostgreSQL result");
+            let actual = conns[1]
+                .fetch_one(query.clone())
+                .await
+                .expect("sharded result");
+            for column in 0..4 {
+                if matches!(data_type, "real" | "float8") {
+                    assert_eq!(
+                        actual.get::<Option<f64>, _>(column),
+                        expected.get::<Option<f64>, _>(column),
+                        "{data_type}, {values:?}, column {column}"
+                    );
+                } else {
+                    assert_eq!(
+                        actual.get::<Option<Decimal>, _>(column),
+                        expected.get::<Option<Decimal>, _>(column),
+                        "{data_type}, {values:?}, column {column}"
+                    );
+                }
+            }
+        }
+    }
+}
 
 #[tokio::test]
 async fn test_variance_numeric() {
@@ -171,10 +210,10 @@ fn assert_dec_eq(mut actual: Decimal, expected: Decimal) {
 
 async fn setup_schema(conns: &[Pool<Postgres>], table_name: &str, data_type: &str) {
     for conn in conns {
-        conn.execute(&*format!("DROP TABLE IF EXISTS {table_name}"))
+        conn.execute(unsafe_sql!("DROP TABLE IF EXISTS {table_name}"))
             .await
             .unwrap();
-        conn.execute(&*format!(
+        conn.execute(unsafe_sql!(
             "CREATE TABLE {table_name} (customer_id BIGINT NOT NULL, value {data_type})",
         ))
         .await
@@ -185,11 +224,11 @@ async fn setup_schema(conns: &[Pool<Postgres>], table_name: &str, data_type: &st
 
 async fn setup_data<T: std::fmt::Display>(conns: &[Pool<Postgres>], table_name: &str, data: &[T]) {
     for conn in conns {
-        conn.execute(&*format!("TRUNCATE TABLE {table_name}"))
+        conn.execute(unsafe_sql!("TRUNCATE TABLE {table_name}"))
             .await
             .unwrap();
         for (i, value) in data.iter().enumerate() {
-            conn.execute(&*format!(
+            conn.execute(unsafe_sql!(
                 "INSERT INTO {table_name} (customer_id, value) VALUES ({i}, {value})"
             ))
             .await

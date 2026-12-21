@@ -1,16 +1,23 @@
+mod benchmark_simd;
+mod distance_simd_rust;
+mod vector;
+
 use std::{collections::HashSet, str::from_utf8};
 
-use pgdog_config::ShardedTableConfig;
+use pgdog_config::{
+    FlexibleType, ShardedMappingConfig, ShardedMappingDeprecated, ShardedMappingKindDeprecated,
+    ShardedMappingList, ShardedMappingRange, ShardedTableConfig,
+};
 use rand::seq::SliceRandom;
 
-use crate::config::{
-    ShardedMappingConfig, ShardedMappingDeprecated, ShardedMappingKindDeprecated,
-    ShardedMappingList, ShardedMappingRange,
-};
 use crate::{
-    backend::server::test::test_server,
-    config::FlexibleType,
-    net::{Bind, DataRow, Execute, FromBytes, Parse, Protocol, Query, Sync, bind::Parameter},
+    backend::{ShardingSchema, server::test::test_server},
+    config::DataType,
+    frontend::router::parser::Shard,
+    net::{
+        Bind, DataRow, Execute, FromBytes, Parse, Protocol, Query, Sync, bind::Parameter,
+        messages::Format,
+    },
 };
 
 use super::*;
@@ -89,11 +96,6 @@ async fn test_shard_varchar() {
 }
 
 fn assert_shard(val: &[u8], expected_shard: usize) {
-    let schema = ShardingSchema {
-        shards: 3,
-        ..Default::default()
-    };
-
     let table = ShardedTable {
         data_type: DataType::Varchar,
         ..Default::default()
@@ -102,8 +104,6 @@ fn assert_shard(val: &[u8], expected_shard: usize) {
     assert_eq!(varchar(val) as usize % 3, expected_shard);
 
     let s = from_utf8(val).unwrap();
-    let shard = shard_str(s, &schema, &vec![], 0);
-    assert_eq!(shard, Shard::Direct(expected_shard));
     let shard = shard_value(
         s,
         &crate::config::DataType::Varchar,
@@ -547,7 +547,11 @@ fn make_sharding_schema(
         users_path: PathBuf::new(),
         ..Default::default()
     });
-    databases.cluster(("user", "db")).unwrap().sharding_schema()
+    databases
+        .cluster(("user", "db"))
+        .unwrap()
+        .sharding_schema()
+        .clone()
 }
 
 fn route(schema: &ShardingSchema, table_name: &str, value: i64) -> Shard {

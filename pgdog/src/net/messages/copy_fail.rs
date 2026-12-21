@@ -1,15 +1,15 @@
 use super::{code, prelude::*};
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct CopyFail {
+pub(crate) struct CopyFail {
     error: Bytes,
 }
 
 impl CopyFail {
-    pub fn new(error: impl ToString) -> Self {
-        let error = error.to_string();
+    #[cfg(test)]
+    pub(crate) fn new(error: impl AsRef<str>) -> Self {
         Self {
-            error: Bytes::from(format!("{}\0", error)),
+            error: super::c_string_bytes(error.as_ref()),
         }
     }
 }
@@ -38,7 +38,7 @@ impl Protocol for CopyFail {
 }
 
 impl CopyFail {
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.error.len() + 4
     }
 }

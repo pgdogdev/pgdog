@@ -4,7 +4,7 @@ use crate::frontend::router::parser::Cache;
 
 use super::prelude::*;
 
-pub struct ShowQueryCache {
+pub(crate) struct ShowQueryCache {
     filter: String,
 }
 
@@ -35,23 +35,23 @@ impl Command for ShowQueryCache {
                 Field::numeric("direct"),
                 Field::numeric("multi"),
             ])
-            .message()?,
+            .message(),
         ];
 
-        queries.sort_by_cached_key(|v| v.1.stats.lock().hits);
+        queries.sort_by_cached_key(|v| v.1.stats().hits);
 
         for query in queries.into_iter().rev() {
             if !self.filter.is_empty() && !query.0.to_lowercase().contains(&self.filter) {
                 continue;
             }
             let mut data_row = DataRow::new();
-            let stats = { *query.1.stats.lock() };
+            let stats = query.1.stats();
             data_row
                 .add(&*query.0)
                 .add(stats.hits)
                 .add(stats.direct)
                 .add(stats.multi);
-            messages.push(data_row.message()?);
+            messages.push(data_row.message());
         }
 
         Ok(messages)
@@ -71,7 +71,7 @@ mod test {
     async fn test_show_query_cache() {
         let cache = Cache::get();
         let mut prepared_statements = PreparedStatements::default();
-        let ctx = AstContext::empty();
+        let ctx = AstContext::default();
 
         for q in 0..5 {
             cache

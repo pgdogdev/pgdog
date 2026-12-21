@@ -92,3 +92,13 @@ CREATE TABLE pgdog_schema_test.partitioned_identity_compound_p2
 CREATE TABLE pgdog_schema_test.partitioned_identity_compound_p3
     PARTITION OF pgdog_schema_test.partitioned_identity_compound
     FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+
+-- Schema sync removes the identity declaration from the source id column.
+CREATE TABLE pgdog_schema_test.compound_identity_pk (
+    tenant_id BIGINT NOT NULL,
+    id BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id, id)
+);
+
+-- Explicit omnisharding overrides the column-only tenant_id sharding rule.
+CREATE TABLE pgdog_schema_test.omni_pk (tenant_id BIGINT PRIMARY KEY);

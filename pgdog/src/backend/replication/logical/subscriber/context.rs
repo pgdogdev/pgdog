@@ -5,19 +5,20 @@ use crate::{
     backend::Cluster,
     frontend::{
         BufferedQuery, ClientRequest, Command, PreparedStatements, Router, RouterContext,
-        client::Sticky,
+        client::{QueryTimestamps, Sticky},
         router::{
             parser::{AstContext, Cache, Shard},
             sharding::lookup,
         },
     },
-    net::{Bind, Parameters, Parse, replication::TupleData},
+    net::{Bind, Parse, replication::TupleData},
+    parameters::ParameterStore,
 };
 
 /// Holds the pre-computed `Bind` message and destination `Shard` for a single replication event.
 /// Build with `new`; pass to the subscriber's send path to apply the event to the correct shard.
 #[derive(Debug)]
-pub struct StreamContext {
+pub(crate) struct StreamContext {
     bind: Bind,
     shard: Shard,
 }
@@ -27,7 +28,11 @@ impl StreamContext {
     ///
     /// Runs the router to resolve the destination shard. Returns an error if
     /// routing fails (e.g. unparseable query, wrong command type).
-    pub async fn new(cluster: &Cluster, tuple: &TupleData, stmt: &Parse) -> Result<Self, Error> {
+    pub(crate) async fn new(
+        cluster: &Cluster,
+        tuple: &TupleData,
+        stmt: &Parse,
+    ) -> Result<Self, Error> {
         let bind = tuple.to_bind(stmt.name());
         let shard = Self::resolve_shard(cluster, &bind, stmt).await?;
         Ok(Self { bind, shard })
@@ -40,21 +45,21 @@ impl StreamContext {
     /// logic can be read, tested, and changed independently of bind construction.
     async fn resolve_shard(cluster: &Cluster, bind: &Bind, stmt: &Parse) -> Result<Shard, Error> {
         lazy_static! {
-            static ref PARAMS: Parameters = Parameters::default();
+            static ref PARAMS: ParameterStore = ParameterStore::default();
         }
 
         let parse = stmt.clone();
         let mut request = ClientRequest::from(vec![parse.clone().into(), bind.clone().into()]);
 
-        let ast_context = AstContext::from_cluster(cluster, &PARAMS);
-        let ast = Cache::get().query(
+        let ast_context = AstContext::from_cluster(cluster, &PARAMS, QueryTimestamps::now());
+        let entry = Cache::get().query(
             &BufferedQuery::Prepared(parse),
             &ast_context,
             &mut PreparedStatements::default(),
         )?;
-        request.ast = Some(ast);
+        request.ast = Some(entry.ast);
 
-        let router_context = RouterContext::new(&request, cluster, &PARAMS, None, Sticky::new())?;
+        let router_context = RouterContext::new(&request, cluster, &*PARAMS, None, Sticky::new())?;
         let mut router = Router::new();
         router.query(router_context)?;
 
@@ -69,7 +74,7 @@ impl StreamContext {
                 .await
                 .map_err(|err| Error::Lookup(err.message.clone()))?;
             let router_context =
-                RouterContext::new(&request, cluster, &PARAMS, None, Sticky::new())?
+                RouterContext::new(&request, cluster, &*PARAMS, None, Sticky::new())?
                     .with_resolved_lookups(resolved);
             router.query(router_context)?;
 
@@ -86,19 +91,14 @@ impl StreamContext {
         }
     }
 
-    /// The `Bind` message to send to the destination.
-    pub fn bind(&self) -> &Bind {
-        &self.bind
-    }
-
     /// Consume the context into the routed shard and the `Bind`, so
     /// the send path owns the message without cloning it.
-    pub fn into_parts(self) -> (Shard, Bind) {
+    pub(crate) fn into_parts(self) -> (Shard, Bind) {
         (self.shard, self.bind)
     }
 
     /// The shard(s) the statement should be routed to.
-    pub fn shard(&self) -> &Shard {
+    pub(crate) fn shard(&self) -> &Shard {
         &self.shard
     }
 }
@@ -117,7 +117,6 @@ mod test {
             Column, Identifier, TupleData, text_col, toasted_col,
         },
     };
-    use pgdog_config::QueryParserEngine;
     use pgdog_postgres_types::{Format, Oid};
 
     use super::*;
@@ -147,7 +146,6 @@ mod test {
                 })
                 .collect(),
             lsn: Default::default(),
-            query_parser_engine: QueryParserEngine::default(),
         }
     }
 
@@ -183,9 +181,9 @@ mod test {
         let parse = Parse::new_anonymous("INSERT INTO sharded (id) VALUES ($1)");
 
         let ctx = StreamContext::new(&cluster, &tuple, &parse).await.unwrap();
-        assert_eq!(ctx.bind().parameter_format(0).unwrap(), Format::Binary);
+        assert_eq!(ctx.bind.parameter_format(0).unwrap(), Format::Binary);
         assert_eq!(
-            ctx.bind().parameter(0).unwrap().unwrap().data(),
+            ctx.bind.parameter(0).unwrap().unwrap().data(),
             &id.to_be_bytes()
         );
         assert!(matches!(ctx.shard(), Shard::Direct(_)));

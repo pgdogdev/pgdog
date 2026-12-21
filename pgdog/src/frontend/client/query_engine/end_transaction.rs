@@ -1,37 +1,37 @@
-use crate::net::{CommandComplete, NoticeResponse, Protocol, ReadyForQuery};
+use tokio::time::Instant;
 
+use crate::net::NoticeResponse;
+
+use super::fake::{FakeCommand, FakeResponse};
 use super::*;
 
 impl QueryEngine {
     pub(super) async fn end_not_connected(
         &mut self,
         context: &mut QueryEngineContext<'_>,
+        client_request: &ClientRequest,
         rollback: bool,
-        extended: bool,
     ) -> Result<(), Error> {
-        let bytes_sent = if extended {
-            self.extended_transaction_reply(context, false, rollback)
-                .await?
-        } else {
-            let cmd = if rollback {
-                CommandComplete::new_rollback()
-            } else {
-                CommandComplete::new_commit()
-            };
-            let mut messages = if !context.in_transaction() {
-                vec![NoticeResponse::from(ErrorResponse::no_transaction()).message()?]
-            } else {
-                vec![]
-            };
-            messages.push(cmd.message()?);
-            messages.push(ReadyForQuery::idle().message()?);
+        let executable = client_request.is_executable();
 
-            context.stream.send_many(&messages).await?
-        };
+        let mut command = FakeCommand::new(if rollback { "ROLLBACK" } else { "COMMIT" });
+        if !context.in_transaction() {
+            command = command.with_notice(NoticeResponse::from(ErrorResponse::no_transaction()));
+        }
+        if executable {
+            for status in context.params.transaction_end_status(rollback) {
+                command = command.with_parameter_status(status, None);
+            }
+            self.backend.end_transaction();
+            context.transaction = None; // Clear transaction state
+        }
 
-        self.stats.sent(bytes_sent);
-        self.begin_stmt = None;
-        context.transaction = None; // Clear transaction state
+        self.fake_command_response(
+            context,
+            &client_request.messages,
+            &FakeResponse::new([command]),
+        )
+        .await?;
 
         if rollback {
             self.notify_buffer.clear();
@@ -43,55 +43,64 @@ impl QueryEngine {
     pub(super) async fn end_connected(
         &mut self,
         context: &mut QueryEngineContext<'_>,
+        // FIXME(sage): Remove mut
+        client_request: &mut ClientRequest,
         rollback: bool,
-        extended: bool,
     ) -> Result<(), Error> {
-        self.backend.transaction_params_hook(rollback);
+        self.backend.transaction_complete(rollback);
         let cluster = self.backend.cluster()?;
 
         // If we experienced an error and client
         // tries to commit transaction anyway,
         // we rollback to prevent cross-shard inconsistencies.
         if context.in_error() && !rollback {
+            self.temp_tables.finish_transaction(true);
             self.backend.execute("ROLLBACK").await?;
 
             // Update stats.
-            self.stats.query();
-            self.stats.transaction(true);
+            let now = Instant::now();
+            self.stats.query(now);
+            self.stats.transaction(true, now);
 
             // Disconnect from servers.
-            self.cleanup_backend(context)?;
+            self.cleanup_backend(context).await?;
 
             // Tell client we finished the transaction.
-            self.end_not_connected(context, true, extended).await?;
+            self.end_not_connected(context, client_request, true)
+                .await?;
 
             return Ok(());
         }
 
-        // 2pc is used only for writes and is not needed for rollbacks.
+        // 2pc is used for cross-shard writes and is not needed for rollbacks.
         let two_pc = cluster.two_pc_enabled()
-            && context.client_request.route().is_write()
+            && client_request.route().is_write()
             && !rollback
-            && context.transaction().map(|t| t.write()).unwrap_or(false);
+            && context.transaction().map(|t| t.write()).unwrap_or(false)
+            && self.backend.connected_servers() > 1;
+
+        self.temp_tables.finish_transaction(rollback);
 
         if two_pc {
             self.end_two_pc(false).await?;
 
             // Update stats.
-            self.stats.query();
-            self.stats.transaction(true);
+            let now = Instant::now();
+            self.stats.query(now);
+            self.stats.transaction(true, now);
 
             // Disconnect from servers.
-            self.cleanup_backend(context)?;
+            self.cleanup_backend(context).await?;
 
             // Tell client we finished the transaction.
-            self.end_not_connected(context, false, extended).await?;
+            self.end_not_connected(context, client_request, false)
+                .await?;
         } else {
             if rollback {
                 self.notify_buffer.clear();
             }
             context.rollback = rollback;
-            self.execute(context).await?;
+            self.execute(context, client_request, None).await?;
         }
 
         Ok(())
@@ -102,6 +111,8 @@ impl QueryEngine {
 
         if rollback {
             self.backend.execute("ROLLBACK").await?;
+            self.backend.end_transaction();
+            self.two_pc.reset();
             return Ok(());
         }
 
@@ -126,6 +137,7 @@ impl QueryEngine {
 
         // Remove transaction from 2pc state manager.
         self.two_pc.done().await?;
+        self.backend.end_transaction();
 
         Ok(())
     }
@@ -135,8 +147,8 @@ impl QueryEngine {
 mod tests {
     use super::*;
     use crate::config::load_test;
-    use crate::frontend::client::TransactionType;
-    use crate::net::Stream;
+    use crate::frontend::client::{Transaction, TransactionType};
+    use crate::net::{Query, Stream};
 
     #[tokio::test]
     async fn test_transaction_state_not_cleared() {
@@ -145,19 +157,28 @@ mod tests {
         // Create a test client with DevNull stream (doesn't require real I/O)
         let mut client =
             crate::frontend::Client::new_test(Stream::dev_null(), Parameters::default());
-        client.transaction = Some(TransactionType::ReadWrite);
+        client.transaction = Some(Transaction::new(TransactionType::ReadWrite));
 
         // Create a default query engine (avoids backend connection)
         let mut engine = QueryEngine::from_client(&client).unwrap();
         // state copied from client
-        let mut context = QueryEngineContext::new(&mut client);
-        let result = engine.end_not_connected(&mut context, false, false).await;
+        let (mut context, client_request) = QueryEngineContext::new(&mut client);
+        client_request.messages.push(Query::new("COMMIT").into());
+
+        let result = engine
+            .end_not_connected(&mut context, client_request, false)
+            .await;
         assert!(result.is_ok(), "end_transaction should succeed");
 
         assert_eq!(
-            context.transaction, None,
-            "Transaction state should be None, but is {:?}",
-            context.transaction
+            context
+                .transaction
+                .map(|transaction| transaction.transaction_type()),
+            None,
+            "transaction state should be cleared, but is {:?}",
+            context
+                .transaction
+                .map(|transaction| transaction.transaction_type())
         );
     }
 }

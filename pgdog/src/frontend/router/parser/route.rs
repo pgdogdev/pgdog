@@ -1,16 +1,24 @@
-use std::{fmt::Display, ops::Deref};
-
-use lazy_static::lazy_static;
+use std::{fmt::Display, ops::Deref, sync::Arc};
 
 use super::{
-    Aggregate, DistinctBy, Limit, OrderBy, explain_trace::ExplainTrace,
-    rewrite::statement::aggregate::AggregateRewritePlan, statement::AdvisoryLocks,
+    Aggregate, DistinctBy, Limit, OrderBy, StatementType, advisory_lock::AdvisoryLocks,
+    explain_trace::ExplainTrace, rewrite::statement::projection::ProjectionRewritePlan,
 };
-use crate::frontend::router::sharding::PendingLookup;
+use crate::frontend::{client::query_engine::TempTableChange, router::sharding::PendingLookup};
+use lazy_static::lazy_static;
+
+/// Table changes identified by the query parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TableChange {
+    #[default]
+    None,
+    Created,
+    Dropped(u32),
+}
 
 /// The shard destination for a query.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Ord, Eq, Hash, Default)]
-pub enum Shard {
+pub(crate) enum Shard {
     /// Connect to one shard (aka direct-to-shard).
     ///
     /// Shards are numbered 0 to n - 1, inclusively.
@@ -42,23 +50,13 @@ impl Display for Shard {
 
 impl Shard {
     /// Returns true if this is an all-shard query.
-    pub fn is_all(&self) -> bool {
+    pub(crate) fn is_all(&self) -> bool {
         matches!(self, Shard::All)
     }
 
-    /// Create new direct-to-shard mapping.
-    pub fn new_direct(shard: usize) -> Self {
-        Self::Direct(shard)
-    }
-
     /// Returns true if this is a direct-to-shard mapping.
-    pub fn is_direct(&self) -> bool {
+    pub(crate) fn is_direct(&self) -> bool {
         matches!(self, Self::Direct(_))
-    }
-
-    /// Create new all shard mapping.
-    pub fn new_all(&self) -> Self {
-        Self::All
     }
 }
 
@@ -86,13 +84,28 @@ impl From<Vec<usize>> for Shard {
 
 /// Path a query should take and any transformations
 /// that should be applied to the response.
-#[derive(Debug, Clone, Default, PartialEq, derive_builder::Builder)]
-pub struct Route {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Route {
     /// Computed shard. This is where the query carrying
     /// this route will go no matter what.
     shard: ShardWithPriority,
-    /// Is this query a read, e.g. SELECT.
+    /// Is this query a read, e.g. SELECT. This is the primary/replica
+    /// routing decision: a `SELECT` inside a read/write transaction is
+    /// marked as a write under the conservative read/write strategy so it
+    /// runs on the primary, without becoming a mutation.
     read: bool,
+    /// Does this statement change data or schema. Unlike `read`, this is a
+    /// property of the statement itself and is what decides whether an
+    /// omnisharded statement must reach every shard.
+    ///
+    /// Conservatively `true` for every non-`SELECT` command built with
+    /// [`Route::write`] (DML, DDL, `SET`, `SHOW`, `BEGIN`, ...). For a
+    /// `SELECT` it is a best-effort classification of the statement text:
+    /// data-modifying CTEs, locking clauses (`FOR UPDATE`), the write
+    /// functions in `function.rs` (`nextval`, `setval`) and advisory locks.
+    /// A user-defined function with side effects is not detected and is
+    /// treated as a read.
+    mutates: bool,
     /// `ORDER BY` clause, transformed into something
     /// we can quickly use to sort the result.
     order_by: Vec<OrderBy>,
@@ -106,19 +119,19 @@ pub struct Route {
     advisory_locks: AdvisoryLocks,
     /// `DISTINCT` clause, if set.
     distinct: Option<DistinctBy>,
-    /// Rewrites performed by the aggregate rewriter; adds
-    /// helper columns to this query so we can compute things
-    /// like avg() or variance().
-    rewrite_plan: AggregateRewritePlan,
+    /// Shared metadata for temporary cross-shard projections, absent on the common path.
+    pub(crate) projection_rewrite_plan: Option<Arc<ProjectionRewritePlan>>,
     /// Our query explain plan. We attach
     /// this to the `EXPLAIN` output.
-    explain: Option<ExplainTrace>,
+    explain: Option<Box<ExplainTrace>>,
     /// This query is a `ROLLBACK SAVEPOINT` command.
     /// Nasty one.
     rollback_savepoint: bool,
     /// This query will be routed using schema-based sharding
     /// and will only go to one shard, always.
     search_path_driven: bool,
+    /// This query is being run on a database that solely has `sharded_schemas` configured.
+    pub(crate) sharded_schema_only: bool,
     /// This query is a DDL statement. We will need to
     /// reload the schema from Postgres once this runs.
     schema_changed: bool,
@@ -129,6 +142,14 @@ pub struct Route {
     /// The query engine resolves them and routes the query again;
     /// the query doesn't execute while any are unresolved.
     pending_lookups: Vec<PendingLookup>,
+    /// The temporary table being created/dropped if present
+    pub(in crate::frontend) temp_table_change: Option<Box<TempTableChange>>,
+    stmt_type: Option<StatementType>,
+    table_change: TableChange,
+    /// Minimum replica LSN in its 64-bit representation.
+    pub(crate) lsn: Option<u64>,
+    /// Backend label requested by a routing comment.
+    pub(crate) label: Option<String>,
 }
 
 impl Display for Route {
@@ -158,12 +179,13 @@ impl Route {
             aggregate,
             limit,
             distinct,
+            stmt_type: Some(StatementType::Dml),
             ..Default::default()
         }
     }
 
     /// A query that should go to a replica.
-    pub fn read(shard: ShardWithPriority) -> Self {
+    pub(crate) fn read(shard: ShardWithPriority) -> Self {
         Self {
             shard,
             read: true,
@@ -172,27 +194,44 @@ impl Route {
     }
 
     /// A write query.
-    pub fn write(shard: ShardWithPriority) -> Self {
+    pub(crate) fn write(shard: ShardWithPriority) -> Self {
         Self {
             shard,
+            mutates: true,
             ..Default::default()
         }
     }
 
     /// Returns true if this is a query that
     /// can be sent to a replica.
-    pub fn is_read(&self) -> bool {
+    pub(crate) fn is_read(&self) -> bool {
         self.read
     }
 
     /// Returns true if this query can only be sent
     /// to a primary.
-    pub fn is_write(&self) -> bool {
+    pub(crate) fn is_write(&self) -> bool {
         !self.is_read()
     }
 
+    /// Returns true if the statement changes data or schema, independently
+    /// of where it is routed. A read forced onto the primary by a
+    /// read/write transaction is not a mutation.
+    ///
+    /// For `SELECT` this is best-effort: see the `mutates` field docs for
+    /// what is and isn't detected.
+    pub(crate) fn mutates(&self) -> bool {
+        self.mutates
+    }
+
+    /// Set whether the statement changes data or schema.
+    pub(crate) fn with_mutates(mut self, mutates: bool) -> Self {
+        self.mutates = mutates;
+        self
+    }
+
     /// Sharding key lookups that missed the cache while routing.
-    pub fn pending_lookups(&self) -> &[PendingLookup] {
+    pub(crate) fn pending_lookups(&self) -> &[PendingLookup] {
         &self.pending_lookups
     }
 
@@ -201,57 +240,60 @@ impl Route {
     }
 
     /// Get shard if any.
-    pub fn shard(&self) -> &Shard {
+    pub(crate) fn shard(&self) -> &Shard {
         &self.shard
     }
 
-    pub fn shard_with_priority(&self) -> &ShardWithPriority {
+    pub(crate) fn shard_with_priority(&self) -> &ShardWithPriority {
         &self.shard
     }
 
     /// Returns true if this query should go to all shards.
-    pub fn is_all_shards(&self) -> bool {
+    pub(crate) fn is_all_shards(&self) -> bool {
         matches!(*self.shard, Shard::All)
     }
 
     /// Returns true if this query should be sent to multiple
     /// but not all shards.
-    pub fn is_multi_shard(&self) -> bool {
+    pub(crate) fn is_multi_shard(&self) -> bool {
         matches!(*self.shard, Shard::Multi(_))
     }
 
     /// Returns true if this query should be sent to
     /// more than one shard.
-    pub fn is_cross_shard(&self) -> bool {
+    pub(crate) fn is_cross_shard(&self) -> bool {
         self.is_all_shards() || self.is_multi_shard()
     }
 
-    pub fn order_by(&self) -> &[OrderBy] {
+    pub(crate) fn order_by(&self) -> &[OrderBy] {
         &self.order_by
     }
 
-    pub fn aggregate(&self) -> &Aggregate {
-        &self.aggregate
+    pub(crate) fn set_order_by(&mut self, order_by: Vec<OrderBy>) {
+        self.order_by = order_by;
     }
 
-    pub fn aggregate_mut(&mut self) -> &mut Aggregate {
-        &mut self.aggregate
+    pub(crate) fn aggregate(&self) -> &Aggregate {
+        self.projection_rewrite_plan
+            .as_deref()
+            .and_then(ProjectionRewritePlan::aggregate)
+            .unwrap_or(&self.aggregate)
     }
 
     /// Set shard on this route, along with reasoning
     /// for that shard selection.
-    pub fn set_shard(&mut self, shard: ShardWithPriority) {
+    pub(crate) fn set_shard(&mut self, shard: ShardWithPriority) {
         self.shard = shard;
     }
 
     /// Same as [`Self::set_shard`].
-    pub fn with_shard(mut self, shard: ShardWithPriority) -> Self {
+    pub(crate) fn with_shard(mut self, shard: ShardWithPriority) -> Self {
         self.set_shard(shard);
         self
     }
 
     /// Set the omnisharded flag on this route.
-    pub fn with_omnisharded(mut self, omnisharded: bool) -> Self {
+    pub(crate) fn with_omnisharded(mut self, omnisharded: bool) -> Self {
         self.omnisharded = omnisharded;
         self
     }
@@ -262,25 +304,37 @@ impl Route {
     /// and can be load-balanced across shards or has to be sent to all shards
     /// if it's a write.
     ///
-    pub fn is_omnisharded(&self) -> bool {
+    pub(crate) fn is_omnisharded(&self) -> bool {
         self.omnisharded
     }
 
-    pub fn is_schema_changed(&self) -> bool {
+    pub(crate) fn is_schema_changed(&self) -> bool {
         self.schema_changed
     }
 
-    pub fn with_schema_changed(mut self, changed: bool) -> Self {
+    pub(crate) fn with_schema_changed(mut self, changed: bool) -> Self {
         self.schema_changed = changed;
         self
     }
 
-    pub fn set_search_path_driven(&mut self, schema_driven: bool) {
+    pub(crate) fn set_search_path_driven(&mut self, schema_driven: bool) {
         self.search_path_driven = schema_driven;
     }
 
-    pub fn is_search_path_driven(&self) -> bool {
+    pub(crate) fn is_search_path_driven(&self) -> bool {
         self.search_path_driven
+    }
+
+    /// Whether an omnisharded mutation must reach every shard to remain consistent.
+    ///
+    /// Only statements that change data or schema (`mutates`) need full
+    /// coverage. A read of an omnisharded table can be served by any single
+    /// shard, even when a read/write transaction routes it to the primary
+    /// (`is_write()`), because every shard holds the same rows.
+    ///
+    /// If the database is configured *only* with schema sharding, we don't run any checks.
+    pub(crate) fn requires_full_shard_coverage(&self) -> bool {
+        self.is_omnisharded() && self.mutates() && !self.sharded_schema_only
     }
 
     /// Return true if this route requires result set manipulation to
@@ -293,10 +347,11 @@ impl Route {
     /// 3. `DISTINCT` clause
     /// 4. `LIMIT` or `OFFSET` clause
     ///
-    pub fn should_buffer(&self) -> bool {
+    pub(crate) fn requires_post_processing(&self) -> bool {
         !self.order_by().is_empty()
             || !self.aggregate().is_empty()
             || self.distinct().is_some()
+            || self.limit().limit.is_some()
             || self.limit().offset.is_some()
     }
 
@@ -308,86 +363,97 @@ impl Route {
         self.limit = limit;
     }
 
-    pub fn with_read(mut self, read: bool) -> Self {
+    pub(crate) fn with_read(mut self, read: bool) -> Self {
         self.set_read(read);
         self
     }
 
-    pub fn set_read(&mut self, read: bool) {
+    pub(crate) fn set_read(&mut self, read: bool) {
         self.read = read;
     }
 
-    pub fn explain(&self) -> Option<&ExplainTrace> {
-        self.explain.as_ref()
+    #[cfg(test)]
+    pub(crate) fn explain(&self) -> Option<&ExplainTrace> {
+        self.explain.as_deref()
     }
 
-    pub fn set_explain(&mut self, trace: ExplainTrace) {
-        self.explain = Some(trace);
+    pub(crate) fn set_explain(&mut self, trace: ExplainTrace) {
+        self.explain = Some(Box::new(trace));
     }
 
-    pub fn take_explain(&mut self) -> Option<ExplainTrace> {
-        self.explain.take()
+    pub(crate) fn take_explain(&mut self) -> Option<ExplainTrace> {
+        self.explain.take().map(|trace| *trace)
     }
 
-    pub fn with_rollback_savepoint(mut self, rollback: bool) -> Self {
+    pub(crate) fn with_rollback_savepoint(mut self, rollback: bool) -> Self {
         self.rollback_savepoint = rollback;
         self
     }
 
-    pub fn rollback_savepoint(&self) -> bool {
+    pub(crate) fn rollback_savepoint(&self) -> bool {
         self.rollback_savepoint
     }
 
-    pub fn with_advisory_locks(mut self, locks: AdvisoryLocks) -> Self {
+    pub(crate) fn with_advisory_locks(mut self, locks: AdvisoryLocks) -> Self {
         self.advisory_locks = locks;
         self
     }
 
-    pub fn set_advisory_locks(&mut self, locks: AdvisoryLocks) {
-        self.advisory_locks = locks;
-    }
-
-    pub fn advisory_locks(&self) -> &AdvisoryLocks {
+    pub(crate) fn advisory_locks(&self) -> &AdvisoryLocks {
         &self.advisory_locks
-    }
-
-    /// True when the statement acquires an advisory lock whose lifetime outlives
-    /// a single transaction — the client must stay pinned to the same backend.
-    pub fn is_lock_session(&self) -> bool {
-        self.advisory_locks.has_lock()
-    }
-
-    /// True when the statement only releases advisory locks — safe to unpin.
-    pub fn is_unlock_session(&self) -> bool {
-        !self.advisory_locks.is_empty() && !self.advisory_locks.has_lock()
-    }
-
-    /// Tri-state used by `connect.rs` / tests:
-    /// `Some(true)` — lock, `Some(false)` — unlock, `None` — no advisory lock activity.
-    pub fn lock_session(&self) -> Option<bool> {
-        if self.is_lock_session() {
-            Some(true)
-        } else if self.is_unlock_session() {
-            Some(false)
-        } else {
-            None
-        }
     }
 
     pub(crate) fn distinct(&self) -> &Option<DistinctBy> {
         &self.distinct
     }
 
-    pub fn should_2pc(&self) -> bool {
+    pub(crate) fn should_2pc(&self) -> bool {
         self.is_cross_shard() && self.is_write()
     }
 
-    pub(crate) fn aggregate_rewrite_plan(&self) -> &AggregateRewritePlan {
-        &self.rewrite_plan
+    pub(super) fn with_temp_table_change(mut self, temp_table: Option<TempTableChange>) -> Self {
+        self.temp_table_change = temp_table.map(Box::new);
+        self
     }
 
-    pub(crate) fn set_rewrite_plan(&mut self, plan: AggregateRewritePlan) {
-        self.rewrite_plan = plan;
+    pub(super) fn ddl(mut self) -> Self {
+        self.stmt_type = Some(StatementType::Ddl);
+        self
+    }
+
+    pub(super) fn dml(mut self) -> Self {
+        self.stmt_type = Some(StatementType::Dml);
+        self
+    }
+
+    pub(crate) fn statement_type(&self) -> Option<StatementType> {
+        self.stmt_type
+    }
+
+    pub(super) fn with_table_change(mut self, table_change: TableChange) -> Self {
+        self.table_change = table_change;
+        self
+    }
+
+    pub(crate) fn table_change(&self) -> TableChange {
+        self.table_change
+    }
+
+    pub(super) fn transaction_control(mut self) -> Self {
+        self.stmt_type = Some(StatementType::TransactionControl);
+        self
+    }
+
+    pub(super) fn session_control(mut self) -> Self {
+        self.stmt_type = Some(StatementType::SessionControl);
+        self
+    }
+
+    pub(crate) fn needs_backend(&self) -> bool {
+        matches!(
+            self.stmt_type,
+            None | Some(StatementType::Dml | StatementType::Ddl)
+        ) || self.rollback_savepoint
     }
 }
 
@@ -399,7 +465,7 @@ impl Route {
 /// These are ranked from least priority to highest
 /// priority.
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Default)]
-pub enum ShardSource {
+pub(crate) enum ShardSource {
     #[default]
     DefaultUnset,
     Table(TableReason),
@@ -411,15 +477,8 @@ pub enum ShardSource {
     Override(OverrideReason),
 }
 
-impl ShardSource {
-    pub fn is_round_robin(&self) -> bool {
-        matches!(self, Self::RoundRobin(_))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd)]
-pub enum RoundRobinReason {
-    PrimaryShardedTableInsert,
+pub(crate) enum RoundRobinReason {
     Omni,
     NotExecutable,
     NoTable,
@@ -427,38 +486,39 @@ pub enum RoundRobinReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd)]
-pub enum OverrideReason {
+pub(crate) enum OverrideReason {
+    AdvisoryLock,
     DryRun,
     ParserDisabled,
-    Transaction,
+    CrossShardTransaction,
     OnlyOneShard,
-    RewriteUpdate,
     CrossShardFunction,
     CanonicalSchemaInfo,
+    Copy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd)]
-pub enum TableReason {
+pub(crate) enum TableReason {
     Omni,
     Sharded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Default)]
-pub struct ShardWithPriority {
+pub(crate) struct ShardWithPriority {
     source: ShardSource,
     shard: Shard,
 }
 
 impl ShardWithPriority {
     /// Create new shard with comment-level priority.
-    pub fn new_comment(shard: Shard) -> Self {
+    pub(crate) fn new_comment(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::Comment,
         }
     }
 
-    pub fn new_plugin(shard: Shard) -> Self {
+    pub(crate) fn new_plugin(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::Plugin,
@@ -466,14 +526,14 @@ impl ShardWithPriority {
     }
 
     /// Create new shard with table-level priority.
-    pub fn new_table(shard: Shard) -> Self {
+    pub(crate) fn new_table(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::Table(TableReason::Sharded),
         }
     }
 
-    pub fn new_table_omni(shard: Shard) -> Self {
+    pub(crate) fn new_table_omni(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::Table(TableReason::Omni),
@@ -481,49 +541,41 @@ impl ShardWithPriority {
     }
 
     /// Create new shard with highest priority.
-    pub fn new_override_parser_disabled(shard: Shard) -> Self {
+    pub(crate) fn new_override_parser_disabled(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::Override(OverrideReason::ParserDisabled),
         }
     }
 
-    pub fn new_override_rewrite_update(shard: Shard) -> Self {
-        Self {
-            shard,
-            source: ShardSource::Override(OverrideReason::RewriteUpdate),
-        }
-    }
-
-    pub fn new_override_cross_shard_function() -> Self {
+    pub(crate) fn new_override_cross_shard_function() -> Self {
         Self {
             shard: Shard::All,
             source: ShardSource::Override(OverrideReason::CrossShardFunction),
         }
     }
 
-    pub fn new_override_dry_run(shard: Shard) -> Self {
+    pub(crate) fn new_override_dry_run(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::Override(OverrideReason::DryRun),
         }
     }
 
-    pub fn new_override_transaction(shard: Shard) -> Self {
+    pub(crate) fn new_override_cross_shard(shard: Shard) -> Self {
         Self {
             shard,
-            source: ShardSource::Override(OverrideReason::Transaction),
+            source: ShardSource::Override(OverrideReason::CrossShardTransaction),
         }
     }
 
-    pub fn new_override_only_one_shard(shard: Shard) -> Self {
+    pub(crate) fn new_override_only_one_shard(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::Override(OverrideReason::OnlyOneShard),
         }
     }
 
-    #[cfg(feature = "new_parser")]
     pub(crate) fn new_override_canonical_schema_info(shard: Shard) -> Self {
         Self {
             shard,
@@ -531,42 +583,42 @@ impl ShardWithPriority {
         }
     }
 
-    pub fn new_default_unset(shard: Shard) -> Self {
+    pub(crate) fn new_override_copy() -> Self {
+        Self {
+            shard: Shard::All,
+            source: ShardSource::Override(OverrideReason::Copy),
+        }
+    }
+
+    pub(crate) fn new_default_unset(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::DefaultUnset,
         }
     }
 
-    pub fn new_rr_omni(shard: Shard) -> Self {
+    pub(crate) fn new_rr_omni(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::RoundRobin(RoundRobinReason::Omni),
         }
     }
 
-    pub fn new_rr_not_executable(shard: Shard) -> Self {
+    pub(crate) fn new_rr_not_executable(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::RoundRobin(RoundRobinReason::NotExecutable),
         }
     }
 
-    pub fn new_rr_primary_insert(shard: Shard) -> Self {
-        Self {
-            shard,
-            source: ShardSource::RoundRobin(RoundRobinReason::PrimaryShardedTableInsert),
-        }
-    }
-
-    pub fn new_rr_no_table(shard: Shard) -> Self {
+    pub(crate) fn new_rr_no_table(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::RoundRobin(RoundRobinReason::NoTable),
         }
     }
 
-    pub fn new_rr_empty_query(shard: Shard) -> Self {
+    pub(crate) fn new_rr_empty_query(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::RoundRobin(RoundRobinReason::EmptyQuery),
@@ -574,7 +626,7 @@ impl ShardWithPriority {
     }
 
     /// New SET-based routing.
-    pub fn new_set(shard: Shard) -> Self {
+    pub(crate) fn new_set(shard: Shard) -> Self {
         Self {
             shard,
             source: ShardSource::Set,
@@ -582,10 +634,18 @@ impl ShardWithPriority {
     }
 
     /// New search_path-based shard.
-    pub fn new_search_path(shard: Shard, schema: &str) -> Self {
+    pub(crate) fn new_search_path(shard: Shard, schema: &str) -> Self {
         Self {
             shard,
             source: ShardSource::SearchPath(schema.to_string()),
+        }
+    }
+
+    /// An advisory lock is used in the query whose id hashes to `shard`
+    pub(crate) fn new_override_advisory_lock(shard: Shard) -> Self {
+        Self {
+            shard,
+            source: ShardSource::Override(OverrideReason::AdvisoryLock),
         }
     }
 
@@ -604,7 +664,7 @@ impl Deref for ShardWithPriority {
 
 /// Ordered collection of set shards.
 #[derive(Default, Debug, Clone)]
-pub struct ShardsWithPriority {
+pub(crate) struct ShardsWithPriority {
     max: Option<ShardWithPriority>,
 }
 
@@ -646,6 +706,7 @@ impl ShardsWithPriority {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::frontend::router::parser::Nulls;
 
     #[test]
     fn test_shard_ord() {
@@ -694,19 +755,19 @@ mod test {
     #[test]
     fn test_should_buffer_empty_route() {
         let route = Route::default();
-        assert!(!route.should_buffer());
+        assert!(!route.requires_post_processing());
     }
 
     #[test]
     fn test_should_buffer_order_by() {
         let route = Route::select(
             ShardWithPriority::new_table(Shard::All),
-            vec![OrderBy::Asc(0)],
+            vec![OrderBy::Asc(0, Nulls::Default)],
             Default::default(),
             Limit::default(),
             None,
         );
-        assert!(route.should_buffer());
+        assert!(route.requires_post_processing());
     }
 
     #[test]
@@ -721,7 +782,7 @@ mod test {
             },
             None,
         );
-        assert!(!route.should_buffer());
+        assert!(route.requires_post_processing());
     }
 
     #[test]
@@ -736,7 +797,7 @@ mod test {
             },
             None,
         );
-        assert!(route.should_buffer());
+        assert!(route.requires_post_processing());
     }
 
     #[test]
@@ -751,7 +812,7 @@ mod test {
             },
             None,
         );
-        assert!(route.should_buffer());
+        assert!(route.requires_post_processing());
     }
 
     #[test]
@@ -763,7 +824,7 @@ mod test {
             Limit::default(),
             None,
         );
-        assert!(!route.should_buffer());
+        assert!(!route.requires_post_processing());
     }
 
     #[test]
@@ -783,5 +844,39 @@ mod test {
 
         shards.push(ShardWithPriority::new_set(Shard::Direct(4)));
         assert_eq!(shards.shard().deref(), &Shard::Direct(3));
+    }
+
+    #[test]
+    fn test_omnisharded_write_coverage_exempts_search_path_routes() {
+        let mut route =
+            Route::write(ShardWithPriority::new_table_omni(Shard::All)).with_omnisharded(true);
+        assert!(route.requires_full_shard_coverage());
+
+        route.set_search_path_driven(true);
+        route.sharded_schema_only = true;
+        assert!(!route.requires_full_shard_coverage());
+    }
+
+    /// A read routed to the primary (e.g. inside a read/write transaction) is
+    /// still a read: it never needs full shard coverage.
+    #[test]
+    fn test_omnisharded_read_on_primary_needs_no_coverage() {
+        let route = Route::read(ShardWithPriority::new_table_omni(Shard::All))
+            .with_read(false)
+            .with_omnisharded(true);
+        assert!(route.is_write());
+        assert!(!route.mutates());
+        assert!(!route.requires_full_shard_coverage());
+    }
+
+    /// A SELECT that mutates (locking clause, write function) needs coverage
+    /// even though it is built as a read route.
+    #[test]
+    fn test_omnisharded_mutating_select_needs_coverage() {
+        let route = Route::read(ShardWithPriority::new_table_omni(Shard::All))
+            .with_read(false)
+            .with_mutates(true)
+            .with_omnisharded(true);
+        assert!(route.requires_full_shard_coverage());
     }
 }

@@ -2,29 +2,33 @@ use crate::{
     backend::pool::{connection::mirror::Mirror, stats::MemoryStats},
     frontend::{
         Client, ClientRequest, PreparedStatements,
-        client::{Sticky, TransactionType, timeouts::Timeouts},
-        router::parser::rewrite::statement::plan::RewriteResult,
+        client::{
+            Sticky,
+            timeouts::Timeouts,
+            transaction_type::{QueryTimestamps, StatementStart, Transaction},
+        },
     },
-    net::{FrontendPid, Parameters, Stream},
+    net::{FrontendPid, Stream},
+    parameters::ParameterStore,
 };
+use tokio::time::Instant;
 
-#[allow(dead_code)]
+use super::split::Pipeline;
+
 /// Context passed to the query engine to execute a query.
-pub struct QueryEngineContext<'a> {
+pub(crate) struct QueryEngineContext<'a> {
     /// Client ID running the query.
     pub(super) id: FrontendPid,
     /// Prepared statements cache.
     pub(super) prepared_statements: &'a mut PreparedStatements,
     /// Client session parameters.
-    pub(super) params: &'a mut Parameters,
-    /// Request.
-    pub(super) client_request: &'a mut ClientRequest,
-    /// Request position in a splice.
-    pub(super) requests_left: usize,
+    pub(super) params: &'a mut ParameterStore,
+    /// How many requests are left to execute in an extended pipeline.
+    pub(super) pipeline: Pipeline,
     /// Client's socket to send responses to.
     pub(super) stream: &'a mut Stream,
     /// Client in transaction?
-    pub(super) transaction: Option<TransactionType>,
+    pub(super) transaction: Option<Transaction>,
     /// Timeouts
     pub(super) timeouts: Timeouts,
     /// Cross shard  queries are disabled.
@@ -37,75 +41,93 @@ pub struct QueryEngineContext<'a> {
     pub(super) rollback: bool,
     /// Sticky config:
     pub(super) sticky: Sticky,
-    /// Rewrite result.
-    pub(super) rewrite_result: Option<RewriteResult>,
     /// Log queries to stdout.
     pub(super) query_log_stdout: bool,
     /// Maximum query message size before a warning is logged.
     pub(super) query_size_limit: Option<usize>,
+    pub(super) query_start: Instant,
+    pub(super) statement_start: &'a mut StatementStart,
+
+    /// Is there a subquery in the pipeline that was
+    /// originally from the simple protocol?
+    /// TODO(jkaczman): (There may be a better way to do this!)
+    pub(super) drop_extended_parse_and_bind: bool,
 }
 
 impl<'a> QueryEngineContext<'a> {
-    pub fn new(client: &'a mut Client) -> Self {
+    pub(crate) fn new(client: &'a mut Client) -> (Self, &'a mut ClientRequest) {
         let memory_stats = client.memory_stats();
 
-        Self {
-            id: FrontendPid::from(&client.key),
-            prepared_statements: &mut client.prepared_statements,
-            params: &mut client.params,
-            client_request: &mut client.client_request,
-            stream: &mut client.stream,
-            transaction: client.transaction,
-            timeouts: client.timeouts,
-            cross_shard_disabled: None,
-            memory_stats,
-            admin: client.admin,
-            requests_left: 0,
-            rollback: false,
-            sticky: client.sticky,
-            rewrite_result: None,
-            query_log_stdout: client.query_log_stdout,
-            query_size_limit: client.query_size_limit,
-        }
+        (
+            Self {
+                id: FrontendPid::from(&client.key),
+                prepared_statements: &mut client.prepared_statements,
+                params: &mut client.params,
+                stream: &mut client.stream,
+                transaction: client.transaction,
+                timeouts: client.timeouts,
+                cross_shard_disabled: None,
+                memory_stats,
+                admin: client.admin,
+                pipeline: Pipeline::None,
+                rollback: false,
+                sticky: client.sticky,
+                query_log_stdout: client.query_log_stdout,
+                query_size_limit: client.query_size_limit,
+                query_start: client.request_start,
+                statement_start: &mut client.statement_start,
+                drop_extended_parse_and_bind: false,
+            },
+            &mut client.client_request,
+        )
     }
 
-    pub fn spliced(mut self, req: &'a mut ClientRequest, request_left: usize) -> Self {
-        self.client_request = req;
-        self.requests_left = request_left;
+    /// The request is an extended protocol pipeline
+    /// with a counter of how many requests are left to process.
+    pub(crate) fn pipelined(mut self, pipeline: Pipeline) -> Self {
+        self.pipeline = pipeline;
         self
     }
 
     /// Create context from mirror.
-    pub fn new_mirror(mirror: &'a mut Mirror, buffer: &'a mut ClientRequest) -> Self {
+    pub(crate) fn new_mirror(mirror: &'a mut Mirror) -> Self {
+        mirror.statement_start.reset();
+
         Self {
             id: mirror.id,
             prepared_statements: &mut mirror.prepared_statements,
             params: &mut mirror.params,
-            client_request: buffer,
             stream: &mut mirror.stream,
             transaction: mirror.transaction,
             timeouts: mirror.timeouts,
             cross_shard_disabled: None,
             memory_stats: MemoryStats::default(),
             admin: false,
-            requests_left: 0,
+            pipeline: Pipeline::None,
             rollback: false,
             sticky: Sticky::new(),
-            rewrite_result: None,
             query_log_stdout: false,
             query_size_limit: None,
+            query_start: Instant::now(),
+            statement_start: &mut mirror.statement_start,
+            drop_extended_parse_and_bind: false,
         }
     }
 
-    pub fn transaction(&self) -> Option<TransactionType> {
+    pub(crate) fn transaction(&self) -> Option<Transaction> {
         self.transaction
     }
 
-    pub fn in_transaction(&self) -> bool {
+    /// Request itself can start a transaction, so this is computed "on demand"
+    pub(crate) fn timestamps(&mut self) -> QueryTimestamps {
+        QueryTimestamps::new(self.transaction.as_ref(), self.statement_start.time())
+    }
+
+    pub(crate) fn in_transaction(&self) -> bool {
         self.transaction.is_some()
     }
 
-    pub fn in_error(&self) -> bool {
+    pub(crate) fn in_error(&self) -> bool {
         self.transaction.map(|t| t.error()).unwrap_or_default()
     }
 }

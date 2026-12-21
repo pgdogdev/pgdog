@@ -4,6 +4,7 @@ use crate::{
 };
 
 use super::prelude::*;
+use std::sync::Arc;
 
 /// Test that a syntax error in a prepared statement is tracked correctly
 /// in the global cache, and that dropping the client decrements the use count.
@@ -19,13 +20,13 @@ async fn test_prepared_syntax_error() {
     expect_message!(client.read().await, ErrorResponse); // 'E'
     expect_message!(client.read().await, ReadyForQuery); // 'Z'
 
-    let stmts = client.client().prepared_statements.global.clone();
+    let stmts = Arc::clone(&client.client().prepared_statements.global);
     assert_eq!(stmts.read().statements().iter().next().unwrap().1.used, 1);
 
     // Send Terminate to trigger graceful disconnect
     client.send(Terminate).await;
     // Drop client to decrement use count
-    let stmts_clone = stmts.clone();
+    let stmts_clone = Arc::clone(&stmts);
     drop(client);
 
     assert_eq!(

@@ -35,7 +35,6 @@ pub(super) struct Taken {
 }
 
 impl Taken {
-    #[inline]
     pub(super) fn take(&mut self, frontend: FrontendPid, backend: BackendPid, key: BackendKeyData) {
         self.backend_to_frontend.insert(backend, frontend);
         self.frontend_to_cancel.insert(
@@ -53,12 +52,12 @@ impl Taken {
     /// Returns [`Error::UntrackedConnCheckin`] if the backend was never
     /// tracked — a double-checkin or a checkin for a backend that never went
     /// through [`Self::take`].
-    #[inline]
     pub(super) fn check_in(&mut self, backend: BackendPid) -> Result<(), Error> {
+        #[allow(clippy::unnecessary_lazy_evaluations)]
         let frontend = self
             .backend_to_frontend
             .remove(&backend)
-            .ok_or(Error::UntrackedConnCheckin(backend))?;
+            .ok_or_else(|| Error::UntrackedConnCheckin(backend))?;
         // Drop the frontend's cancel entry only when it still names this
         // backend. The deferred check-in from a prior `Server::drop` may fire
         // after the frontend has already taken a newer backend; in that case
@@ -71,19 +70,16 @@ impl Taken {
         Ok(())
     }
 
-    #[inline]
     pub(super) fn len(&self) -> usize {
         self.backend_to_frontend.len()
     }
 
     #[cfg(test)]
-    #[inline]
     pub(super) fn is_empty(&self) -> bool {
         self.backend_to_frontend.is_empty()
     }
 
     /// Backend cancel key for this frontend's current checkout.
-    #[inline]
     pub(super) fn cancel_key(&self, frontend: FrontendPid) -> Option<&BackendKeyData> {
         self.frontend_to_cancel.get(&frontend).map(|c| &c.key)
     }
@@ -97,7 +93,6 @@ impl Taken {
 
     /// Mark or unmark a checked-out backend as pinned to its client. Called by
     /// the frontend when it takes/releases an advisory lock or manual pin.
-    #[inline]
     pub(super) fn set_locked(&mut self, backend: BackendPid, locked: bool) {
         if let Some(&frontend) = self.backend_to_frontend.get(&backend)
             && let Some(entry) = self.frontend_to_cancel.get_mut(&frontend)
@@ -108,7 +103,6 @@ impl Taken {
     }
 
     /// Count checked-out backends currently pinned to their client.
-    #[inline]
     pub(super) fn locked_count(&self) -> usize {
         self.frontend_to_cancel
             .values()
@@ -144,7 +138,7 @@ mod tests {
         let mut taken = Taken::default();
         let frontend = FrontendPid::new();
         let backend = BackendPid::for_test(1);
-        let cancel_key = key(backend.pid());
+        let cancel_key = key(backend.pid);
 
         taken.take(frontend, backend, cancel_key.clone());
         assert_eq!(taken.len(), 1);
@@ -173,10 +167,10 @@ mod tests {
         let frontend = FrontendPid::new();
         let backend = BackendPid::for_test(2);
 
-        taken.take(frontend, backend, key(backend.pid()));
+        taken.take(frontend, backend, key(backend.pid));
         assert_eq!(
             taken.cancel_key(frontend).map(|k| k.pid()),
-            Some(backend.pid())
+            Some(backend.pid)
         );
     }
 
@@ -186,14 +180,14 @@ mod tests {
         let (fa, ba) = (FrontendPid::new(), BackendPid::for_test(3));
         let (fb, bb) = (FrontendPid::new(), BackendPid::for_test(4));
 
-        taken.take(fa, ba, key(ba.pid()));
-        taken.take(fb, bb, key(bb.pid()));
+        taken.take(fa, ba, key(ba.pid));
+        taken.take(fb, bb, key(bb.pid));
         assert_eq!(taken.len(), 2);
 
         taken.check_in(ba).unwrap();
         assert_eq!(taken.len(), 1);
         assert_eq!(taken.cancel_key(fa), None);
-        assert_eq!(taken.cancel_key(fb).map(|k| k.pid()), Some(bb.pid()));
+        assert_eq!(taken.cancel_key(fb).map(|k| k.pid()), Some(bb.pid));
 
         taken.check_in(bb).unwrap();
         assert!(taken.is_empty());
@@ -215,8 +209,8 @@ mod tests {
         let frontend = FrontendPid::new();
         let backend_a = BackendPid::for_test(5);
         let backend_b = BackendPid::for_test(6);
-        let key_a = key(backend_a.pid());
-        let key_b = key(backend_b.pid());
+        let key_a = key(backend_a.pid);
+        let key_b = key(backend_b.pid);
 
         // Step 1: take A.
         taken.take(frontend, backend_a, key_a.clone());
@@ -252,14 +246,14 @@ mod tests {
         let backend_a = BackendPid::for_test(7);
         let backend_b = BackendPid::for_test(8);
 
-        taken.take(frontend, backend_a, key(backend_a.pid()));
+        taken.take(frontend, backend_a, key(backend_a.pid));
         taken.check_in(backend_a).unwrap();
         assert!(taken.is_empty());
 
-        taken.take(frontend, backend_b, key(backend_b.pid()));
+        taken.take(frontend, backend_b, key(backend_b.pid));
         assert_eq!(
             taken.cancel_key(frontend).map(|k| k.pid()),
-            Some(backend_b.pid())
+            Some(backend_b.pid)
         );
         taken.check_in(backend_b).unwrap();
         assert!(taken.is_empty());
@@ -271,8 +265,8 @@ mod tests {
         let (fa, ba) = (FrontendPid::new(), BackendPid::for_test(10));
         let (fb, bb) = (FrontendPid::new(), BackendPid::for_test(11));
 
-        taken.take(fa, ba, key(ba.pid()));
-        taken.take(fb, bb, key(bb.pid()));
+        taken.take(fa, ba, key(ba.pid));
+        taken.take(fb, bb, key(bb.pid));
         assert_eq!(taken.locked_count(), 0);
 
         taken.set_locked(ba, true);
@@ -291,7 +285,7 @@ mod tests {
         let frontend = FrontendPid::new();
         let backend = BackendPid::for_test(12);
 
-        taken.take(frontend, backend, key(backend.pid()));
+        taken.take(frontend, backend, key(backend.pid));
         taken.set_locked(backend, true);
         assert_eq!(taken.locked_count(), 1);
 
@@ -317,8 +311,8 @@ mod tests {
         let backend_a = BackendPid::for_test(14);
         let backend_b = BackendPid::for_test(15);
 
-        taken.take(frontend, backend_a, key(backend_a.pid()));
-        taken.take(frontend, backend_b, key(backend_b.pid()));
+        taken.take(frontend, backend_a, key(backend_a.pid));
+        taken.take(frontend, backend_b, key(backend_b.pid));
 
         // Stale A tries to set locked. Must not affect B.
         taken.set_locked(backend_a, true);
@@ -335,7 +329,7 @@ mod tests {
         let frontend = FrontendPid::new();
         let backend = BackendPid::for_test(9);
 
-        taken.take(frontend, backend, key(backend.pid()));
+        taken.take(frontend, backend, key(backend.pid));
         taken.check_in(backend).unwrap();
         assert_eq!(
             taken.check_in(backend).unwrap_err(),

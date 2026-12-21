@@ -8,7 +8,7 @@ use super::prelude::*;
 
 /// Describe (F) message.
 #[derive(Clone, PartialEq)]
-pub struct Describe {
+pub(crate) struct Describe {
     payload: Bytes,
     original: Option<Bytes>,
 }
@@ -54,29 +54,29 @@ impl Protocol for Describe {
 }
 
 impl Describe {
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.payload.len()
     }
 
-    pub fn anonymous(&self) -> bool {
+    pub(crate) fn anonymous(&self) -> bool {
         self.kind() != 'S' || self.statement().is_empty()
     }
 
-    pub fn rename(&mut self, name: impl ToString) {
+    pub(crate) fn rename(&mut self, name: impl AsRef<str>) {
         let mut payload = Payload::named('D');
         payload.put_u8(self.kind() as u8);
-        payload.put_string(&name.to_string());
+        payload.put_string(name.as_ref());
         self.payload = payload.freeze();
         self.original = None;
     }
 
-    pub fn anonymize(&mut self) {
+    pub(crate) fn anonymize(&mut self) {
         if !self.anonymous() {
             self.rename("");
         }
     }
 
-    pub fn new_statement(name: &str) -> Describe {
+    pub(crate) fn new_statement(name: &str) -> Describe {
         let mut payload = Payload::named('D');
         payload.put_u8(b'S');
         payload.put_string(name);
@@ -86,15 +86,15 @@ impl Describe {
         }
     }
 
-    pub fn is_statement(&self) -> bool {
+    pub(crate) fn is_statement(&self) -> bool {
         self.kind() == 'S'
     }
 
-    pub fn is_portal(&self) -> bool {
+    pub(crate) fn is_portal(&self) -> bool {
         self.kind() == 'P'
     }
 
-    pub fn new_portal(name: &str) -> Describe {
+    pub(crate) fn new_portal(name: &str) -> Describe {
         let mut payload = Payload::named('D');
         payload.put_u8(b'P');
         payload.put_string(name);
@@ -104,13 +104,12 @@ impl Describe {
         }
     }
 
-    #[inline]
     pub(crate) fn statement(&self) -> &str {
         // SAFETY: Name is checked for utf-8 in Bytes::from_bytes
         unsafe { from_utf8_unchecked(&self.payload[6..self.payload.len() - 1]) }
     }
 
-    pub fn kind(&self) -> char {
+    pub(crate) fn kind(&self) -> char {
         self.payload[5] as char
     }
 }
@@ -128,7 +127,7 @@ mod test {
         let pool = pool();
         let mut conn = pool.get(&Request::default()).await.unwrap();
         let describe = Describe::new_portal("");
-        conn.send(&vec![ProtocolMessage::from(describe.message().unwrap())].into())
+        conn.send(&vec![ProtocolMessage::from(describe.message())].into())
             .await
             .unwrap();
         let res = conn.read().await.unwrap();

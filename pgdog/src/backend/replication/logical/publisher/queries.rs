@@ -8,14 +8,18 @@ use std::{collections::HashSet, fmt::Display};
 use pgdog_postgres_types::Oid;
 
 use crate::{
-    backend::Server,
+    backend::{Error as BackendError, Server},
     net::{DataRow, Format},
 };
 
 use super::super::Error;
+use crate::util::sql::quote_literal;
 
-fn quote_literal(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+pub(crate) async fn server_version(server: &mut Server) -> Result<Option<i64>, BackendError> {
+    let versions: Vec<i64> = server
+        .fetch_all("SELECT current_setting('server_version_num')::bigint")
+        .await?;
+    Ok(versions.into_iter().next())
 }
 
 /// Get list of tables in publication.
@@ -36,16 +40,17 @@ JOIN (
 LEFT JOIN pg_inherits i     ON i.inhrelid = c.oid           -- only present if c is a child partition
 LEFT JOIN pg_class    p     ON p.oid = i.inhparent          -- immediate parent partitioned table
 LEFT JOIN pg_namespace pn   ON pn.oid = p.relnamespace
+WHERE NOT (n.nspname = 'pgdog' AND c.relname IN ('resharding', 'resharding_copy'))
 ORDER BY n.nspname, c.relname;";
 
 /// Table included in a publication.
 #[derive(Debug, Clone, PartialEq, Default, Eq, Hash)]
-pub struct PublicationTable {
-    pub schema: String,
-    pub name: String,
-    pub attributes: String,
-    pub parent_schema: String,
-    pub parent_name: String,
+pub(crate) struct PublicationTable {
+    pub(crate) schema: String,
+    pub(crate) name: String,
+    pub(crate) attributes: String,
+    pub(crate) parent_schema: String,
+    pub(crate) parent_name: String,
 }
 
 impl Display for PublicationTable {
@@ -55,18 +60,18 @@ impl Display for PublicationTable {
 }
 
 impl PublicationTable {
-    pub async fn load(
+    pub(crate) async fn load(
         publication: &str,
         server: &mut Server,
-    ) -> Result<Vec<PublicationTable>, Error> {
+    ) -> Result<Vec<PublicationTable>, crate::backend::Error> {
         // fetch_all (simple query protocol) is required: replication connections
         // do not support the extended query protocol (error 08P01).
-        Ok(server
+        server
             .fetch_all(TABLES.replace("$1", &quote_literal(publication)))
-            .await?)
+            .await
     }
 
-    pub fn destination_name(&self) -> &str {
+    pub(crate) fn destination_name(&self) -> &str {
         if self.parent_name.is_empty() {
             &self.name
         } else {
@@ -74,7 +79,7 @@ impl PublicationTable {
         }
     }
 
-    pub fn destination_schema(&self) -> &str {
+    pub(crate) fn destination_schema(&self) -> &str {
         if self.parent_schema.is_empty() {
             &self.schema
         } else {
@@ -108,14 +113,14 @@ ON (c.relnamespace = n.oid) WHERE n.nspname = $1 AND c.relname = $2";
 
 /// Identifies the columns part of the replica identity for a table.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
-pub struct ReplicaIdentity {
-    pub oid: Oid,
-    pub identity: String,
-    pub kind: String,
+pub(crate) struct ReplicaIdentity {
+    pub(crate) oid: Oid,
+    pub(crate) identity: String,
+    pub(crate) kind: String,
 }
 
 impl ReplicaIdentity {
-    pub async fn load(table: &PublicationTable, server: &mut Server) -> Result<Self, Error> {
+    pub(crate) async fn load(table: &PublicationTable, server: &mut Server) -> Result<Self, Error> {
         let identity: ReplicaIdentity = server
             .fetch_all(
                 REPLICA_IDENTIFY
@@ -124,10 +129,7 @@ impl ReplicaIdentity {
             )
             .await?
             .pop()
-            .ok_or(Error::NoReplicaIdentity(
-                table.schema.clone(),
-                table.name.clone(),
-            ))?;
+            .ok_or_else(|| Error::NoReplicaIdentity(table.schema.clone(), table.name.clone()))?;
         Ok(identity)
     }
 }
@@ -155,17 +157,20 @@ FROM
     WHERE a.attnum > 0::pg_catalog.int2 AND NOT a.attisdropped AND a.attgenerated = '' AND a.attrelid = $2 ORDER BY a.attnum";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PublicationTableColumn {
+pub(crate) struct PublicationTableColumn {
     /// Column number (`pg_attribute.attnum`). Despite the name, this is not an OID.
-    pub oid: i32,
-    pub name: String,
+    pub(crate) oid: i32,
+    pub(crate) name: String,
     /// Type OID (`pg_attribute.atttypid`).
-    pub type_oid: Oid,
-    pub identity: bool,
+    pub(crate) type_oid: Oid,
+    pub(crate) identity: bool,
 }
 
 impl PublicationTableColumn {
-    pub async fn load(identity: &ReplicaIdentity, server: &mut Server) -> Result<Vec<Self>, Error> {
+    pub(crate) async fn load(
+        identity: &ReplicaIdentity,
+        server: &mut Server,
+    ) -> Result<Vec<Self>, Error> {
         Ok(server
             .fetch_all(
                 COLUMNS
@@ -224,7 +229,7 @@ WHERE (n.nspname, c.relname) IN ($1)
     )
   )";
 
-pub async fn tables_missing_unique_index<'a>(
+pub(crate) async fn tables_missing_unique_index<'a>(
     tables: impl IntoIterator<Item = &'a PublicationTable>,
     server: &mut Server,
 ) -> Result<Vec<String>, Error> {
@@ -256,8 +261,8 @@ pub async fn tables_missing_unique_index<'a>(
         .into_iter()
         .map(|row| {
             Ok((
-                row.get(0, Format::Text).ok_or(Error::MissingData)?,
-                row.get(1, Format::Text).ok_or(Error::MissingData)?,
+                row.get(0, Format::Text).ok_or_else(|| Error::MissingData)?,
+                row.get(1, Format::Text).ok_or_else(|| Error::MissingData)?,
             ))
         })
         .collect::<Result<HashSet<_>, Error>>()?;
@@ -279,6 +284,16 @@ mod test {
     use crate::backend::server::test::test_server;
 
     use super::*;
+
+    #[tokio::test]
+    async fn server_version_returns_value() -> Result<(), BackendError> {
+        let mut server = test_server().await;
+        let version = server_version(&mut server)
+            .await?
+            .expect("PostgreSQL returns its server version");
+        assert!((16_000..1_000_000).contains(&version));
+        Ok(())
+    }
 
     #[test]
     fn test_replica_identity_decodes_oid_above_i32_max() {
@@ -392,6 +407,38 @@ mod test {
                 .unwrap();
             assert_eq!(columns.len(), 2);
         }
+        server.execute("ROLLBACK").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_publication_tables_exclude_resharding_state_tables() {
+        let mut server = test_server().await;
+
+        server.execute("BEGIN").await.unwrap();
+        for query in [
+            "SELECT pg_advisory_xact_lock(hashtext('pgdog.resharding'))",
+            "CREATE SCHEMA IF NOT EXISTS pgdog",
+            "CREATE TABLE IF NOT EXISTS pgdog.resharding (id UUID PRIMARY KEY)",
+            "CREATE TABLE IF NOT EXISTS pgdog.resharding_copy (resharding_id UUID PRIMARY KEY)",
+            "CREATE TABLE pgdog.pub_state_user (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE public.users_logical_pub_state (id BIGINT PRIMARY KEY)",
+            "CREATE PUBLICATION users_logical_pub_state
+            FOR TABLE public.users_logical_pub_state, pgdog.pub_state_user, pgdog.resharding, pgdog.resharding_copy",
+        ] {
+            server.execute(query).await.unwrap();
+        }
+
+        let tables = PublicationTable::load("users_logical_pub_state", &mut server)
+            .await
+            .unwrap();
+        let names: Vec<_> = tables
+            .iter()
+            .map(|table| format!("{}.{}", table.schema, table.name))
+            .collect();
+        assert_eq!(
+            names,
+            ["pgdog.pub_state_user", "public.users_logical_pub_state"]
+        );
         server.execute("ROLLBACK").await.unwrap();
     }
 

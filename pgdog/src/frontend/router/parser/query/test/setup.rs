@@ -7,13 +7,14 @@ use crate::{
     config::{self, ReadWriteStrategy, config},
     frontend::{
         ClientRequest, Command, PreparedStatements, RouterContext,
-        client::{Sticky, TransactionType},
+        client::{QueryTimestamps, Sticky, TransactionType, transaction_type::Transaction},
         router::{
             QueryParser,
             parser::{AstContext, Cache, Error},
         },
     },
-    net::{Parameters, ProtocolMessage, parameter::ParameterValue},
+    net::{ProtocolMessage, parameter::ParameterValue},
+    parameters::ParameterStore,
 };
 
 pub(super) use crate::net::*;
@@ -21,8 +22,8 @@ pub(super) use crate::net::*;
 /// Test harness for QueryParser that uses builder pattern for configuration.
 pub(crate) struct QueryParserTest {
     cluster: Cluster,
-    params: Parameters,
-    transaction: Option<TransactionType>,
+    params: ParameterStore,
+    transaction: Option<Transaction>,
     sticky: Sticky,
     prepared: PreparedStatements,
     pub(crate) parser: QueryParser,
@@ -42,7 +43,7 @@ impl QueryParserTest {
 
         Self {
             cluster,
-            params: Parameters::default(),
+            params: ParameterStore::default(),
             transaction: None,
             sticky: Sticky::default(),
             parser: QueryParser::default(),
@@ -58,7 +59,7 @@ impl QueryParserTest {
 
         Self {
             cluster,
-            params: Parameters::default(),
+            params: ParameterStore::default(),
             transaction: None,
             sticky: Sticky::default(),
             parser: QueryParser::default(),
@@ -82,6 +83,11 @@ impl QueryParserTest {
         me
     }
 
+    pub(crate) fn with_cluster(mut self, cluster: Cluster) -> Self {
+        self.cluster = cluster;
+        self
+    }
+
     pub(crate) fn new_session_mode(config: &ConfigAndUsers) -> Self {
         let mut me = Self::new_with_config(config);
         me.cluster = Cluster::new_test_session_mode(config);
@@ -92,16 +98,30 @@ impl QueryParserTest {
     /// Set whether we're in a transaction.
     pub(crate) fn in_transaction(mut self, in_tx: bool) -> Self {
         self.transaction = if in_tx {
-            Some(TransactionType::ReadWrite)
+            Some(Transaction::new(TransactionType::ReadWrite))
         } else {
             None
         };
         self
     }
 
+    /// Set the exact transaction state, e.g. `TransactionType::ReadOnly` for
+    /// a `BEGIN READ ONLY` transaction.
+    pub(crate) fn with_transaction(mut self, transaction: TransactionType) -> Self {
+        self.transaction = Some(Transaction::new(transaction));
+        self
+    }
+
     /// Set the read/write strategy on the cluster.
     pub(crate) fn with_read_write_strategy(mut self, strategy: ReadWriteStrategy) -> Self {
         self.cluster.set_read_write_strategy(strategy);
+        self
+    }
+
+    /// Enable rewriting of simple-protocol PREPARE/EXECUTE statements.
+    pub(crate) fn with_full_prepared_statements(mut self) -> Self {
+        self.prepared
+            .set_level(pgdog_config::PreparedStatementsLevel::Full);
         self
     }
 
@@ -159,10 +179,10 @@ impl QueryParserTest {
     /// Set a parameter value.
     pub(crate) fn with_param(
         mut self,
-        name: impl ToString,
+        name: impl AsRef<str>,
         value: impl Into<ParameterValue>,
     ) -> Self {
-        self.params.insert(name, value);
+        self.params.set(name, value);
         self
     }
 
@@ -177,7 +197,7 @@ impl QueryParserTest {
     pub(crate) fn try_execute(&mut self, request: Vec<ProtocolMessage>) -> Result<Command, Error> {
         let mut request: ClientRequest = request.into();
 
-        for message in request.iter_mut() {
+        for message in &mut request.messages {
             if let ProtocolMessage::Parse(parse) = message {
                 let (_, name) = PreparedStatements::global().write().insert(parse);
                 self.last_parse = Some(name);
@@ -201,11 +221,17 @@ impl QueryParserTest {
         if use_parser {
             // Some requests (like Close) don't have a query
             if let Ok(Some(buffered_query)) = request.query() {
-                let ctx = AstContext::from_cluster(&self.cluster, &self.params);
+                let ctx = AstContext::from_cluster(
+                    &self.cluster,
+                    &self.params,
+                    QueryTimestamps::default(),
+                );
                 // The engine surfaces cache-time errors (e.g. a comment
                 // directive that fails to resolve) as client errors.
                 let ast = Cache::get().query(&buffered_query, &ctx, &mut self.prepared)?;
-                request.ast = Some(ast);
+                request.ast = Some(ast.ast);
+                request.cached = ast.cached;
+                request.routing_comment = Some(ast.comment);
             }
         }
 

@@ -8,14 +8,14 @@ use crate::{
 
 use super::*;
 
-pub struct QueryCacheMetric {
-    name: String,
-    help: String,
-    value: usize,
-    gauge: bool,
+pub(crate) struct QueryCacheMetric {
+    name: &'static str,
+    help: &'static str,
+    measurement: Measurement,
+    metric_type: MetricType,
 }
 
-pub struct QueryCache {
+pub(crate) struct QueryCache {
     stats: Stats,
     len: usize,
     prepared_statements: usize,
@@ -43,85 +43,84 @@ impl QueryCache {
     pub(crate) fn metrics(&self) -> Vec<Metric> {
         vec![
             Metric::new(QueryCacheMetric {
-                name: "query_cache_hits".into(),
-                help: "Queries already present in the query cache".into(),
-                value: self.stats.hits,
-                gauge: false,
+                name: "query_cache_hits",
+                help: "Queries already present in the query cache",
+                measurement: Measurement::new(self.stats.hits),
+                metric_type: MetricType::Counter,
             }),
             Metric::new(QueryCacheMetric {
-                name: "query_cache_misses".into(),
-                help: "New queries added to the query cache".into(),
-                value: self.stats.misses,
-                gauge: false,
+                name: "query_cache_misses",
+                help: "New queries added to the query cache",
+                measurement: Measurement::new(self.stats.misses),
+                metric_type: MetricType::Counter,
             }),
             Metric::new(QueryCacheMetric {
-                name: "query_cache_direct".into(),
-                help: "Queries sent directly to a single shard".into(),
-                value: self.stats.direct,
-                gauge: false,
+                name: "query_cache_direct",
+                help: "Queries sent directly to a single shard",
+                measurement: Measurement::new(self.stats.direct),
+                metric_type: MetricType::Counter,
             }),
             Metric::new(QueryCacheMetric {
-                name: "query_cache_cross".into(),
-                help: "Queries sent to multiple or all shards".into(),
-                value: self.stats.multi,
-                gauge: false,
+                name: "query_cache_cross",
+                help: "Queries sent to multiple or all shards",
+                measurement: Measurement::new(self.stats.multi),
+                metric_type: MetricType::Counter,
             }),
             Metric::new(QueryCacheMetric {
-                name: "query_cache_size".into(),
-                help: "Number of queries in the cache".into(),
-                value: self.len,
-                gauge: true,
+                name: "query_cache_size",
+                help: "Number of queries in the cache",
+                measurement: Measurement::new(self.len),
+                metric_type: MetricType::Gauge,
             }),
             Metric::new(QueryCacheMetric {
-                name: "query_cache_parse_time".into(),
-                help: "Time spent parsing queries due to cache misses".into(),
-                value: self.stats.parse_time.as_millis() as usize,
-                gauge: false,
+                name: "query_cache_memory",
+                help: "Amount of memory consumed by cached query ASTs",
+                measurement: Measurement::new(self.stats.memory_allocated),
+                metric_type: MetricType::Gauge,
             }),
             Metric::new(QueryCacheMetric {
-                name: "query_cache_fingerprints".into(),
-                help: "Number of query fingerprints calculated".into(),
-                value: self.stats.fingerprints,
-                gauge: false,
+                name: "query_cache_parse_time",
+                help: "Time spent parsing queries due to cache misses",
+                measurement: Measurement::new(self.stats.parse_time.as_millis() as usize),
+                metric_type: MetricType::Counter,
             }),
             Metric::new(QueryCacheMetric {
-                name: "prepared_statements".into(),
-                help: "Number of prepared statements in the cache".into(),
-                value: self.prepared_statements,
-                gauge: true,
+                name: "query_cache_fingerprints",
+                help: "Number of query fingerprints calculated",
+                measurement: Measurement::new(self.stats.fingerprints),
+                metric_type: MetricType::Counter,
             }),
             Metric::new(QueryCacheMetric {
-                name: "prepared_statements_memory_used".into(),
-                help: "Amount of bytes used for the prepared statements cache".into(),
-                value: self.prepared_statements_memory,
-                gauge: true,
+                name: "prepared_statements",
+                help: "Number of prepared statements in the cache",
+                measurement: Measurement::new(self.prepared_statements),
+                metric_type: MetricType::Gauge,
+            }),
+            Metric::new(QueryCacheMetric {
+                name: "prepared_statements_memory_used",
+                help: "Amount of bytes used for the prepared statements cache",
+                measurement: Measurement::new(self.prepared_statements_memory),
+                metric_type: MetricType::Gauge,
             }),
         ]
     }
 }
 
 impl OpenMetric for QueryCacheMetric {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &'static str {
+        self.name
     }
 
-    fn metric_type(&self) -> String {
-        if self.gauge {
-            "gauge".into()
-        } else {
-            "counter".into()
-        }
+    fn metric_type(&self) -> MetricType {
+        self.metric_type
     }
 
-    fn help(&self) -> Option<String> {
-        Some(self.help.clone())
+    fn help(&self) -> Option<&'static str> {
+        Some(self.help)
     }
 
-    fn measurements(&self) -> Vec<Measurement> {
-        vec![Measurement {
-            labels: vec![],
-            measurement: MeasurementType::Integer(self.value as i64),
-        }]
+    fn measurements(&self) -> &[Measurement] {
+        std::slice::from_ref(&self.measurement)
     }
 }
 
@@ -138,10 +137,10 @@ mod tests {
         config::set(ConfigAndUsers::default()).unwrap();
 
         let counter_metric = QueryCacheMetric {
-            name: "query_cache_hits".into(),
-            help: "Hits".into(),
-            value: 7,
-            gauge: false,
+            name: "query_cache_hits",
+            help: "Hits",
+            measurement: Measurement::new(7usize),
+            metric_type: MetricType::Counter,
         };
         let counter_render = Metric::new(counter_metric).to_string();
         let counter_lines: Vec<&str> = counter_render.lines().collect();
@@ -149,10 +148,10 @@ mod tests {
         assert_eq!(counter_lines[2], "query_cache_hits 7");
 
         let gauge_metric = QueryCacheMetric {
-            name: "query_cache_size".into(),
-            help: "Size".into(),
-            value: 3,
-            gauge: true,
+            name: "query_cache_size",
+            help: "Size",
+            measurement: Measurement::new(3usize),
+            metric_type: MetricType::Gauge,
         };
         let gauge_render = Metric::new(gauge_metric).to_string();
         let gauge_lines: Vec<&str> = gauge_render.lines().collect();
@@ -170,6 +169,7 @@ mod tests {
                 multi: 4,
                 parse_time: Duration::ZERO,
                 fingerprints: 8,
+                memory_allocated: 1024,
             },
             len: 5,
             prepared_statements: 6,
@@ -177,7 +177,10 @@ mod tests {
         };
 
         let metrics = cache.metrics();
-        let metric_names: Vec<String> = metrics.iter().map(|metric| metric.name()).collect();
+        let metric_names: Vec<String> = metrics
+            .iter()
+            .map(|metric| metric.name().to_string())
+            .collect();
         assert_eq!(
             metric_names,
             vec![
@@ -186,6 +189,7 @@ mod tests {
                 "query_cache_direct".to_string(),
                 "query_cache_cross".to_string(),
                 "query_cache_size".to_string(),
+                "query_cache_memory".to_string(),
                 "query_cache_parse_time".to_string(),
                 "query_cache_fingerprints".to_string(),
                 "prepared_statements".to_string(),
@@ -209,12 +213,12 @@ mod tests {
             .iter()
             .find(|m| m.name() == "query_cache_fingerprints")
             .unwrap();
-        assert_eq!(fingerprints_metric.metric_type(), "counter");
+        assert_eq!(fingerprints_metric.metric_type(), MetricType::Counter);
         let rendered = fingerprints_metric.to_string();
         assert!(rendered.contains("query_cache_fingerprints 8"));
 
         let memory_metric = metrics.last().unwrap();
-        assert_eq!(memory_metric.metric_type(), "gauge");
+        assert_eq!(memory_metric.metric_type(), MetricType::Gauge);
         let rendered = memory_metric.to_string();
         assert!(rendered.contains("prepared_statements_memory_used 7"));
     }

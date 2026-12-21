@@ -1,270 +1,167 @@
-#[cfg(not(feature = "new_parser"))]
-use pg_query::{NodeEnum, ParseResult, parse, parse_raw};
-#[cfg(feature = "new_parser")]
-use pg_raw_parse::{Node, Owned, StmtList, make};
-use pgdog_config::QueryParserEngine;
+use itertools::Itertools;
+use pg_raw_parse::{Error as ParseError, Node, Owned, StmtList, make};
 use std::fmt::Debug;
-use std::ops::Deref;
 use std::time::Instant;
 
-use parking_lot::Mutex;
+use once_cell::sync::OnceCell;
+use pgdog_util::SharedStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tracing::warn;
 
 use super::super::{Error, Route, StatementRewrite, StatementRewriteContext};
 use super::Stats;
-use crate::backend::schema::Schema;
-use crate::frontend::PreparedStatements;
 use crate::frontend::router::parser::cache::AstQuery;
+use crate::frontend::router::parser::comment::CommentSpans;
 use crate::frontend::router::parser::rewrite::statement::RewritePlan;
-use crate::frontend::router::sharding::ShardOrLookup;
-use crate::net::parameter::ParameterValue;
-use crate::{backend::ShardingSchema, config::Role};
+use crate::frontend::router::parser::rewrite::statement::projection::PostRouteRewrite;
+use crate::frontend::{PreparedStatements, RoutingComment};
 
-/// Abstract syntax tree (query) cache entry,
-/// with statistics.
+/// A parsed query from a client, potentially containing multiple statements.
 #[derive(Debug, Clone)]
-pub struct Ast {
-    /// Was this entry cached?
-    pub cached: bool,
-    /// Shard.
-    pub comment_shard: Option<ShardOrLookup>,
-    /// Role.
-    pub comment_role: Option<Role>,
-    /// Parser query engine used.
-    pub query_parser_engine: QueryParserEngine,
-    /// Inner sync.
-    inner: Arc<AstInner>,
+pub(crate) struct ClientQuery {
+    pub(crate) cached: bool,
+    pub(in crate::frontend) comment: Arc<RoutingComment>,
+    /// Where the edge comments sit in this query's text.
+    pub(crate) comment_spans: CommentSpans,
+    pub(crate) ast: Arc<Ast>,
 }
 
 #[derive(Debug)]
-pub struct AstInner {
+/// A parsed and rewritten query
+pub(crate) struct Ast {
     /// Cached AST.
-    // FIXME(sage): Rename to ast when parser port is done
-    #[cfg(feature = "new_parser")]
     pub(crate) ast: Owned<StmtList>,
-    #[cfg(not(feature = "new_parser"))]
-    pub(crate) ast: ParseResult,
+
     /// AST stats.
-    pub stats: Mutex<Stats>,
+    pub(crate) stats: Stats,
+    pub(crate) hits: AtomicUsize,
+    pub(crate) direct: AtomicUsize,
+    pub(crate) multi: AtomicUsize,
+    pub(crate) used: AtomicBool,
+
     /// Rewrite plan.
-    pub rewrite_plan: RewritePlan,
+    pub(crate) rewrite_plan: RewritePlan,
+    /// Lazily generated cross-shard SQL and response metadata. This is derived
+    /// only from the AST so Bind values cannot permanently change a cache entry.
+    pub(crate) post_route_rewrite: OnceCell<Option<PostRouteRewrite>>,
     /// Original query.
-    pub query_without_comment: Arc<str>,
-}
-
-impl AstInner {
-    /// Create new AST record, with no rewrite or comment routing.
-    #[cfg(feature = "new_parser")]
-    pub(crate) fn new(ast: Owned<StmtList>) -> Self {
-        Self {
-            ast,
-            stats: Mutex::new(Stats::new()),
-            rewrite_plan: RewritePlan::default(),
-            query_without_comment: "".into(),
-        }
-    }
-
-    #[cfg(not(feature = "new_parser"))]
-    pub(crate) fn old(ast: ParseResult) -> Self {
-        Self {
-            ast,
-            stats: Mutex::new(Stats::new()),
-            rewrite_plan: RewritePlan::default(),
-            query_without_comment: "".into(),
-        }
-    }
-}
-
-impl Deref for Ast {
-    type Target = AstInner;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
+    pub(crate) query_without_comment: SharedStr,
 }
 
 impl Ast {
+    /// Create new AST record, with no rewrite or comment routing.
+    pub(crate) fn new(ast: Owned<StmtList>) -> Self {
+        let mut stats = Stats::new();
+        stats.memory_allocated = ast.memory_allocated();
+        Self {
+            ast,
+            hits: AtomicUsize::new(stats.hits),
+            direct: AtomicUsize::default(),
+            multi: AtomicUsize::default(),
+            used: AtomicBool::default(),
+            stats,
+            rewrite_plan: RewritePlan::default(),
+            post_route_rewrite: OnceCell::new(),
+            query_without_comment: "".into(),
+        }
+    }
+
     /// Parse statement and run the rewrite engine, if necessary.
-    pub(super) fn new(
+    pub(super) fn parse_and_rewrite(
         query: &AstQuery,
-        schema: &ShardingSchema,
-        db_schema: &Schema,
+        ctx: &super::AstContext<'_>,
         prepared_statements: &mut PreparedStatements,
-        user: &str,
-        search_path: Option<&ParameterValue>,
     ) -> Result<Self, Error> {
         let now = Instant::now();
-        #[cfg(not(feature = "new_parser"))]
-        let mut ast = match schema.query_parser_engine {
-            QueryParserEngine::PgQueryProtobuf => parse(query.query_without_comment),
-            QueryParserEngine::PgQueryRaw => parse_raw(query.query_without_comment),
-        }
-        .map_err(Error::PgQuery)?;
-        #[cfg(feature = "new_parser")]
-        let ast = pg_raw_parse::parse(query.query_without_comment).map_err(Error::Parse)?;
 
         // Run the rewrite unconditionally. Even when a shard comment will
         // route the query to a specific shard, we need to know whether the
         // same query body (without the comment) would require a rewrite, so
         // `Cache::query` can decide whether this entry is safe to cache.
         let mut rewriter = StatementRewrite::new(StatementRewriteContext {
-            #[cfg(not(feature = "new_parser"))]
-            stmt: &mut ast.protobuf,
             extended: query.original_query.extended(),
             prepared: query.original_query.prepared(),
             prepared_statements,
-            schema,
-            db_schema,
-            user,
-            search_path,
-        });
-        #[cfg(feature = "new_parser")]
+            schema: ctx.sharding_schema,
+            db_schema: ctx.db_schema,
+            user: ctx.user,
+            search_path: ctx.search_path,
+            timezone: ctx.timezone,
+            query_timestamps: ctx.query_timestamps,
+        })
+        .with_aliases_of_fetched_rows(ctx.aliases_of_fetched_rows);
         let mut rewrite_plan = Default::default();
-        #[cfg(feature = "new_parser")]
         let ast = make::try_owned(|mem| {
-            // FIXME(sage): We should have a parse function on mem so we don't
-            // need to parse and then copy the parsed tree just to throw the
-            // original away
-            let mut copy = mem.make_unique(&*ast.into_inner());
-            if let Some(stmt) = copy.as_mut().into_iter().next() {
+            let mut ast = mem.parse(query.query_without_comment)?;
+            // Parser should not receive multi-query requests.
+            if let Ok(stmt) = ast.as_mut().into_iter().exactly_one() {
                 rewrite_plan = rewriter.maybe_rewrite(stmt, mem)?;
             }
-            Ok::<_, Error>(copy)
+            Ok::<_, Error>(ast)
         })?;
-
-        #[cfg(not(feature = "new_parser"))]
-        let rewrite_plan = rewriter.maybe_rewrite()?;
 
         let elapsed = now.elapsed();
         let mut stats = Stats::new();
         stats.parse_time += elapsed;
+        stats.memory_allocated = ast.memory_allocated();
 
-        if let Some(threshold) = schema.log_min_duration_parse
+        if let Some(threshold) = ctx.sharding_schema.log_min_duration_parse
             && elapsed >= threshold
         {
             warn!(
                 "[slow_query_parse] parse_time_in_ms={}ms truncated_query=\"{}\"",
                 elapsed.as_millis(),
-                query.truncated_query(schema.log_query_sample_length),
+                query.truncated_query(ctx.sharding_schema.log_query_sample_length),
             );
         }
 
         Ok(Self {
-            cached: true,
-            comment_shard: None,
-            comment_role: None,
-            query_parser_engine: schema.query_parser_engine,
-            inner: Arc::new(AstInner {
-                stats: Mutex::new(stats),
-                #[cfg(feature = "new_parser")]
-                ast,
-                #[cfg(not(feature = "new_parser"))]
-                ast,
-                rewrite_plan,
-                query_without_comment: query.query_without_comment.into(),
-            }),
+            hits: AtomicUsize::new(stats.hits),
+            direct: AtomicUsize::default(),
+            multi: AtomicUsize::default(),
+            used: AtomicBool::default(),
+            stats,
+            ast,
+            rewrite_plan,
+            post_route_rewrite: OnceCell::new(),
+            query_without_comment: query.query_without_comment.into(),
         })
     }
 
-    /// Parse statement using AstContext for schema and user information.
-    pub(super) fn with_context(
-        query: &AstQuery,
-        ctx: &super::AstContext<'_>,
-        prepared_statements: &mut PreparedStatements,
-    ) -> Result<Self, Error> {
-        Self::new(
-            query,
-            &ctx.sharding_schema,
-            &ctx.db_schema,
-            prepared_statements,
-            ctx.user,
-            ctx.search_path,
-        )
-    }
-
-    /// Record new AST entry, without rewriting or comment-routing.
-    #[cfg(feature = "new_parser")]
-    pub(crate) fn new_record(
-        query: &str,
-        query_parser_engine: QueryParserEngine,
-    ) -> Result<Self, Error> {
-        let ast = pg_raw_parse::parse(query)?;
-
-        Ok(Self {
-            cached: true,
-            comment_role: None,
-            comment_shard: None,
-            query_parser_engine,
-            inner: Arc::new(AstInner::new(ast.into_inner())),
-        })
-    }
-
-    cfg_select! {
-        not(feature = "new_parser") => {
-            pub fn new_record(query: &str, query_parser_engine: QueryParserEngine) -> Result<Self, Error> {
-                let ast = match query_parser_engine {
-                    QueryParserEngine::PgQueryProtobuf => parse(query),
-                    QueryParserEngine::PgQueryRaw => parse_raw(query),
-                }
-                .map_err(Error::PgQuery)?;
-
-                Ok(Self {
-                    cached: true,
-                    comment_role: None,
-                    comment_shard: None,
-                    query_parser_engine,
-                    inner: Arc::new(AstInner::old(ast)),
-                })
-            }
-        }
-        _ => {}
-    }
-
-    /// Create new AST from a parse result.
-    #[cfg(feature = "new_parser")]
-    pub fn from_raw_stmts(stmts: Owned<StmtList>) -> Self {
-        Self {
-            cached: true,
-            comment_role: None,
-            comment_shard: None,
-            query_parser_engine: QueryParserEngine::default(),
-            inner: Arc::new(AstInner::new(stmts)),
-        }
-    }
-
-    /// Create new AST from a parse result.
-    #[cfg(not(feature = "new_parser"))]
-    pub(crate) fn from_parse_result(parse_result: ParseResult) -> Self {
-        Self {
-            cached: true,
-            comment_role: None,
-            comment_shard: None,
-            query_parser_engine: QueryParserEngine::default(),
-            inner: Arc::new(AstInner::old(parse_result)),
-        }
-    }
-
-    /// Get the reference to the AST.
-    #[cfg(not(feature = "new_parser"))]
-    pub(crate) fn parse_result(&self) -> &ParseResult {
-        &self.ast
+    /// Parse the query without rewriting it
+    pub(crate) fn parse(query: &str) -> Result<Self, ParseError> {
+        Ok(Self::new(pg_raw_parse::parse(query)?.into_inner()))
     }
 
     /// Update stats for this statement, given the route
     /// calculated by the query parser.
-    pub fn update_stats(&self, route: &Route) {
-        let mut guard = self.stats.lock();
-
+    pub(crate) fn update_stats(&self, route: &Route) {
         if route.is_cross_shard() {
-            guard.multi += 1;
+            self.multi.fetch_add(1, Ordering::Relaxed);
         } else {
-            guard.direct += 1;
+            self.direct.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+
+        if !self.used.load(Ordering::Relaxed) {
+            self.used.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn stats(&self) -> Stats {
+        Stats {
+            hits: self.hits.load(Ordering::Relaxed),
+            direct: self.direct.load(Ordering::Relaxed),
+            multi: self.multi.load(Ordering::Relaxed),
+            ..self.stats
         }
     }
 
     /// Get statement type.
-    #[cfg(feature = "new_parser")]
     pub(crate) fn statement_type(&self) -> StatementType {
         let root = self.ast.stmts().next();
 
@@ -288,45 +185,10 @@ impl Ast {
             _ => StatementType::Ddl,
         }
     }
-
-    cfg_select! {
-        not(feature = "new_parser") => {
-            pub(crate) fn statement_type(&self) -> StatementType {
-                let root = self
-                    .ast
-                    .protobuf
-                    .stmts
-                    .first()
-                    .and_then(|s| s.stmt.as_ref())
-                    .and_then(|s| s.node.as_ref());
-
-                match root {
-                    Some(NodeEnum::SelectStmt(_))
-                    | Some(NodeEnum::InsertStmt(_))
-                    | Some(NodeEnum::UpdateStmt(_))
-                    | Some(NodeEnum::DeleteStmt(_))
-                    | Some(NodeEnum::CopyStmt(_))
-                    | Some(NodeEnum::ExplainStmt(_))
-                    | Some(NodeEnum::TransactionStmt(_)) => StatementType::Dml,
-
-                    Some(NodeEnum::VariableSetStmt(_))
-                    | Some(NodeEnum::VariableShowStmt(_))
-                    | Some(NodeEnum::DeallocateStmt(_))
-                    | Some(NodeEnum::ListenStmt(_))
-                    | Some(NodeEnum::NotifyStmt(_))
-                    | Some(NodeEnum::UnlistenStmt(_))
-                    | Some(NodeEnum::DiscardStmt(_)) => StatementType::Session,
-
-                    _ => StatementType::Ddl,
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum StatementType {
+pub(crate) enum StatementType {
     Ddl,
     Dml,
     Session,

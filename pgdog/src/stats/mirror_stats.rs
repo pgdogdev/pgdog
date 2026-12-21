@@ -1,11 +1,11 @@
 use crate::backend::databases::databases;
 
-use super::{Measurement, Metric, OpenMetric};
+use super::{Label, Measurement, Metric, MetricType, OpenMetric};
 
-pub struct MirrorStatsMetrics;
+pub(crate) struct MirrorStatsMetrics;
 
 impl MirrorStatsMetrics {
-    pub fn load() -> Vec<Metric> {
+    pub(crate) fn load() -> Vec<Metric> {
         let mut metrics = vec![];
 
         let mut total_count_measurements = vec![];
@@ -28,8 +28,8 @@ impl MirrorStatsMetrics {
 
             // Per-cluster metrics with labels
             let labels = vec![
-                ("user".into(), user.user.clone()),
-                ("database".into(), user.database.clone()),
+                Label::new("user", user.user.clone()),
+                Label::new("database", user.database.clone()),
             ];
 
             total_count_measurements.push(Measurement {
@@ -93,38 +93,38 @@ impl MirrorStatsMetrics {
 
         // Create metrics
         metrics.push(Metric::new(MirrorStatsMetric {
-            name: "mirror_total_count".into(),
+            name: "mirror_total_count",
             measurements: total_count_measurements,
-            help: "Total number of requests considered for mirroring.".into(),
-            metric_type: "counter".into(),
+            help: "Total number of requests considered for mirroring.",
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(MirrorStatsMetric {
-            name: "mirror_mirrored_count".into(),
+            name: "mirror_mirrored_count",
             measurements: mirrored_count_measurements,
-            help: "Total number of requests successfully mirrored.".into(),
-            metric_type: "counter".into(),
+            help: "Total number of requests successfully mirrored.",
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(MirrorStatsMetric {
-            name: "mirror_dropped_count".into(),
+            name: "mirror_dropped_count",
             measurements: dropped_count_measurements,
-            help: "Total number of requests dropped due to exposure settings.".into(),
-            metric_type: "counter".into(),
+            help: "Total number of requests dropped due to exposure settings.",
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(MirrorStatsMetric {
-            name: "mirror_error_count".into(),
+            name: "mirror_error_count",
             measurements: error_count_measurements,
-            help: "Total number of mirror requests that encountered errors.".into(),
-            metric_type: "counter".into(),
+            help: "Total number of mirror requests that encountered errors.",
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(MirrorStatsMetric {
-            name: "mirror_queue_length".into(),
+            name: "mirror_queue_length",
             measurements: queue_length_measurements,
-            help: "Current number of transactions in the mirror queue.".into(),
-            metric_type: "gauge".into(),
+            help: "Current number of transactions in the mirror queue.",
+            metric_type: MetricType::Gauge,
         }));
 
         metrics
@@ -132,27 +132,27 @@ impl MirrorStatsMetrics {
 }
 
 struct MirrorStatsMetric {
-    name: String,
+    name: &'static str,
     measurements: Vec<Measurement>,
-    help: String,
-    metric_type: String,
+    help: &'static str,
+    metric_type: MetricType,
 }
 
 impl OpenMetric for MirrorStatsMetric {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &'static str {
+        self.name
     }
 
-    fn measurements(&self) -> Vec<Measurement> {
-        self.measurements.clone()
+    fn measurements(&self) -> &[Measurement] {
+        &self.measurements
     }
 
-    fn help(&self) -> Option<String> {
-        Some(self.help.clone())
+    fn help(&self) -> Option<&'static str> {
+        Some(self.help)
     }
 
-    fn metric_type(&self) -> String {
-        self.metric_type.clone()
+    fn metric_type(&self) -> MetricType {
+        self.metric_type
     }
 }
 
@@ -173,12 +173,12 @@ mod tests {
     fn test_mirror_stats_format() {
         // Create a mock metric directly to test formatting
         let metric = MirrorStatsMetric {
-            name: "mirror_total_count".into(),
+            name: "mirror_total_count",
             measurements: vec![
                 Measurement {
                     labels: vec![
-                        ("user".into(), "test_user".into()),
-                        ("database".into(), "test_db".into()),
+                        Label::new("user", "test_user"),
+                        Label::new("database", "test_db"),
                     ],
                     measurement: 10usize.into(),
                 },
@@ -187,8 +187,8 @@ mod tests {
                     measurement: 10usize.into(),
                 },
             ],
-            help: "Total number of requests considered for mirroring.".into(),
-            metric_type: "counter".into(),
+            help: "Total number of requests considered for mirroring.",
+            metric_type: MetricType::Counter,
         };
 
         let metric = Metric::new(metric);
@@ -209,17 +209,11 @@ mod tests {
         // Test that measurements from multiple clusters are properly aggregated
         let measurements = vec![
             Measurement {
-                labels: vec![
-                    ("user".into(), "alice".into()),
-                    ("database".into(), "db1".into()),
-                ],
+                labels: vec![Label::new("user", "alice"), Label::new("database", "db1")],
                 measurement: 10usize.into(),
             },
             Measurement {
-                labels: vec![
-                    ("user".into(), "bob".into()),
-                    ("database".into(), "db2".into()),
-                ],
+                labels: vec![Label::new("user", "bob"), Label::new("database", "db2")],
                 measurement: 20usize.into(),
             },
             // Global aggregation
@@ -230,10 +224,10 @@ mod tests {
         ];
 
         let metric = MirrorStatsMetric {
-            name: "mirror_mirrored_count".into(),
+            name: "mirror_mirrored_count",
             measurements,
-            help: "Total number of requests successfully mirrored.".into(),
-            metric_type: "counter".into(),
+            help: "Total number of requests successfully mirrored.",
+            metric_type: MetricType::Counter,
         };
 
         let metric = Metric::new(metric);
@@ -248,43 +242,43 @@ mod tests {
     fn test_all_metric_types() {
         // Test that all four metric types are properly formatted
         let total = MirrorStatsMetric {
-            name: "mirror_total_count".into(),
+            name: "mirror_total_count",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: 10usize.into(),
             }],
-            help: "Total number of requests considered for mirroring.".into(),
-            metric_type: "counter".into(),
+            help: "Total number of requests considered for mirroring.",
+            metric_type: MetricType::Counter,
         };
 
         let mirrored = MirrorStatsMetric {
-            name: "mirror_mirrored_count".into(),
+            name: "mirror_mirrored_count",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: 5usize.into(),
             }],
-            help: "Total number of requests successfully mirrored.".into(),
-            metric_type: "counter".into(),
+            help: "Total number of requests successfully mirrored.",
+            metric_type: MetricType::Counter,
         };
 
         let dropped = MirrorStatsMetric {
-            name: "mirror_dropped_count".into(),
+            name: "mirror_dropped_count",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: 3usize.into(),
             }],
-            help: "Total number of requests dropped due to exposure settings.".into(),
-            metric_type: "counter".into(),
+            help: "Total number of requests dropped due to exposure settings.",
+            metric_type: MetricType::Counter,
         };
 
         let error = MirrorStatsMetric {
-            name: "mirror_error_count".into(),
+            name: "mirror_error_count",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: 2usize.into(),
             }],
-            help: "Total number of mirror requests that encountered errors.".into(),
-            metric_type: "counter".into(),
+            help: "Total number of mirror requests that encountered errors.",
+            metric_type: MetricType::Counter,
         };
 
         let metrics = vec![
@@ -315,16 +309,16 @@ mod tests {
 
         for (name, value) in measurements {
             let metric = MirrorStatsMetric {
-                name: name.into(),
+                name,
                 measurements: vec![Measurement {
                     labels: vec![
-                        ("user".into(), "test_user".into()),
-                        ("database".into(), "test_db".into()),
+                        Label::new("user", "test_user"),
+                        Label::new("database", "test_db"),
                     ],
                     measurement: value.into(),
                 }],
-                help: format!("Test metric for {}", name),
-                metric_type: "counter".into(),
+                help: "Test metric",
+                metric_type: MetricType::Counter,
             };
 
             let metric = Metric::new(metric);
@@ -347,16 +341,16 @@ mod tests {
     fn test_queue_length_metric_is_gauge() {
         // Test that queue_length is exported as a gauge, not a counter
         let metric = MirrorStatsMetric {
-            name: "mirror_queue_length".into(),
+            name: "mirror_queue_length",
             measurements: vec![Measurement {
                 labels: vec![
-                    ("user".into(), "test_user".into()),
-                    ("database".into(), "test_db".into()),
+                    Label::new("user", "test_user"),
+                    Label::new("database", "test_db"),
                 ],
                 measurement: 5usize.into(),
             }],
-            help: "Current number of transactions in the mirror queue.".into(),
-            metric_type: "gauge".into(),
+            help: "Current number of transactions in the mirror queue.",
+            metric_type: MetricType::Gauge,
         };
 
         let metric = Metric::new(metric);

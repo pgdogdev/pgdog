@@ -1,16 +1,17 @@
 use bytes::Bytes;
-use pgdog_config::QueryParserEngine;
+use pgdog_config::User;
 use pgdog_postgres_types::Oid;
-use rand::Rng;
+use rand::RngExt;
 
 use crate::{
     backend::{
-        Server,
-        pool::cluster::Cluster,
+        Error as BackendError, Server,
+        pool::{Address, ClusterConfig, ClusterShardConfig, PoolConfig, cluster::Cluster},
         replication::logical::publisher::{
-            Lsn, PublicationTable, PublicationTableColumn, ReplicaIdentity, Table,
+            Lsn, PublicationTable, PublicationTableColumn, ReplicaIdentity, ReplicationData,
+            ReplicationSlot, Table,
         },
-        server::test::{test_server, test_server_pgdog1_db},
+        server::test::test_server,
     },
     config::config,
     net::{
@@ -26,12 +27,143 @@ use crate::{
                 tuple_data::{Column as TupleColumn, Identifier, TupleData},
                 update::{Update as XLogUpdate, UpdateIdentity},
             },
+            xlog_data::XLogPayload,
         },
     },
 };
 
-use super::omni_ownership::OmniOwnership;
-use super::stream::StreamSubscriber;
+use super::{
+    Error, connect_address, connect_primary, primary, replication_origin::ReplicationOrigin,
+    stream::StreamSubscriber,
+};
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
+
+fn resharding_test_cluster(user: &str) -> Cluster {
+    let user = User::new(user, "pgdog", "pgdog");
+    let shards = [ClusterShardConfig {
+        primary: Some(PoolConfig {
+            address: Address {
+                user: user.name.clone(),
+                passwords: vec!["pgdog".into()],
+                ..Address::new_test()
+            },
+            config: Default::default(),
+        }),
+        replicas: vec![],
+    }];
+    Cluster::new(ClusterConfig::new(
+        &config().config,
+        &user,
+        &shards,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    ))
+}
+
+#[tokio::test]
+async fn connect_address_times_out_on_silent_server() {
+    let mut updated = (*config()).clone();
+    updated.config.general.connect_timeout = 200;
+    crate::config::set(updated).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let silent = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+
+    let err = connect_address(&Address {
+        port,
+        ..Address::new_test()
+    })
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            Error::Backend(BackendError::Pool(
+                crate::backend::pool::Error::ConnectTimeout
+            ))
+        ),
+        "{err:?}"
+    );
+    assert!(err.is_retryable());
+    drop(silent.await.unwrap());
+}
+
+#[tokio::test]
+async fn resharding_connection_rejects_unprivileged_user() -> Result<(), Box<dyn std::error::Error>>
+{
+    let user = format!("resharding_denied_{}", random_id());
+    let mut admin = test_server().await;
+    admin
+        .execute_checked(format!(
+            "CREATE ROLE {user} LOGIN NOSUPERUSER NOINHERIT PASSWORD 'pgdog'"
+        ))
+        .await?;
+    let result = async {
+        admin
+            .execute_checked(format!("GRANT CONNECT ON DATABASE pgdog TO {user}"))
+            .await?;
+        let cluster = resharding_test_cluster(&user);
+        let result = connect_primary(cluster.shards().first().ok_or_else(|| Error::MissingData)?)
+            .await
+            .map(drop);
+        Ok::<_, Box<dyn std::error::Error>>(result)
+    }
+    .await;
+    admin
+        .execute_checked(format!(
+            "REVOKE CONNECT ON DATABASE pgdog FROM {user}; DROP ROLE {user}"
+        ))
+        .await?;
+    let error = result?.expect_err("unprivileged user must not connect for resharding");
+    assert!(!error.is_retryable());
+    assert!(matches!(
+        error,
+        Error::ReshardingPermissionDenied { source, .. }
+            if matches!(source.as_ref(), BackendError::ExecutionError(response) if response.code == "42501")
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn resharding_connection_accepts_privileged_user() -> Result<(), Box<dyn std::error::Error>> {
+    let user = format!("resharding_allowed_{}", random_id());
+    let mut admin = test_server().await;
+    admin
+        .execute_checked(format!(
+            "CREATE ROLE {user} LOGIN NOSUPERUSER NOINHERIT PASSWORD 'pgdog'"
+        ))
+        .await?;
+    let result = async {
+        admin
+            .execute_checked(format!(
+                "GRANT CONNECT ON DATABASE pgdog TO {user}; \
+                 GRANT SET ON PARAMETER session_replication_role TO {user}"
+            ))
+            .await?;
+        let cluster = resharding_test_cluster(&user);
+        let mut server =
+            connect_primary(cluster.shards().first().ok_or_else(|| Error::MissingData)?).await?;
+        let users: Vec<String> = server.fetch_all("SELECT current_user").await?;
+        let roles: Vec<String> = server.fetch_all("SHOW session_replication_role").await?;
+        Ok::<_, Box<dyn std::error::Error>>((users, roles))
+    }
+    .await;
+    admin
+        .execute_checked(format!(
+            "REVOKE SET ON PARAMETER session_replication_role FROM {user}; \
+             REVOKE CONNECT ON DATABASE pgdog FROM {user}; DROP ROLE {user}"
+        ))
+        .await?;
+    let (users, roles) = result?;
+    assert_eq!(users, [user]);
+    assert_eq!(roles, ["replica"]);
+    Ok(())
+}
 
 fn random_id() -> String {
     rand::rng()
@@ -46,7 +178,7 @@ fn xlog_copy_data(payload: Bytes) -> CopyData {
         system_clock: 0,
         bytes: payload,
     };
-    CopyData::bytes(xlog.to_bytes())
+    CopyData::new(&xlog.to_bytes())
 }
 
 fn make_sharded_table() -> Table {
@@ -79,7 +211,6 @@ fn make_sharded_table() -> Table {
             },
         ],
         lsn: Lsn::default(),
-        query_parser_engine: QueryParserEngine::default(),
     }
 }
 
@@ -113,7 +244,6 @@ fn make_sharded_test_b_table() -> Table {
             },
         ],
         lsn: Lsn::default(),
-        query_parser_engine: QueryParserEngine::default(),
     }
 }
 
@@ -171,7 +301,7 @@ fn text_column(data: &str) -> TupleColumn {
     }
 }
 
-fn begin_copy_data(lsn: i64) -> CopyData {
+pub(super) fn begin_copy_data(lsn: u64) -> CopyData {
     xlog_copy_data(
         Begin {
             final_transaction_lsn: lsn,
@@ -182,7 +312,7 @@ fn begin_copy_data(lsn: i64) -> CopyData {
     )
 }
 
-fn commit_copy_data(end_lsn: i64) -> CopyData {
+pub(super) fn commit_copy_data(end_lsn: u64) -> CopyData {
     xlog_copy_data(
         Commit {
             flags: 0,
@@ -205,7 +335,6 @@ fn sharded_test_b_relation_copy_data(oid: Oid) -> CopyData {
 fn insert_copy_data(oid: Oid, id: &str, value: &str) -> CopyData {
     xlog_copy_data(
         XLogInsert {
-            xid: None,
             oid,
             tuple_data: TupleData {
                 columns: vec![text_column(id), text_column(value)],
@@ -248,29 +377,47 @@ fn x_update(u: XLogUpdate) -> CopyData {
     xlog_copy_data(u.to_bytes())
 }
 
-fn make_subscriber() -> StreamSubscriber {
+pub(super) async fn test_origins(cluster: &Cluster) -> Vec<ReplicationOrigin> {
+    let mut origins = vec![];
+    for (shard, pools) in cluster.shards().iter().enumerate() {
+        let origin = ReplicationOrigin::builder()
+            .name("test")
+            .address(primary(pools).unwrap().addr())
+            .shard(shard)
+            .build();
+        origin.recreate().await.unwrap();
+        origins.push(origin);
+    }
+    origins
+}
+
+async fn make_subscriber() -> StreamSubscriber {
     let cluster = Cluster::new_test(&config());
     let tables = vec![make_sharded_table(), make_sharded_test_b_table()];
-    StreamSubscriber::new(&cluster, &tables, OmniOwnership::test())
+    StreamSubscriber::new(&cluster, tables, test_origins(&cluster).await)
 }
 
-fn make_subscriber_with_tables(tables: Vec<Table>) -> StreamSubscriber {
+async fn make_subscriber_with_tables(tables: Vec<Table>) -> StreamSubscriber {
     let cluster = Cluster::new_test(&config());
-    StreamSubscriber::new(&cluster, &tables, OmniOwnership::test())
+    StreamSubscriber::new(&cluster, tables, test_origins(&cluster).await)
 }
 
-fn make_subscriber_with_tables_two_databases(
-    tables: Vec<Table>,
-    partition: OmniOwnership,
-) -> StreamSubscriber {
-    let cluster = Cluster::new_test_two_databases(&config());
-    StreamSubscriber::new(&cluster, &tables, partition)
-}
-
-fn make_subscriber_single_shard() -> StreamSubscriber {
+async fn make_subscriber_single_shard() -> StreamSubscriber {
     let cluster = Cluster::new_test_single_shard(&config());
     let tables = vec![make_sharded_table(), make_sharded_test_b_table()];
-    StreamSubscriber::new(&cluster, &tables, OmniOwnership::test())
+    StreamSubscriber::new(&cluster, tables, test_origins(&cluster).await)
+}
+
+async fn wait_for_commit(sub: &mut StreamSubscriber, lsn: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        sub.check_confirmed_sent_lsn().await.unwrap();
+        if sub.status_update().last_flushed >= lsn {
+            return;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    panic!("transaction {lsn} never completed");
 }
 
 /// Count rows matching the given `WHERE` predicate using a separate connection.
@@ -398,35 +545,23 @@ async fn cleanup(server: &mut Server, table: &str, ids: &[&str]) {
 
 // ── State machine tests ─────────────────────────────────────────────
 
-/// Begin message sets in_transaction and records the LSN.
-#[tokio::test]
-async fn begin_sets_transaction_state() {
-    let mut sub = make_subscriber();
-    assert!(!sub.in_transaction());
-    assert_eq!(sub.lsn(), 0);
-
-    sub.connect().await.unwrap();
-    sub.handle(begin_copy_data(100)).await.unwrap();
-
-    assert!(sub.in_transaction());
-    assert_eq!(sub.lsn(), 100);
-    assert!(sub.lsn_changed());
-}
-
 /// Commit clears in_transaction, advances LSN, and returns a StatusUpdate.
 #[tokio::test]
 async fn commit_returns_status_and_clears_transaction() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     sub.connect().await.unwrap();
 
     sub.handle(begin_copy_data(100)).await.unwrap();
     assert!(sub.in_transaction());
 
     let result = sub.handle(commit_copy_data(200)).await.unwrap();
+
+    wait_for_commit(&mut sub, 200).await;
     assert!(!sub.in_transaction());
     assert_eq!(sub.lsn(), 200);
 
-    let status = result.expect("commit should return a StatusUpdate");
+    assert!(result.is_some());
+    let status = sub.status_update();
     assert_eq!(status.last_applied, 200);
     assert_eq!(status.last_flushed, 200);
     assert_eq!(status.last_written, 200);
@@ -435,7 +570,7 @@ async fn commit_returns_status_and_clears_transaction() {
 /// handle() returns None for non-commit messages.
 #[tokio::test]
 async fn begin_returns_no_status_update() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     sub.connect().await.unwrap();
 
     let result = sub.handle(begin_copy_data(100)).await.unwrap();
@@ -445,7 +580,7 @@ async fn begin_returns_no_status_update() {
 /// bytes_sharded accumulates across messages.
 #[tokio::test]
 async fn bytes_sharded_accumulates() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     sub.connect().await.unwrap();
 
     assert_eq!(sub.bytes_sharded(), 0);
@@ -455,22 +590,8 @@ async fn bytes_sharded_accumulates() {
 
     let after_begin = sub.bytes_sharded();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
     assert!(sub.bytes_sharded() > after_begin);
-}
-
-/// set_current_lsn returns true only when the LSN changes.
-#[test]
-fn lsn_changed_tracking() {
-    let mut sub = make_subscriber();
-
-    assert!(sub.set_current_lsn(100));
-    assert!(sub.lsn_changed());
-
-    assert!(!sub.set_current_lsn(100));
-    assert!(!sub.lsn_changed());
-
-    assert!(sub.set_current_lsn(200));
-    assert!(sub.lsn_changed());
 }
 
 /// status_update() must always reflect the last *committed* LSN, never the
@@ -479,7 +600,7 @@ fn lsn_changed_tracking() {
 /// reconnect to skip the in-flight transaction and lose data.
 #[tokio::test]
 async fn status_update_stays_at_committed_lsn_during_transaction() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     sub.connect().await.unwrap();
 
     // Nothing committed yet: ack pointer is at 0.
@@ -488,6 +609,7 @@ async fn status_update_stays_at_committed_lsn_during_transaction() {
     // Commit a first transaction (begin LSN 50, end LSN 100).
     sub.handle(begin_copy_data(50)).await.unwrap();
     sub.handle(commit_copy_data(100)).await.unwrap();
+    wait_for_commit(&mut sub, 100).await;
     assert_eq!(sub.status_update().last_flushed, 100);
 
     // Open a second transaction: Begin advances lsn to 200 (future commit LSN).
@@ -499,6 +621,12 @@ async fn status_update_stays_at_committed_lsn_during_transaction() {
         100,
         "committed_lsn must not advance before commit"
     );
+
+    assert!(sub.in_transaction());
+    sub.handle(commit_copy_data(250)).await.unwrap();
+    assert!(!sub.in_transaction());
+    wait_for_commit(&mut sub, 250).await;
+    assert_eq!(sub.status_update().last_flushed, 250);
 }
 
 // ── Relation handling tests ─────────────────────────────────────────
@@ -506,7 +634,7 @@ async fn status_update_stays_at_committed_lsn_during_transaction() {
 /// Relation inside a transaction uses Flush — stays in transaction.
 #[tokio::test]
 async fn relation_inside_transaction() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     sub.connect().await.unwrap();
 
     sub.handle(begin_copy_data(100)).await.unwrap();
@@ -519,7 +647,7 @@ async fn relation_inside_transaction() {
 /// Relation outside a transaction uses Sync.
 #[tokio::test]
 async fn relation_outside_transaction() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     sub.connect().await.unwrap();
 
     assert!(!sub.in_transaction());
@@ -533,7 +661,7 @@ async fn relation_outside_transaction() {
 /// subsequent inserts to both tables must succeed within the same commit.
 #[tokio::test]
 async fn relation_after_insert_inside_transaction() {
-    let mut sub = make_subscriber_single_shard();
+    let mut sub = make_subscriber_single_shard().await;
     let mut verify = test_server().await;
 
     // Ensure the second table exists (CI only creates sharded/sharded_omni).
@@ -577,6 +705,7 @@ async fn relation_after_insert_inside_transaction() {
 
     // Commit both tables atomically.
     let status = sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
     assert!(!sub.in_transaction());
     assert!(status.is_some());
     assert_eq!(sub.lsn(), 200);
@@ -610,7 +739,8 @@ async fn partition_leaves_share_destination() {
     leaf_b.table.parent_name = "sharded".to_string();
 
     let cluster = Cluster::new_test_single_shard(&config());
-    let mut sub = StreamSubscriber::new(&cluster, &[leaf_a, leaf_b], OmniOwnership::test());
+    let mut sub =
+        StreamSubscriber::new(&cluster, vec![leaf_a, leaf_b], test_origins(&cluster).await);
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
 
@@ -645,6 +775,8 @@ async fn partition_leaves_share_destination() {
 
     sub.handle(commit_copy_data(200)).await.unwrap();
 
+    wait_for_commit(&mut sub, 200).await;
+
     // Both inserts must land in the shared destination table. Before the fix,
     // leaf_b's row would be silently dropped.
     assert_eq!(count_row(&mut verify, "public.sharded", &id_a).await, 1);
@@ -658,7 +790,7 @@ async fn partition_leaves_share_destination() {
 /// Full transaction: Begin → Relation → Insert → Commit, verified in Postgres.
 #[tokio::test]
 async fn full_insert_transaction() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
 
@@ -674,6 +806,8 @@ async fn full_insert_transaction() {
         .unwrap();
 
     let status = sub.handle(commit_copy_data(200)).await.unwrap();
+
+    wait_for_commit(&mut sub, 200).await;
     assert!(!sub.in_transaction());
     assert!(status.is_some());
     assert_eq!(sub.lsn(), 200);
@@ -687,7 +821,7 @@ async fn full_insert_transaction() {
 /// Insert then delete within two transactions, verify Postgres state after each.
 #[tokio::test]
 async fn full_delete_transaction() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
 
@@ -703,6 +837,7 @@ async fn full_delete_transaction() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     assert_eq!(count_row(&mut verify, "public.sharded", &id).await, 1);
 
@@ -710,6 +845,7 @@ async fn full_delete_transaction() {
     sub.handle(begin_copy_data(300)).await.unwrap();
     sub.handle(delete_copy_data(oid, &id)).await.unwrap();
     let status = sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
     assert!(status.is_some());
     assert!(!sub.in_transaction());
 
@@ -719,7 +855,7 @@ async fn full_delete_transaction() {
 /// Multiple transactions reuse prepared statements, both rows persisted.
 #[tokio::test]
 async fn multiple_transactions() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
 
@@ -736,6 +872,7 @@ async fn multiple_transactions() {
         .await
         .unwrap();
     let status = sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
     assert!(status.is_some());
     assert_eq!(sub.lsn(), 200);
 
@@ -746,6 +883,7 @@ async fn multiple_transactions() {
         .await
         .unwrap();
     let status = sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
     assert!(status.is_some());
     assert_eq!(sub.lsn(), 400);
 
@@ -758,7 +896,7 @@ async fn multiple_transactions() {
 /// LSN gating: inserts with already-applied LSN are skipped.
 #[tokio::test]
 async fn lsn_gating_skips_old_inserts() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
 
@@ -768,21 +906,23 @@ async fn lsn_gating_skips_old_inserts() {
 
     cleanup(&mut verify, "public.sharded", &[&id, &id2]).await;
 
-    // First transaction sets table LSN to 100.
+    // First transaction is confirmed at 200.
     sub.handle(begin_copy_data(100)).await.unwrap();
     sub.handle(relation_copy_data(oid)).await.unwrap();
     sub.handle(insert_copy_data(oid, &id, "first"))
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
-    // Second transaction at LSN 50 (behind table LSN 100) — insert skipped.
+    // Second transaction at LSN 50 (before the confirmed 200) — insert skipped.
     sub.handle(begin_copy_data(50)).await.unwrap();
     assert!(sub.lsn_applied(&oid));
     sub.handle(insert_copy_data(oid, &id2, "replayed"))
         .await
         .unwrap();
     sub.handle(commit_copy_data(60)).await.unwrap();
+    wait_for_commit(&mut sub, 60).await;
 
     assert_eq!(count_row(&mut verify, "public.sharded", &id).await, 1);
     assert_eq!(count_row(&mut verify, "public.sharded", &id2).await, 0);
@@ -790,35 +930,218 @@ async fn lsn_gating_skips_old_inserts() {
     cleanup(&mut verify, "public.sharded", &[&id]).await;
 }
 
-/// Equal LSNs are skipped so streaming does not replay rows already copied by COPY.
+/// Helper method for copy boundary test
+/// Insert `id` into the copy boundary source table
+async fn insert_uncommitted(server: &mut Server, id: i64) -> Result<String, BackendError> {
+    server.execute("BEGIN").await?;
+    server
+        .execute(format!(
+            "INSERT INTO copy_boundary_source (id) VALUES ({id})"
+        ))
+        .await?;
+    let mut transaction_ids: Vec<String> = server
+        .fetch_all("SELECT pg_current_xact_id()::xid::text")
+        .await?;
+    Ok(transaction_ids.remove(0))
+}
+
+/// Helper method for copy boundary test
+/// Wait until creation of `slot_name` is blocked on transaction `transaction_id`
+async fn wait_for_slot_blocked_on(server: &mut Server, slot_name: &str, transaction_id: &str) {
+    let waiting_on_transaction = format!(
+        "slots.slot_name = '{slot_name}' AND locks.locktype = 'transactionid' AND locks.transactionid::text = '{transaction_id}' AND NOT locks.granted"
+    );
+
+    let slot_locks =
+        "pg_locks locks JOIN pg_replication_slots slots ON slots.active_pid = locks.pid";
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    while count_where(server, slot_locks, &waiting_on_transaction).await == 0 {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Regression test to ensure that LSNs are applied properly at COPY boundaries.
+/// This calls `copy_boundary_attempt` multiple times because there's a small chance
+/// that Postgres behaves inconsistently (very small) to prevent a flaky test
+/// This is because Postgres *may* write WAL on its own between the point
+/// of consistency and our COMMIT
 #[tokio::test]
-async fn lsn_gating_skips_copy_boundary_inserts() {
-    let mut table = make_sharded_table();
-    table.lsn = Lsn::from_i64(100);
+async fn lsn_gating_at_copy_boundary() -> Result<(), Box<dyn std::error::Error>> {
+    for _ in 0..10 {
+        if Box::pin(copy_boundary_attempt()).await? {
+            return Ok(());
+        }
+    }
+    Err("(flaky?) no transaction committed exactly at the consistent point".into())
+}
 
-    let mut sub = make_subscriber_with_tables(vec![table, make_sharded_test_b_table()]);
-    let mut verify = test_server().await;
-    sub.connect().await.unwrap();
+/// Returns `false` if the transaction missed the point of consistency
+async fn copy_boundary_attempt() -> Result<bool, Box<dyn std::error::Error>> {
+    let mut admin = test_server().await;
+    for query in [
+        "DROP PUBLICATION IF EXISTS copy_boundary",
+        "DROP TABLE IF EXISTS copy_boundary_source, copy_boundary_dest",
+        "CREATE TABLE copy_boundary_source (id BIGINT PRIMARY KEY, value TEXT)",
+        "CREATE TABLE copy_boundary_dest (id BIGINT PRIMARY KEY, value TEXT)",
+        "CREATE PUBLICATION copy_boundary FOR TABLE copy_boundary_source",
+    ] {
+        admin.execute(query).await?;
+    }
 
-    let oid = Oid(16384);
-    let id = random_id();
+    let mut tables = Table::load("copy_boundary", &mut admin).await?;
+    tables[0].table.parent_schema = tables[0].table.schema.clone();
+    tables[0].table.parent_name = "copy_boundary_dest".into();
 
-    cleanup(&mut verify, "public.sharded", &[&id]).await;
+    let mut replication_stream = ReplicationSlot::new_temporary("copy_boundary", admin.addr())
+        .create()
+        .await?;
+    replication_stream.server().execute("COMMIT").await?;
 
-    sub.handle(begin_copy_data(100)).await.unwrap();
-    sub.handle(relation_copy_data(oid)).await.unwrap();
-    sub.handle(insert_copy_data(oid, &id, "copied_already"))
-        .await
-        .unwrap();
-    sub.handle(commit_copy_data(200)).await.unwrap();
+    let (copy_lsn, rows_in_copy_snapshot) = {
+        let mut before_copy = test_server().await;
+        let mut during_copy = test_server().await;
+        let mut at_copy_boundary = test_server().await;
 
-    assert_eq!(count_row(&mut verify, "public.sharded", &id).await, 0);
+        // Row 1: left open to make the copy slot wait, lets us control when its snapshot is taken.
+        let transaction_id = insert_uncommitted(&mut before_copy, 1).await?;
+        let copy_slot = ReplicationSlot::new_temporary("copy_boundary", admin.addr());
+        let copy_slot_name = copy_slot.name().to_owned();
+        let copy_slot_creation = tokio::spawn(copy_slot.create());
+        wait_for_slot_blocked_on(&mut admin, &copy_slot_name, &transaction_id).await;
+
+        // Row 2: keeps slot waiting a second time
+        let transaction_id = insert_uncommitted(&mut during_copy, 2).await?;
+        before_copy.execute("COMMIT").await?;
+        wait_for_slot_blocked_on(&mut admin, &copy_slot_name, &transaction_id).await;
+
+        // Row 3 starts before the snapshot and commits right after it
+        // (ends up EXACTLY at the copy LSN).
+        insert_uncommitted(&mut at_copy_boundary, 3).await?;
+        during_copy.execute("COMMIT").await?;
+        let mut copy_stream = copy_slot_creation.await??;
+        at_copy_boundary.execute("COMMIT").await?;
+
+        // Row 4: commits well after the snapshot.
+        admin
+            .execute("INSERT INTO copy_boundary_source (id) VALUES (4)")
+            .await?;
+
+        // These are the rows the copy would see
+        let copy_lsn = copy_stream.lsn();
+        let rows_in_copy_snapshot: Vec<i64> = copy_stream
+            .server()
+            .fetch_all("SELECT id FROM copy_boundary_source ORDER BY id")
+            .await?;
+        copy_stream.server().execute("COMMIT").await?;
+
+        (copy_lsn, rows_in_copy_snapshot)
+    };
+
+    tables[0].lsn = copy_lsn;
+
+    let cluster = Cluster::new_test_single_shard(&config());
+    let mut subscriber = StreamSubscriber::new(&cluster, tables, test_origins(&cluster).await);
+    subscriber.connect().await?;
+    replication_stream.start_replication().await?;
+
+    let (begin_lsns, last_transaction_messages) = {
+        // Play the four transactions from above through the subscriber
+        let mut begin_lsns = vec![];
+        let mut last_transaction_messages = vec![];
+
+        let last_commit_end_lsn = loop {
+            let Some(ReplicationData::CopyData(message)) =
+                replication_stream.replicate(Duration::from_secs(5)).await?
+            else {
+                return Err("Replication ended early?".into());
+            };
+
+            let payload = message
+                .xlog_data()
+                .and_then(|xlog_data| xlog_data.payload());
+
+            if matches!(payload, Some(XLogPayload::Begin(_))) {
+                last_transaction_messages.clear();
+            }
+
+            last_transaction_messages.push(message.clone());
+            subscriber.handle(message).await?;
+
+            match payload {
+                Some(XLogPayload::Begin(begin)) => begin_lsns.push(begin.final_transaction_lsn),
+                Some(XLogPayload::Commit(commit)) if begin_lsns.len() == 4 => break commit.end_lsn,
+                _ => (),
+            }
+        };
+
+        wait_for_commit(&mut subscriber, last_commit_end_lsn).await;
+        (begin_lsns, last_transaction_messages)
+    };
+
+    // Fetch rows the subscriber wrote to the destination.
+    let rows_applied: Vec<i64> = admin
+        .fetch_all("SELECT id FROM copy_boundary_dest ORDER BY id")
+        .await?;
+
+    // Send the last transaction again (it was already applied, must be skipped)
+    {
+        admin
+            .execute("DELETE FROM copy_boundary_dest WHERE id = 4")
+            .await?;
+        for message in last_transaction_messages {
+            if let Some(XLogPayload::Insert(insert)) = message
+                .xlog_data()
+                .and_then(|xlog_data| xlog_data.payload())
+            {
+                assert!(subscriber.lsn_applied(&insert.oid));
+            }
+            subscriber.handle(message).await?;
+        }
+    }
+
+    let rows_after_redelivery: Vec<i64> = admin
+        .fetch_all("SELECT id FROM copy_boundary_dest ORDER BY id")
+        .await?;
+
+    // Cleanup!
+    for query in [
+        "DROP PUBLICATION copy_boundary",
+        "DROP TABLE copy_boundary_source, copy_boundary_dest",
+    ] {
+        admin.execute(query).await?;
+    }
+
+    // Verify that row 3 ended up exactly at the copy LSN (else we must re-try for accurate results)
+    if begin_lsns[2] != copy_lsn.lsn {
+        return Ok(false);
+    }
+
+    // row 1 & 2 are before the copy
+    assert!(begin_lsns[0] < copy_lsn.lsn && begin_lsns[1] < copy_lsn.lsn);
+
+    // row 4 is after the copy
+    assert!(begin_lsns[3] > copy_lsn.lsn);
+
+    // row 3 is **NOT** included (it's exactly at the copy LSN)
+    assert_eq!(rows_in_copy_snapshot, [1, 2]);
+
+    // stream skipped row 1 and 2
+    assert_eq!(rows_applied, [3, 4]);
+
+    // repeat was skipped
+    assert_eq!(rows_after_redelivery, [3]);
+
+    // no need to re-try
+    Ok(true)
 }
 
 /// Multiple rows in the same transaction must still be applied after inclusive LSN gating.
 #[tokio::test]
 async fn multiple_inserts_same_transaction_are_applied() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
 
@@ -837,6 +1160,7 @@ async fn multiple_inserts_same_transaction_are_applied() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     assert_eq!(count_row(&mut verify, "public.sharded", &id1).await, 1);
     assert_eq!(count_row(&mut verify, "public.sharded", &id2).await, 1);
@@ -937,7 +1261,6 @@ fn make_posts_table() -> Table {
             },
         ],
         lsn: Lsn::default(),
-        query_parser_engine: QueryParserEngine::default(),
     }
 }
 
@@ -977,7 +1300,6 @@ fn posts_relation_copy_data(oid: Oid) -> CopyData {
 fn posts_insert_copy_data(oid: Oid, id: &str, title: &str, body: &str) -> CopyData {
     xlog_copy_data(
         XLogInsert {
-            xid: None,
             oid,
             tuple_data: TupleData {
                 columns: vec![text_column(id), text_column(title), text_column(body)],
@@ -1028,7 +1350,7 @@ async fn fetch_posts_row(server: &mut Server, id: &str) -> Option<(String, Strin
 #[tokio::test]
 async fn toast_update_preserves_unchanged_column() {
     let oid = Oid(16384);
-    let mut sub = make_subscriber_with_tables(vec![make_posts_table()]);
+    let mut sub = make_subscriber_with_tables(vec![make_posts_table()]).await;
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
 
@@ -1047,6 +1369,7 @@ async fn toast_update_preserves_unchanged_column() {
     .await
     .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     let row = fetch_posts_row(&mut verify, &id)
         .await
@@ -1060,6 +1383,7 @@ async fn toast_update_preserves_unchanged_column() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     let row = fetch_posts_row(&mut verify, &id)
         .await
@@ -1079,7 +1403,7 @@ async fn toast_update_preserves_unchanged_column() {
 #[tokio::test]
 async fn toast_update_shape_reuse() {
     let oid = Oid(16384);
-    let mut sub = make_subscriber_with_tables(vec![make_posts_table()]);
+    let mut sub = make_subscriber_with_tables(vec![make_posts_table()]).await;
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
 
@@ -1092,6 +1416,7 @@ async fn toast_update_shape_reuse() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     // Two UPDATEs with identical TOAST shape: title changes each time, body stays
     // Toasted.  The second must hit the shape cache without re-preparing.
@@ -1103,6 +1428,7 @@ async fn toast_update_shape_reuse() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     let row = fetch_posts_row(&mut verify, &id)
         .await
@@ -1121,7 +1447,7 @@ async fn toast_update_shape_reuse() {
 #[tokio::test]
 async fn toast_update_all_toasted_is_noop() {
     let oid = Oid(16384);
-    let mut sub = make_subscriber_with_tables(vec![make_posts_table()]);
+    let mut sub = make_subscriber_with_tables(vec![make_posts_table()]).await;
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
 
@@ -1140,6 +1466,7 @@ async fn toast_update_all_toasted_is_noop() {
     .await
     .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     let row = fetch_posts_row(&mut verify, &id)
         .await
@@ -1162,6 +1489,7 @@ async fn toast_update_all_toasted_is_noop() {
     .await
     .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     // Watermark advanced even though we took the no-op path.
     assert_eq!(sub.lsn(), 400);
@@ -1185,7 +1513,7 @@ async fn toast_update_all_toasted_is_noop() {
 /// PK-change UPDATE with 'u' in the new tuple fails with ToastedRowMigration.
 #[tokio::test]
 async fn toast_pk_change_with_u_rejects() {
-    let mut sub = make_subscriber();
+    let mut sub = make_subscriber().await;
     sub.connect().await.unwrap();
 
     let oid = Oid(16384);
@@ -1218,7 +1546,7 @@ async fn toast_pk_change_with_u_rejects() {
 #[tokio::test]
 async fn update_rejects_toasted_identity_no_key() {
     let oid = Oid(16384);
-    let mut sub = make_subscriber_with_tables(vec![make_posts_table()]);
+    let mut sub = make_subscriber_with_tables(vec![make_posts_table()]).await;
     sub.connect().await.unwrap();
 
     sub.handle(begin_copy_data(100)).await.unwrap();
@@ -1250,7 +1578,7 @@ async fn update_rejects_toasted_identity_no_key() {
 #[tokio::test]
 async fn update_rejects_toasted_identity_with_key() {
     let oid = Oid(16384);
-    let mut sub = make_subscriber_with_tables(vec![make_posts_table()]);
+    let mut sub = make_subscriber_with_tables(vec![make_posts_table()]).await;
     sub.connect().await.unwrap();
 
     sub.handle(begin_copy_data(100)).await.unwrap();
@@ -1314,7 +1642,6 @@ fn make_full_identity_sharded_table() -> Table {
             },
         ],
         lsn: Lsn::default(),
-        query_parser_engine: QueryParserEngine::default(),
     }
 }
 
@@ -1357,7 +1684,6 @@ fn make_full_identity_omni_table() -> Table {
             },
         ],
         lsn: Lsn::default(),
-        query_parser_engine: QueryParserEngine::default(),
     }
 }
 
@@ -1530,7 +1856,6 @@ fn full_omni_dedup_relation_copy_data(oid: Oid) -> CopyData {
 fn omni_insert_copy_data(oid: Oid, a: &str, b: &str) -> CopyData {
     xlog_copy_data(
         XLogInsert {
-            xid: None,
             oid,
             tuple_data: TupleData {
                 columns: vec![text_column(a), text_column(b)],
@@ -1548,8 +1873,8 @@ async fn full_identity_nothing_rejected() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_replica_identity_nothing_table()],
-        OmniOwnership::test(),
+        vec![make_replica_identity_nothing_table()],
+        test_origins(&cluster).await,
     );
     sub.connect().await.unwrap();
 
@@ -1586,8 +1911,8 @@ async fn full_identity_omni_no_unique_index_rejected() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_omni_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_omni_table()],
+        test_origins(&cluster).await,
     );
 
     // Enforce precondition: the table must exist but have no qualifying unique index.
@@ -1629,8 +1954,8 @@ async fn full_identity_insert_sharded() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_sharded_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_sharded_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
@@ -1647,6 +1972,7 @@ async fn full_identity_insert_sharded() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     assert_eq!(count_row(&mut verify, "public.sharded", &id).await, 1);
     cleanup(&mut verify, "public.sharded", &[&id]).await;
@@ -1659,8 +1985,8 @@ async fn full_identity_update_fast_path() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_sharded_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_sharded_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
@@ -1679,6 +2005,7 @@ async fn full_identity_update_fast_path() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
     assert_eq!(count_row(&mut verify, "public.sharded", &id).await, 1);
 
     // Update the row: change id from `id` to `id2`, value from "before" to "after".
@@ -1687,6 +2014,7 @@ async fn full_identity_update_fast_path() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     assert_eq!(
         count_row(&mut verify, "public.sharded", &id).await,
@@ -1718,8 +2046,8 @@ async fn full_identity_update_slow_path() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_sharded_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_sharded_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
@@ -1738,6 +2066,7 @@ async fn full_identity_update_slow_path() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     // Rename id → id2; value Toasted in NEW (unchanged), inline in OLD.
     // Using distinct id2 forces a real row rename so assertions are non-trivial.
@@ -1748,6 +2077,7 @@ async fn full_identity_update_slow_path() {
     .await
     .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     // Old row must be gone.
     assert_eq!(
@@ -1782,8 +2112,8 @@ async fn full_identity_update_slow_path_realistic_old_tuple() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_sharded_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_sharded_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
@@ -1801,6 +2131,7 @@ async fn full_identity_update_slow_path_realistic_old_tuple() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     // Realistic UPDATE shape produced by PG: OLD has every column inline,
     // NEW marks the unchanged `value` column as 'u'.
@@ -1843,8 +2174,8 @@ async fn full_identity_update_all_toasted_is_noop() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_sharded_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_sharded_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
@@ -1862,6 +2193,7 @@ async fn full_identity_update_all_toasted_is_noop() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     // All columns Toasted: no-op, must not error, row must be untouched.
     sub.handle(begin_copy_data(300)).await.unwrap();
@@ -1869,6 +2201,7 @@ async fn full_identity_update_all_toasted_is_noop() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     assert_eq!(count_row(&mut verify, "public.sharded", &id).await, 1);
     // Value column must be untouched — a no-op that silently zeros a column would
@@ -1889,8 +2222,8 @@ async fn full_identity_delete() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_sharded_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_sharded_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
     sub.connect().await.unwrap();
@@ -1908,6 +2241,7 @@ async fn full_identity_delete() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
     assert_eq!(count_row(&mut verify, "public.sharded", &id).await, 1);
 
     // Delete via full old-row match.
@@ -1916,6 +2250,7 @@ async fn full_identity_delete() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     assert_eq!(count_row(&mut verify, "public.sharded", &id).await, 0);
 
@@ -1931,8 +2266,8 @@ async fn full_identity_insert_omni_dedup() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_omni_dedup_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_omni_dedup_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
 
@@ -1952,6 +2287,7 @@ async fn full_identity_insert_omni_dedup() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     // First INSERT: row lands.
     sub.handle(begin_copy_data(300)).await.unwrap();
@@ -1959,6 +2295,7 @@ async fn full_identity_insert_omni_dedup() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     let predicate = "a = 'hello' AND b = 'world'";
     let count = count_where(&mut verify, "public.full_omni_dedup", predicate).await;
@@ -1970,6 +2307,7 @@ async fn full_identity_insert_omni_dedup() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(600)).await.unwrap();
+    wait_for_commit(&mut sub, 600).await;
 
     let count = count_where(&mut verify, "public.full_omni_dedup", predicate).await;
     assert_eq!(
@@ -1994,8 +2332,8 @@ async fn full_identity_update_duplicate_rows() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_dup_rows_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_dup_rows_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
 
@@ -2017,6 +2355,7 @@ async fn full_identity_update_duplicate_rows() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     // Seed two identical rows directly.
     verify
@@ -2040,6 +2379,7 @@ async fn full_identity_update_duplicate_rows() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     // Exactly one row was updated: the old (id, 'dup') row remains, the other became (id2, 'changed').
     assert_eq!(
@@ -2064,8 +2404,8 @@ async fn full_identity_delete_duplicate_rows() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_dup_rows_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_dup_rows_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
 
@@ -2086,6 +2426,7 @@ async fn full_identity_delete_duplicate_rows() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     // Seed two identical rows.
     verify
@@ -2107,6 +2448,7 @@ async fn full_identity_delete_duplicate_rows() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     // Exactly one row deleted: one (id, 'dup') row must remain.
     assert_eq!(
@@ -2135,8 +2477,8 @@ async fn full_identity_update_matches_null_column() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_dup_rows_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_dup_rows_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
 
@@ -2163,6 +2505,7 @@ async fn full_identity_update_matches_null_column() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     // FULL UPDATE: old = (id, NULL), new = (id, "filled"). The WHERE clause must use
     // IS NOT DISTINCT FROM so NULL participates in the match.
@@ -2179,6 +2522,7 @@ async fn full_identity_update_matches_null_column() {
     .await
     .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     assert_eq!(
         fetch_value(&mut verify, "public.full_dup_rows", &id)
@@ -2200,8 +2544,8 @@ async fn full_identity_delete_matches_null_column() {
     let cluster = Cluster::new_test_single_shard(&config());
     let mut sub = StreamSubscriber::new(
         &cluster,
-        &[make_full_identity_dup_rows_table()],
-        OmniOwnership::test(),
+        vec![make_full_identity_dup_rows_table()],
+        test_origins(&cluster).await,
     );
     let mut verify = test_server().await;
 
@@ -2227,6 +2571,7 @@ async fn full_identity_delete_matches_null_column() {
         .await
         .unwrap();
     sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
     // DELETE with old = (id, NULL).
     sub.handle(begin_copy_data(300)).await.unwrap();
@@ -2243,6 +2588,7 @@ async fn full_identity_delete_matches_null_column() {
     .await
     .unwrap();
     sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
 
     assert_eq!(
         count_row(&mut verify, "public.full_dup_rows", &id).await,
@@ -2251,203 +2597,207 @@ async fn full_identity_delete_matches_null_column() {
     );
 }
 
-// ── Omni-table fan-out tests ─────────────────────────────────────────────────
-
-fn make_settings_table() -> Table {
-    Table {
-        publication: "test".to_string(),
-        table: PublicationTable {
-            schema: "public".to_string(),
-            name: "settings".to_string(),
-            attributes: "".to_string(),
-            parent_schema: "".to_string(),
-            parent_name: "".to_string(),
-        },
-        identity: ReplicaIdentity {
-            oid: Oid(4),
-            identity: "".to_string(),
-            kind: "".to_string(),
-        },
-        columns: vec![
-            PublicationTableColumn {
-                oid: 4,
-                name: "id".to_string(),
-                type_oid: Oid(20), // bigint
-                identity: true,
-            },
-            PublicationTableColumn {
-                oid: 4,
-                name: "name".to_string(),
-                type_oid: Oid(25), // text
-                identity: false,
-            },
-            PublicationTableColumn {
-                oid: 4,
-                name: "value".to_string(),
-                type_oid: Oid(25), // text
-                identity: false,
-            },
-        ],
-        lsn: Lsn::default(),
-        query_parser_engine: pgdog_config::QueryParserEngine::default(),
-    }
-}
-
-fn settings_relation(oid: Oid) -> Relation {
-    Relation {
-        oid,
-        namespace: "public".to_string(),
-        name: "settings".to_string(),
-        replica_identity: 100,
-        columns: vec![
-            RelColumn {
-                flag: 1,
-                name: "id".to_string(),
-                oid: Oid(20),
-                type_modifier: -1,
-            },
-            RelColumn {
-                flag: 0,
-                name: "name".to_string(),
-                oid: Oid(25),
-                type_modifier: -1,
-            },
-            RelColumn {
-                flag: 0,
-                name: "value".to_string(),
-                oid: Oid(25),
-                type_modifier: -1,
-            },
-        ],
-    }
-}
-
-fn settings_relation_copy_data(oid: Oid) -> CopyData {
-    xlog_copy_data(settings_relation(oid).to_bytes())
-}
-
-/// WAL UPDATE for settings(id, name, value) — full new tuple, no toasted columns.
-fn settings_update_copy_data(oid: Oid, id: &str, name: &str, value: &str) -> CopyData {
-    xlog_copy_data(
-        XLogUpdate {
-            oid,
-            identity: UpdateIdentity::Nothing,
-            new: TupleData {
-                columns: vec![text_column(id), text_column(name), text_column(value)],
-            },
-        }
-        .to_bytes(),
-    )
-}
-
-/// Two subscribers race on the same omni-table rows, reproducing the cross-destination deadlock.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cross_subscriber_omni_deadlock_two_databases() {
-    use std::sync::Arc;
-    use std::time::Duration;
-    use tokio::sync::Barrier;
-    use tokio::time::{sleep, timeout};
-
-    let oid = Oid(16393);
-    let id1 = random_id();
-    let id2 = random_id();
-
-    let mut pg0 = test_server().await;
-    let mut pg1 = test_server_pgdog1_db().await;
-    for db in [&mut pg0, &mut pg1] {
-        cleanup(db, "public.settings", &[&id1, &id2]).await;
-        for (id, name) in [(&id1, "seed1"), (&id2, "seed2")] {
-            db.execute(format!(
-                "INSERT INTO public.settings (id, name, value) VALUES ({}, '{}', 'v')",
-                id, name,
+/// Source LSN recorded in the replication origin of each destination shard,
+/// `None` while the origin has no commit.
+async fn origin_progress(server: &mut Server) -> Vec<Option<Lsn>> {
+    let mut progress = vec![];
+    for shard in 0..2 {
+        let rows: Vec<String> = server
+            .fetch_all(format!(
+                "SELECT COALESCE(pg_replication_origin_progress('__pgdog_origin_test_{shard}', false)::text, '')"
             ))
             .await
             .unwrap();
-        }
+        progress.push(rows[0].parse().ok());
     }
-    drop(pg0);
-    drop(pg1);
+    progress
+}
 
-    let barrier = Arc::new(Barrier::new(2));
+/// A transaction that changes only one of two shards is confirmed: the
+/// shard without changes does not block it, and only the changed shard
+/// records the commit in its origin.
+#[tokio::test]
+async fn transaction_on_one_shard_is_confirmed() {
+    let mut sub = make_subscriber().await;
+    let mut verify = test_server().await;
+    sub.connect().await.unwrap();
 
-    let spawn_sub = |sub_idx: usize| {
-        let (id1, id2) = (id1.clone(), id2.clone());
-        let barrier = Arc::clone(&barrier);
-        tokio::spawn(async move {
-            // Each subscriber owns a disjoint subset of destination shards:
-            // sub-0 → dest-0, sub-1 → dest-1 (dest_shard % 2 == sub_idx).
-            // This is the destination-partitioned apply fix for the cross-subscriber deadlock.
-            let mut sub = make_subscriber_with_tables_two_databases(
-                vec![make_settings_table()],
-                OmniOwnership::new(sub_idx, 2),
-            );
-            sub.connect().await.unwrap();
-            // Distinct LSN ranges so neither subscriber's LSN gating skips the other's events.
-            let mut lsn = 100_000i64 + (sub_idx as i64) * 1_000_000;
-            for round in 1..=20usize {
-                sub.handle(begin_copy_data(lsn)).await.unwrap();
-                sub.handle(settings_relation_copy_data(oid)).await.unwrap();
-                barrier.wait().await;
-                sub.handle(settings_update_copy_data(
-                    oid,
-                    &id1,
-                    &format!("r{round}-{id1}"),
-                    "v",
-                ))
-                .await
-                .expect("update id1");
-                sub.handle(settings_update_copy_data(
-                    oid,
-                    &id2,
-                    &format!("r{round}-{id2}"),
-                    "v",
-                ))
-                .await
-                .expect("update id2");
-                sub.handle(commit_copy_data(lsn + 100))
-                    .await
-                    .expect("commit");
-                lsn += 200;
-            }
-        })
-    };
+    let oid = Oid(16384);
+    let id = random_id();
+    cleanup(&mut verify, "public.sharded", &[&id]).await;
 
-    let h0 = spawn_sub(0);
-    let h1 = spawn_sub(1);
-    let abort0 = h0.abort_handle();
-    let abort1 = h1.abort_handle();
+    sub.handle(relation_copy_data(oid)).await.unwrap();
+    sub.handle(begin_copy_data(100)).await.unwrap();
+    sub.handle(insert_copy_data(oid, &id, "one shard"))
+        .await
+        .unwrap();
+    sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
 
-    let result = timeout(Duration::from_secs(10), async { tokio::join!(h0, h1) }).await;
+    let mut progress = origin_progress(&mut verify).await;
+    progress.sort();
+    assert_eq!(progress, [None, Some(Lsn::from_u64(200))]);
 
-    abort0.abort();
-    abort1.abort();
-    sleep(Duration::from_millis(200)).await;
+    cleanup(&mut verify, "public.sharded", &[&id]).await;
+}
 
-    let mut pg0 = test_server().await;
-    let mut pg1 = test_server_pgdog1_db().await;
+/// A transaction whose change hits no row, and a transaction without
+/// changes, are both confirmed.
+#[tokio::test]
+async fn transactions_without_written_rows_are_confirmed() {
+    let mut sub = make_subscriber().await;
+    let mut verify = test_server().await;
+    sub.connect().await.unwrap();
 
-    match result {
-        Err(_elapsed) => {
-            cleanup(&mut pg0, "public.settings", &[&id1, &id2]).await;
-            cleanup(&mut pg1, "public.settings", &[&id1, &id2]).await;
-            panic!("cross-subscriber omni deadlock: both subscribers hung");
-        }
-        Ok((r0, r1)) => {
-            r0.expect("sub-0 failed");
-            r1.expect("sub-1 failed");
-            for db in [&mut pg0, &mut pg1] {
-                for id in [&id1, &id2] {
-                    let count = count_where(
-                        db,
-                        "public.settings",
-                        &format!("id = {id} AND name = 'r20-{id}'"),
-                    )
-                    .await;
-                    assert_eq!(count, 1, "row {id} missing on destination");
-                }
-            }
-            cleanup(&mut pg0, "public.settings", &[&id1, &id2]).await;
-            cleanup(&mut pg1, "public.settings", &[&id1, &id2]).await;
-        }
+    let oid = Oid(16384);
+    let id = random_id();
+    cleanup(&mut verify, "public.sharded", &[&id]).await;
+
+    sub.handle(begin_copy_data(100)).await.unwrap();
+    sub.handle(relation_copy_data(oid)).await.unwrap();
+    sub.handle(delete_copy_data(oid, &id)).await.unwrap();
+    sub.handle(commit_copy_data(200)).await.unwrap();
+    wait_for_commit(&mut sub, 200).await;
+    assert!(
+        origin_progress(&mut verify)
+            .await
+            .contains(&Some(Lsn::from_u64(200)))
+    );
+
+    sub.handle(begin_copy_data(300)).await.unwrap();
+    sub.handle(commit_copy_data(400)).await.unwrap();
+    wait_for_commit(&mut sub, 400).await;
+}
+
+/// One check confirms every transaction that is durable, not one at a time.
+#[tokio::test]
+async fn one_check_confirms_several_transactions() {
+    let mut sub = make_subscriber().await;
+    let mut verify = test_server().await;
+    sub.connect().await.unwrap();
+
+    let oid = Oid(16384);
+    let ids = [random_id(), random_id(), random_id()];
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    cleanup(&mut verify, "public.sharded", &id_refs).await;
+
+    sub.handle(relation_copy_data(oid)).await.unwrap();
+    for (n, id) in ids.iter().enumerate() {
+        let lsn = 200 * (n as u64 + 1);
+        sub.handle(begin_copy_data(lsn - 100)).await.unwrap();
+        sub.handle(insert_copy_data(oid, id, "batch"))
+            .await
+            .unwrap();
+        sub.handle(commit_copy_data(lsn)).await.unwrap();
     }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut applied = 0;
+        for id in &ids {
+            applied += count_row(&mut verify, "public.sharded", id).await;
+        }
+        if applied == ids.len() as i64 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "rows were not applied");
+        sleep(Duration::from_millis(10)).await;
+    }
+    sleep(Duration::from_millis(500)).await;
+
+    assert!(sub.check_confirmed_sent_lsn().await.unwrap());
+    assert_eq!(sub.status_update().last_flushed, 600);
+
+    cleanup(&mut verify, "public.sharded", &id_refs).await;
+}
+
+/// After a reconnect the source sends again the transactions that were
+/// applied but not confirmed. Each shard skips what its origin already has.
+#[tokio::test]
+async fn replay_after_reconnect_skips_applied_transactions() {
+    let mut sub = make_subscriber().await;
+    let mut verify = test_server().await;
+    sub.connect().await.unwrap();
+
+    let oid = Oid(16384);
+    let ids = [random_id(), random_id()];
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    cleanup(&mut verify, "public.sharded", &id_refs).await;
+
+    let transaction = [
+        begin_copy_data(100),
+        relation_copy_data(oid),
+        insert_copy_data(oid, &ids[0], "replayed"),
+        insert_copy_data(oid, &ids[1], "replayed"),
+        commit_copy_data(200),
+    ];
+    for message in transaction.clone() {
+        sub.handle(message).await.unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut applied = 0;
+        for id in &ids {
+            applied += count_row(&mut verify, "public.sharded", id).await;
+        }
+        if applied == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "rows were not applied");
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sub.status_update().last_flushed, 0, "not confirmed yet");
+
+    sub.reconnect().await.unwrap();
+    for message in transaction {
+        sub.handle(message).await.unwrap();
+    }
+    wait_for_commit(&mut sub, 200).await;
+
+    for id in &ids {
+        assert_eq!(count_row(&mut verify, "public.sharded", id).await, 1);
+    }
+    cleanup(&mut verify, "public.sharded", &id_refs).await;
+}
+
+#[tokio::test]
+async fn new_stream_with_the_same_origins_skips_applied_transactions() {
+    let cluster = Cluster::new_test(&config());
+    let tables = vec![make_sharded_table(), make_sharded_test_b_table()];
+    let origins = test_origins(&cluster).await;
+    let mut verify = test_server().await;
+
+    let oid = Oid(16384);
+    let ids = [random_id(), random_id()];
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    cleanup(&mut verify, "public.sharded", &id_refs).await;
+
+    let transaction = [
+        begin_copy_data(100),
+        relation_copy_data(oid),
+        insert_copy_data(oid, &ids[0], "restarted"),
+        insert_copy_data(oid, &ids[1], "restarted"),
+        commit_copy_data(200),
+    ];
+
+    let mut first = StreamSubscriber::new(&cluster, tables.clone(), origins.clone());
+    first.connect().await.unwrap();
+    for message in transaction.clone() {
+        first.handle(message).await.unwrap();
+    }
+    wait_for_commit(&mut first, 200).await;
+    drop(first);
+
+    let mut second = StreamSubscriber::new(&cluster, tables, origins);
+    second.connect().await.unwrap();
+    for message in transaction {
+        second.handle(message).await.unwrap();
+    }
+    wait_for_commit(&mut second, 200).await;
+
+    for id in &ids {
+        assert_eq!(count_row(&mut verify, "public.sharded", id).await, 1);
+    }
+    cleanup(&mut verify, "public.sharded", &id_refs).await;
 }

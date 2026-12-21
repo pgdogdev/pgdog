@@ -1,10 +1,10 @@
-use crate::api::async_task::AsyncTaskId;
+use crate::api::task::TaskId;
 use crate::api::tasks_storage;
 
 use super::prelude::*;
 
-pub struct StopTask {
-    task_id: AsyncTaskId,
+pub(crate) struct StopTask {
+    task_id: TaskId,
 }
 
 #[async_trait]
@@ -39,8 +39,8 @@ impl Command for StopTask {
         let mut dr = DataRow::new();
         dr.add(result);
 
-        messages.push(RowDescription::new(&[Field::text("stop_task")]).message()?);
-        messages.push(dr.message()?);
+        messages.push(RowDescription::new(&[Field::text("stop_task")]).message());
+        messages.push(dr.message());
 
         Ok(messages)
     }

@@ -1,28 +1,31 @@
 //! PostgreSQL server connection.
 
-use std::{ops::Deref, sync::Arc, time::Duration};
+use std::{borrow::Cow, ops::Deref, slice, sync::Arc, time::Duration};
 
 use bytes::{BufMut, BytesMut};
+use pgdog_config::Tcp;
 use rustls_pki_types::ServerName;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     spawn,
-    time::Instant,
+    time::{Instant, timeout},
 };
 use tracing::{debug, error, info, trace, warn};
 
 use super::{
     ConnectReason, DisconnectReason, Error, Oids, PreparedStatements, ServerOptions, Stats,
-    pool::Address, prepared_statements::HandleResult,
+    pool::Address,
+    prepared_statements::{HandleResult, Prepare},
 };
+use crate::parameters::{KnownParameter, ParameterStore, Parameters};
 use crate::{
     auth::{md5, scram::Client},
     backend::pool::stats::MemoryStats,
     config::AuthType,
-    frontend::ClientRequest,
+    frontend::{ClientRequest, SetParam},
     net::{
-        Close, MessageBuffer, Parameter, ProtocolMessage, Sync,
+        Close, Liveness, MessageBuffer, Parameter, ProtocolMessage, Sync,
         messages::{
             Authentication, BackendKeyData, BackendPid, Bind, ErrorResponse, Execute, Format,
             FromBytes, FrontendPid, Message, ParameterStatus, Password, Protocol, Query,
@@ -33,12 +36,11 @@ use crate::{
     stats::memory::MemoryUsage,
 };
 use crate::{
-    config::{PoolerMode, TlsVerifyMode, config},
+    config::{ConfigAndUsers, ConnectionRecovery, PoolerMode, TlsVerifyMode, config},
     net::{
         CommandComplete, Stream,
         messages::{DataRow, NoticeResponse},
-        parameter::Parameters,
-        tls::connector_with_verify_mode,
+        tls::UpstreamTlsSettings,
     },
 };
 use crate::{net::tweak, state::State};
@@ -46,7 +48,7 @@ use crate::{net::tweak, state::State};
 /// A request executed on a server connection: simple-protocol queries,
 /// or an extended-protocol message batch ending in a Sync.
 #[derive(Debug, Clone)]
-pub struct ServerRequest {
+pub(crate) struct ServerRequest {
     /// Protocol messages to send.
     messages: Vec<ProtocolMessage>,
     /// Number of ReadyForQuery (B) messages that complete the request.
@@ -57,7 +59,7 @@ impl ServerRequest {
     /// Anonymous extended-protocol query with text-format parameters.
     /// Parameters are bound by the server, so values don't need to be
     /// escaped.
-    pub fn parameterized(query: &str, params: &[BindParameter]) -> Self {
+    pub(crate) fn parameterized(query: &str, params: &[BindParameter]) -> Self {
         Self {
             messages: vec![
                 Parse::new_anonymous(query).into(),
@@ -126,14 +128,14 @@ impl From<&Vec<Query>> for ServerRequest {
 
 /// PostgreSQL server connection.
 #[derive(Debug)]
-pub struct Server {
+pub(crate) struct Server {
     addr: Address,
     stream: Option<Stream>,
     key: BackendKeyData,
     id: BackendPid,
-    params: Parameters,
+    params: Arc<Parameters>,
     changed_params: Parameters,
-    client_params: Parameters,
+    client_params: ParameterStore,
     stats: Stats,
     prepared_statements: PreparedStatements,
     dirty: bool,
@@ -144,6 +146,7 @@ pub struct Server {
     re_synced: bool,
     replication_mode: bool,
     statement_executed: bool,
+    last_query_exec_time: Option<Instant>,
     sending_request: bool,
     pooler_mode: PoolerMode,
     stream_buffer: MessageBuffer,
@@ -161,7 +164,6 @@ pub struct Server {
 }
 
 impl MemoryUsage for Server {
-    #[inline]
     fn memory_usage(&self) -> usize {
         std::mem::size_of::<BackendKeyData>()
             + self.params.memory_usage()
@@ -228,6 +230,24 @@ impl Server {
         ))))
     }
 
+    async fn open(addr: &Address, config: &ConfigAndUsers, tcp: &Tcp) -> Result<Stream, Error> {
+        #[cfg(test)]
+        if addr.host == super::fake_server::HOST {
+            return Ok(super::fake_server::connect());
+        }
+
+        let stream = TcpStream::connect(addr.addr().await?).await?;
+
+        if let Err(err) = tweak(&stream, tcp) {
+            warn!(
+                "keepalive settings ({}) are not supported on this system, ignoring, error: {} [{}]",
+                tcp, err, addr,
+            );
+        }
+
+        Ok(Stream::plain(stream, config.config.memory.net_buffer))
+    }
+
     /// Create new PostgreSQL server connection with the given auth secret (e.g. password).
     async fn connect_with_auth_secret(
         addr: &Address,
@@ -238,25 +258,20 @@ impl Server {
         oids: Arc<Oids>,
     ) -> Result<Self, Error> {
         debug!("=> {}", addr);
-        let stream = TcpStream::connect(addr.addr().await?).await?;
         let config = config();
+        let tcp = match connect_reason {
+            ConnectReason::Resharding => Cow::Owned(config.config.resharding.tcp()),
+            _ => Cow::Borrowed(&config.config.tcp),
+        };
+        let mut stream = Self::open(addr, &config, &tcp).await?;
 
-        if let Err(err) = tweak(&stream, &config.config.tcp) {
-            warn!(
-                "keepalive settings ({}) are not supported on this system, ignoring, error: {} [{}]",
-                config.config.tcp, err, addr,
-            );
-        }
-
-        let mut stream = Stream::plain(stream, config.config.memory.net_buffer);
-
-        let tls_mode = config.config.general.tls_verify;
+        let tls = UpstreamTlsSettings::resolve(&config.config.general, &addr.tls);
 
         // Only attempt TLS if not in Disabled mode
-        if tls_mode != TlsVerifyMode::Disabled {
+        if tls.verify != TlsVerifyMode::Disabled {
             debug!(
                 "requesting TLS connection with verify mode: {:?} [{}]",
-                tls_mode, addr,
+                tls.verify, addr,
             );
 
             // Request TLS.
@@ -270,22 +285,18 @@ impl Server {
             if ssl == SslReply::Yes {
                 debug!("server supports TLS, initiating TLS handshake [{}]", addr);
 
-                let connector = connector_with_verify_mode(
-                    tls_mode,
-                    config.config.general.tls_server_ca_certificate.as_ref(),
-                    config.config.general.tls_server_certificate.as_ref(),
-                    config.config.general.tls_server_private_key.as_ref(),
-                )?;
+                let connector = tls.connector()?;
                 let plain = stream.take()?;
 
-                let server_name = ServerName::try_from(addr.host.clone())?;
+                let server_name = ServerName::try_from(addr.host.to_string())?;
                 debug!("connecting with TLS to server name: {:?}", server_name);
 
                 match connector.connect(server_name.clone(), plain).await {
                     Ok(tls_stream) => {
                         debug!("TLS handshake successful with {}", addr.host);
                         let cipher = tokio_rustls::TlsStream::Client(tls_stream);
-                        stream = Stream::tls(cipher, config.config.memory.net_buffer, None, false);
+                        stream =
+                            Stream::tls(cipher, config.config.memory.net_buffer, None, false, None);
                     }
                     Err(e) => {
                         error!("TLS handshake failed with {:?} [{}]", e, addr);
@@ -295,7 +306,9 @@ impl Server {
                         )));
                     }
                 }
-            } else if tls_mode == TlsVerifyMode::VerifyFull || tls_mode == TlsVerifyMode::VerifyCa {
+            } else if tls.verify == TlsVerifyMode::VerifyFull
+                || tls.verify == TlsVerifyMode::VerifyCa
+            {
                 // If we require TLS but server doesn't support it, fail
                 error!("server does not support TLS but it is required [{}]", addr,);
                 return Err(Error::TlsRequired);
@@ -319,7 +332,11 @@ impl Server {
 
         // Perform authentication.
         let mut scram = Client::new(user, auth_secret);
-        let mut auth_type = AuthType::Trust;
+        let mut auth_type = if addr.server_auth.is_external_identity() {
+            AuthType::ExternalToken
+        } else {
+            AuthType::Trust
+        };
         loop {
             let message = stream.read().await?;
 
@@ -334,6 +351,7 @@ impl Server {
                     match auth {
                         Authentication::Ok => break,
                         Authentication::ClearTextPassword => {
+                            auth_type = AuthType::Plain;
                             let password = Password::new_password(auth_secret.deref());
                             stream.send_flush(&password).await?;
                         }
@@ -354,8 +372,11 @@ impl Server {
                         }
                         Authentication::Md5(salt) => {
                             auth_type = AuthType::Md5;
-                            let client =
-                                md5::Client::new_salt(user, &[auth_secret.to_string()], &salt)?;
+                            let client = md5::Client::new_salt(
+                                user,
+                                slice::from_ref(&auth_secret.password),
+                                &salt,
+                            )?;
                             stream.send_flush(&client.response()?).await?;
                         }
                     }
@@ -404,7 +425,7 @@ impl Server {
         // Generating a random one is fine, it just won't work when we try to
         // cancel a query with this secret.
         let key = key_data.unwrap_or_else(BackendKeyData::random_legacy);
-        let params: Parameters = params.into();
+        let params = Arc::new(Parameters::from(params));
 
         info!(
             "new server connection: auth={}, source={}, reason={} [{}] {}",
@@ -421,11 +442,11 @@ impl Server {
             stream: Some(stream),
             key,
             id,
-            stats: Stats::connect(id, addr, &params, &options, &config.config.memory),
+            stats: Stats::connect(id, addr, &params, &config.config.memory),
             replication_mode: options.replication_mode(),
             params,
             changed_params: Parameters::default(),
-            client_params: Parameters::default(),
+            client_params: ParameterStore::default(),
             prepared_statements: PreparedStatements::new(oids),
             dirty: false,
             streaming: false,
@@ -433,6 +454,7 @@ impl Server {
             sync_prepared: false,
             in_transaction: false,
             statement_executed: false,
+            last_query_exec_time: None,
             re_synced: false,
             sending_request: false,
             pooler_mode: PoolerMode::Transaction,
@@ -449,21 +471,54 @@ impl Server {
     }
 
     /// Request query cancellation for the given backend server identifier.
-    pub async fn cancel(addr: &Address, id: BackendKeyData) -> Result<(), Error> {
-        let mut stream = TcpStream::connect(addr.addr().await?).await?;
-        stream.write_all(&Startup::Cancel { id }.to_bytes()).await?;
-        stream.flush().await?;
+    ///
+    /// # Arguments
+    ///
+    /// - `addr`: Address of the server.
+    /// - `key`: Backend secret.
+    /// - `cancel_timeout`: Timeout the IO / wait for server to close the connection ack'ing the request.
+    ///
+    pub(in crate::backend) async fn cancel(
+        addr: &Address,
+        key: BackendKeyData,
+        cancel_timeout: Duration,
+    ) -> Result<(), Error> {
+        let fut = async {
+            let mut stream = TcpStream::connect(addr.addr().await?).await?;
+            stream
+                .write_all(&Startup::Cancel { id: key }.to_bytes())
+                .await?;
+            stream.flush().await?;
 
-        Ok(())
+            let mut buf = [0u8; 1];
+            match stream.read(&mut buf).await? {
+                0 => Ok(()), // We expect backend to close connection without saying anything.
+                _ => Err(Error::QueryCancelMismatch),
+            }
+        };
+
+        match timeout(cancel_timeout, fut).await {
+            Err(_) => Err(Error::QueryCancelTimeout),
+            Ok(result) => result,
+        }
     }
 
     /// Send messages to the server and flush the buffer.
-    pub async fn send(&mut self, client_request: &ClientRequest) -> Result<(), Error> {
+    pub(crate) async fn send(&mut self, client_request: &ClientRequest) -> Result<(), Error> {
         // Request is being sent to the server, so the
         // server connection is in a partial state.
         self.sending_request = true;
 
         self.stats.state(State::Active);
+
+        // A portal lives until Sync, and so does the implicit transaction
+        // Postgres opened to hold it. No ReadyForQuery will tell us about it.
+        if client_request.opens_portal() {
+            self.in_transaction = true;
+        }
+
+        self.prepared_statements
+            .set_anonymous_client_params(client_request.anonymous_client_params);
 
         for message in client_request.messages.iter() {
             self.send_one(message).await?;
@@ -481,31 +536,39 @@ impl Server {
 
     /// Send one message to the server but don't flush the buffer,
     /// accelerating bulk transfers.
-    pub async fn send_one(&mut self, message: &ProtocolMessage) -> Result<(), Error> {
+    pub(crate) async fn send_one(&mut self, message: &ProtocolMessage) -> Result<(), Error> {
         self.stats.state(State::Active);
 
         let result = self.prepared_statements.handle(message)?;
 
-        let queue = match result {
-            HandleResult::Drop => [None, None],
-            HandleResult::Prepend(ref prepare) => [Some(prepare), Some(message)],
-            HandleResult::Forward => [Some(message), None],
-            HandleResult::Rewrite(ref message) => [Some(message), None],
-            HandleResult::PrependRewrite {
-                ref prepend,
-                ref rewrite,
-            } => [Some(prepend), Some(rewrite)],
-        };
-
-        for message in queue.iter().flatten() {
-            trace!("{:#?} >>> [{}]", message, self.addr());
-        }
-
-        for message in queue.into_iter().flatten() {
-            self.send_stream(message).await?;
+        match &result {
+            HandleResult::Drop => {}
+            HandleResult::Forward => self.send_stream(message).await?,
+            HandleResult::Rewrite(rewrite) => self.send_stream(rewrite).await?,
+            HandleResult::Prepend(prepare) => {
+                self.send_prepare(prepare).await?;
+                self.send_stream(message).await?;
+            }
+            HandleResult::PrependProtocolMessage(protocol_message) => {
+                self.send_stream(protocol_message).await?;
+                self.send_stream(message).await?;
+            }
+            HandleResult::PrependRewrite { prepend, rewrite } => {
+                self.send_prepare(prepend).await?;
+                self.send_stream(rewrite).await?;
+            }
         }
 
         Ok(())
+    }
+
+    /// Close a stale prepared statement, if any, then prepare the new one.
+    async fn send_prepare(&mut self, prepare: &Prepare) -> Result<(), Error> {
+        if let Some(close) = prepare.close() {
+            self.send_stream(close).await?;
+        }
+
+        self.send_stream(prepare.parse()).await
     }
 
     /// Send a message to Postgres and force us to ignore its respose in [`Self::read`].
@@ -513,7 +576,7 @@ impl Server {
     /// This is useful for injecting messages into the extended protocol flow
     /// without waiting on I/O.
     ///
-    pub async fn send_ignore(&mut self, message: &ProtocolMessage) -> Result<(), Error> {
+    pub(crate) async fn send_ignore(&mut self, message: &ProtocolMessage) -> Result<(), Error> {
         self.prepared_statements.handle_ignore(message)?;
         self.send_stream(message).await?;
 
@@ -523,6 +586,8 @@ impl Server {
     /// Send message to Postgres, checking for any errors
     /// and setting the server state accordingly.
     async fn send_stream(&mut self, message: &ProtocolMessage) -> Result<(), Error> {
+        trace!("{:#?} >>> [{}]", message, self.addr());
+
         match self.stream().send(message).await {
             Ok(sent) => self.stats.send(sent, message.code() as u8),
             Err(err) => {
@@ -535,7 +600,7 @@ impl Server {
     }
 
     /// Flush all pending messages making sure they are sent to the server immediately.
-    pub async fn flush(&mut self) -> Result<(), Error> {
+    pub(crate) async fn flush(&mut self) -> Result<(), Error> {
         if let Err(err) = self.stream().flush().await {
             trace!("😳");
             self.stats.state(State::Error);
@@ -551,12 +616,12 @@ impl Server {
     ///
     /// This method is cancel-safe.
     ///
-    pub async fn read(&mut self) -> Result<Message, Error> {
+    pub(crate) async fn read(&mut self) -> Result<Message, Error> {
         let message = loop {
             if let Some(message) = self.prepared_statements.state_mut().get_simulated() {
                 // INVARIANT: omni dedup in multi_shard relies on this being process-unique;
                 // never substitute a non-unique value here.
-                return Ok(message.backend(self.id));
+                break message.backend(self.id);
             }
             match self.stream_buffer.read(self.stream.as_mut().unwrap()).await {
                 Ok(message) => {
@@ -597,35 +662,16 @@ impl Server {
 
         match message.code() {
             'Z' => {
-                let now = Instant::now();
                 let rfq = ReadyForQuery::from_bytes(message.payload())?;
-
-                self.stats.query(now, rfq.status == 'T');
-                self.stats.memory_used(self.memory_stats());
-
-                match rfq.status {
-                    'I' => {
-                        self.in_transaction = false;
-                        self.stats.transaction(now);
-                    }
-                    'T' => {
-                        self.in_transaction = true;
-                        self.stats.state(State::IdleInTransaction);
-                    }
-                    'E' => self.stats.transaction_error(now),
-                    status => {
-                        self.stats.state(State::Error);
-                        return Err(Error::UnexpectedTransactionStatus(status));
-                    }
-                }
-                self.stream_buffer.shrink_to_fit();
-                self.streaming = false;
-                self.statement_executed = false;
+                self.handle_ready_for_query(&rfq)?;
             }
             'E' => {
                 let error = ErrorResponse::from_bytes(message.to_bytes())?;
                 self.schema_changed = error.code == "0A000";
                 self.stats.error();
+                if error.code == "25P03" {
+                    self.stats.idle_xact_timeout();
+                }
 
                 // Non-recoverable, Postgres is about to close the connection,
                 // by no fault of ours or theirs.
@@ -647,17 +693,7 @@ impl Server {
             }
             'C' => {
                 let cmd = CommandComplete::from_bytes(message.to_bytes())?;
-                match cmd.command() {
-                    "PREPARE" | "DEALLOCATE" => self.sync_prepared = true,
-                    "DEALLOCATE ALL" => self.prepared_statements.clear(),
-                    "DISCARD ALL" => {
-                        self.prepared_statements.clear();
-                        self.client_params.clear();
-                    }
-                    "RESET" => self.client_params.clear(), // Someone reset params, we're gonna need to re-sync.
-                    _ => (),
-                }
-                self.statement_executed = true;
+                self.handle_command_complete(&cmd);
             }
             's' => self.statement_executed = true,
             'G' => self.stats.copy_mode(),
@@ -666,87 +702,128 @@ impl Server {
             _ => (),
         }
 
+        self.prepared_statements
+            .set_server_state(self.stats.get_state());
+
         trace!("{:#?} <<< [{}]", message, self.addr());
 
         Ok(message)
     }
 
+    fn handle_ready_for_query(&mut self, rfq: &ReadyForQuery) -> Result<(), Error> {
+        let now = Instant::now();
+        self.last_query_exec_time = Some(now);
+
+        self.stats.query(now, rfq.status == 'T');
+        self.stats.memory_used(self.memory_stats());
+
+        match rfq.status {
+            'I' => {
+                self.in_transaction = false;
+                self.stats.transaction(now);
+            }
+            'T' => {
+                self.in_transaction = true;
+                self.stats.state(State::IdleInTransaction);
+            }
+            'E' => self.stats.transaction_error(now),
+            status => {
+                self.stats.state(State::Error);
+                return Err(Error::UnexpectedTransactionStatus(status));
+            }
+        }
+        self.stream_buffer.shrink_to_fit();
+        self.streaming = false;
+        self.statement_executed = false;
+
+        Ok(())
+    }
+
+    fn handle_command_complete(&mut self, cmd: &CommandComplete) {
+        match cmd.command() {
+            "PREPARE" | "DEALLOCATE" => self.sync_prepared = true,
+            "DEALLOCATE ALL" => self.prepared_statements.clear(),
+            "DISCARD ALL" => {
+                self.prepared_statements.clear();
+                self.client_params.server_reset();
+            }
+            // Someone reset params, we're gonna need to re-sync. RESET doesn't touch
+            // the role or session authorization, so keep tracking those.
+            "RESET" => self.client_params.server_reset_keep_identity(),
+            _ => (),
+        }
+        self.stats.rows_affected(cmd);
+        self.statement_executed = true;
+    }
+
     /// Synchronize parameters between client and server.
-    pub async fn link_client(
+    pub(crate) async fn link_client(
         &mut self,
         id: FrontendPid,
-        params: &Parameters,
+        params: &ParameterStore,
         start_transaction: Option<&str>,
     ) -> Result<usize, Error> {
-        // Sync application_name parameter
-        // and update it in the stats.
-        let server_name = self.client_params.get_default("application_name", "PgDog");
-        let client_name = params.get_default("application_name", "PgDog");
+        let mut executed = 0;
+
+        // Sync application_name parameter and update it in the stats.
+        let server_name = self
+            .client_params
+            .get_known_default(KnownParameter::ApplicationName, "PgDog");
+        let client_name = params.get_known_default(KnownParameter::ApplicationName, "PgDog");
 
         self.stats.link_client(client_name, server_name, id);
 
-        // Clear any params previously tracked by SET.
-        self.changed_params.clear();
-        let mut clear_params = false;
+        let sync = self.client_params.sync(params);
 
-        // Compare client and server params.
-        let mut executed = if !params.identical(&self.client_params) {
-            // Construct client parameter SET queries.
-            let tracked = params.tracked_and_different(&self.client_params);
-            // Construct RESET queries to reset any current params
-            // to their default values.
-            let mut queries = self.client_params.reset_queries(params);
+        if !sync.is_empty() {
+            // If sync fails, the client will drop this server, and the
+            // Guard cleanup routine will reset parameters back to their original state.
+            self.mark_dirty(true);
 
-            // Combine both to create a new, fresh session state
-            // on this connection.
-            queries.extend(tracked.set_queries(false));
+            debug!("syncing {} params", sync.len());
+            self.execute_batch(sync.deref()).await?;
 
-            // Set state on the connection only if
-            // there are any params to change.
-            if !queries.is_empty() {
-                debug!("syncing {} params", queries.len());
+            executed += sync.len();
+        }
 
-                self.execute_batch(&queries).await?;
-                clear_params = true;
-            }
-
-            // Update params on this connection.
-            self.client_params = params.tracked();
-
-            queries.len()
-        } else {
-            0
-        };
-
-        // Sync any parameters set inside the transaction. These will
-        // need to be revered on rollback or commited on commit.
+        // Sync any parameters set inside the transaction. These will be
+        // automatically reverted on rollback or committed on commit.
         if let Some(start_transaction) = start_transaction {
             self.execute(start_transaction).await?;
-            let transaction_sets = params.set_queries(true);
+            let queries = sync.transaction_sync();
 
-            if !transaction_sets.is_empty() {
-                debug!("syncing {} in-transaction params", transaction_sets.len());
-
-                self.execute_batch(&transaction_sets).await?;
-                clear_params = true;
-
-                self.client_params.copy_in_transaction(params);
+            if !queries.is_empty() {
+                debug!("syncing {} in-transaction params", queries.len());
+                self.execute_batch(&queries).await?;
+                executed += queries.len();
             }
-
-            executed += transaction_sets.len();
         }
 
-        if clear_params {
-            // We can receive ParameterStatus messages here,
-            // but we should ignore them since we are managing the session state.
-            self.changed_params.clear();
-        }
+        // Sync completed successfully.
+        self.client_params.sync_complete(sync);
+
+        // Executing `SET` will trigger the server to send `ParameterStatus` for some of them,
+        // which will not be relevant for clients syncing params.
+        self.changed_params.clear();
+
+        // The server synced successfully, so we disarm the Guard cleanup routine.
+        self.mark_dirty(false);
 
         Ok(executed)
     }
 
+    /// Record a SET this server confirmed, so the next client
+    /// is synced against what the server actually has.
+    pub(crate) fn record_set(&mut self, param: &SetParam, in_transaction: bool) {
+        if in_transaction {
+            self.client_params.begin();
+        }
+        self.client_params
+            .apply(&param.name, param.value.clone(), param.local);
+    }
+
     // Handle COMMIT/ROLLBACK for in-transaction params tracking.
-    pub fn transaction_params_hook(&mut self, rollback: bool) {
+    pub(crate) fn transaction_complete(&mut self, rollback: bool) {
         if rollback {
             self.client_params.rollback();
         } else {
@@ -754,11 +831,11 @@ impl Server {
         }
     }
 
-    pub fn changed_params(&self) -> &Parameters {
+    pub(crate) fn changed_params(&self) -> &Parameters {
         &self.changed_params
     }
 
-    pub fn reset_changed_params(&mut self) {
+    pub(crate) fn reset_changed_params(&mut self) {
         self.changed_params.clear();
     }
 
@@ -766,20 +843,27 @@ impl Server {
     ///
     /// There are no more expected messages from the server connection
     /// and we haven't started an explicit transaction.
-    pub fn done(&self) -> bool {
+    pub(crate) fn done(&self) -> bool {
         self.prepared_statements.done() && !self.in_transaction() && !self.statement_executed
     }
 
     /// Server hasn't finished sending or receiving a complete message.
-    pub fn io_in_progress(&self) -> bool {
+    pub(crate) fn io_in_progress(&self) -> bool {
         self.stream
             .as_ref()
             .map(|stream| stream.io_in_progress())
             .unwrap_or(false)
     }
 
+    pub(crate) fn liveness(&mut self) -> Liveness {
+        self.stream
+            .as_mut()
+            .map(|stream| stream.liveness())
+            .unwrap_or(Liveness::Closed)
+    }
+
     /// Server can execute a query.
-    pub fn in_sync(&self) -> bool {
+    pub(crate) fn in_sync(&self) -> bool {
         matches!(
             self.stats().get_state(),
             State::Idle | State::IdleInTransaction | State::TransactionError
@@ -788,70 +872,82 @@ impl Server {
 
     /// Server is done executing all queries and is
     /// not inside a transaction.
-    pub fn can_check_in(&self) -> bool {
+    pub(crate) fn can_check_in(&self) -> bool {
         self.stats().get_state() == State::Idle
     }
 
     /// Server hasn't sent all messages yet.
-    pub fn has_more_messages(&self) -> bool {
+    pub(crate) fn has_more_messages(&self) -> bool {
         self.prepared_statements.has_more_messages() || self.streaming
     }
 
-    pub fn in_copy_mode(&self) -> bool {
+    pub(crate) fn in_copy_mode(&self) -> bool {
         self.prepared_statements.in_copy_mode()
     }
 
     /// Protocol is out of sync due to an error in extended protocol.
-    pub fn out_of_sync(&self) -> bool {
+    pub(crate) fn out_of_sync(&self) -> bool {
         self.prepared_statements.out_of_sync()
     }
 
     /// Server is still inside a transaction.
-    #[inline]
-    pub fn in_transaction(&self) -> bool {
+    pub(crate) fn in_transaction(&self) -> bool {
         self.in_transaction
     }
 
+    /// A statement completed since the last ReadyForQuery.
+    pub(crate) fn statement_executed(&self) -> bool {
+        self.statement_executed
+    }
+
+    pub(crate) fn take_last_query_exec_time(&mut self) -> Option<Instant> {
+        self.last_query_exec_time.take()
+    }
+
     /// The server connection permanently failed.
-    #[inline]
-    pub fn error(&self) -> bool {
+    pub(crate) fn error(&self) -> bool {
         self.stats().get_state() == State::Error
     }
 
     /// Did the schema change and prepared statements are broken.
-    pub fn schema_changed(&self) -> bool {
+    pub(crate) fn schema_changed(&self) -> bool {
         self.schema_changed
     }
 
     /// Prepared statements changed outside of our pipeline,
     /// need to resync from `pg_prepared_statements` view.
-    pub fn sync_prepared(&self) -> bool {
+    pub(crate) fn sync_prepared(&self) -> bool {
         self.sync_prepared
     }
 
     /// Connection was left with an unfinished query.
-    pub fn needs_drain(&self) -> bool {
+    pub(crate) fn needs_drain(&self) -> bool {
         !self.in_sync()
     }
 
     /// A request is being sent by a client.
-    pub fn sending_request(&self) -> bool {
+    pub(crate) fn is_sending_request(&self) -> bool {
         self.sending_request
     }
 
     /// Close the connection, don't do any recovery.
-    pub fn force_close(&self) -> bool {
+    pub(crate) fn is_force_close(&self) -> bool {
         self.stats().get_state() == State::ForceClose || self.io_in_progress()
     }
 
+    /// Indicate that this connection should be closed
+    /// when it's returned to the connection pool.
+    pub(crate) fn force_close(&mut self) {
+        self.stats_mut().state(State::ForceClose);
+    }
+
     /// Server parameters.
-    #[inline]
-    pub fn params(&self) -> &Parameters {
+    pub(crate) fn params(&self) -> &Arc<Parameters> {
         &self.params
     }
 
     /// Execute a batch of queries and return all results.
-    pub async fn execute_batch(
+    pub(crate) async fn execute_batch(
         &mut self,
         request: impl Into<ServerRequest>,
     ) -> Result<Vec<Message>, Error> {
@@ -899,7 +995,7 @@ impl Server {
     }
 
     /// Execute a query on the server and return the result.
-    pub async fn execute(
+    pub(crate) async fn execute(
         &mut self,
         request: impl Into<ServerRequest>,
     ) -> Result<Vec<Message>, Error> {
@@ -907,7 +1003,7 @@ impl Server {
     }
 
     /// Execute query and raise an error if one is returned by PostgreSQL.
-    pub async fn execute_checked(
+    pub(crate) async fn execute_checked(
         &mut self,
         request: impl Into<ServerRequest>,
     ) -> Result<Vec<Message>, Error> {
@@ -929,7 +1025,7 @@ impl Server {
     }
 
     /// Execute a query and return all rows.
-    pub async fn fetch_all<T: From<DataRow>>(
+    pub(crate) async fn fetch_all<T: From<DataRow>>(
         &mut self,
         request: impl Into<ServerRequest>,
     ) -> Result<Vec<T>, Error> {
@@ -943,20 +1039,8 @@ impl Server {
             .collect::<Result<Vec<T>, _>>()?)
     }
 
-    /// Execute a query with text-format parameters using the extended
-    /// protocol and return all rows. Parameters are bound by the server,
-    /// so values don't need to be escaped.
-    pub async fn fetch_all_params<T: From<DataRow>>(
-        &mut self,
-        query: &str,
-        params: &[BindParameter],
-    ) -> Result<Vec<T>, Error> {
-        self.fetch_all(ServerRequest::parameterized(query, params))
-            .await
-    }
-
     /// Perform a healthcheck on this connection using the provided query.
-    pub async fn healthcheck(&mut self, query: &str) -> Result<(), Error> {
+    pub(crate) async fn healthcheck(&mut self, query: &str) -> Result<(), Error> {
         debug!("running healthcheck \"{}\" [{}]", query, self.addr);
 
         self.execute(query).await?;
@@ -974,7 +1058,7 @@ impl Server {
         }
 
         // Reset any params left over.
-        self.transaction_params_hook(true);
+        self.transaction_complete(true);
 
         if !self.done() {
             Err(Error::RollbackFailed)
@@ -983,23 +1067,99 @@ impl Server {
         }
     }
 
-    /// Drain any remaining messages on the server connection,
-    /// attempting to return the connection into a synchronized state.
-    pub(super) async fn drain(&mut self) -> Result<(), Error> {
-        while self.has_more_messages() {
-            self.read().await?;
-        }
-
+    /// Return connection to synchronized extended protocol state.
+    ///
+    /// Sends [`Sync`] to the server and receives all messages it returns, up to
+    /// [`ReadyForQuery`].
+    pub(super) async fn synchronize(&mut self) -> Result<(), Error> {
         if !self.in_sync() {
             self.send(&vec![ProtocolMessage::Sync(Sync)].into()).await?;
 
             while !self.in_sync() {
                 self.read().await?;
             }
+
+            self.re_synced = true;
         }
 
-        self.re_synced = true;
         Ok(())
+    }
+
+    /// Abort a successful extended-protocol execution before synchronizing.
+    ///
+    /// A Sync by itself would commit PostgreSQL's implicit transaction.
+    /// Pending replies must be drained before calling this method.
+    pub(super) async fn rollback_and_synchronize(&mut self) -> Result<(), Error> {
+        let request = ServerRequest::parameterized("ROLLBACK", &[]);
+        self.send(&request.messages.into()).await?;
+
+        while !self.in_sync() {
+            self.read().await?;
+        }
+
+        if !self.done() {
+            return Err(Error::RollbackFailed);
+        }
+
+        self.stats.rollback();
+        self.transaction_complete(true);
+        self.re_synced = true;
+
+        Ok(())
+    }
+
+    /// Drain replies already owed by the server without changing transaction state.
+    pub(super) async fn drain_pending(&mut self) -> Result<(), Error> {
+        while self.has_more_messages() {
+            self.read().await?;
+        }
+
+        Ok(())
+    }
+
+    /// Return an unfinished extended-protocol exchange to a reusable state.
+    ///
+    /// Returns false when the configured recovery policy cannot safely recover
+    /// the connection.
+    pub(super) async fn recover_protocol(
+        &mut self,
+        recovery: ConnectionRecovery,
+    ) -> Result<bool, Error> {
+        if self.has_more_messages() {
+            if !recovery.can_recover() || self.is_sending_request() {
+                return Ok(false);
+            }
+
+            debug!(
+                "[cleanup] draining data from \"{}\" server [{}]",
+                self.stats().get_state(),
+                self.addr()
+            );
+            self.drain_pending().await?;
+        }
+
+        if self.out_of_sync() || !self.statement_executed() {
+            self.synchronize().await?;
+        } else if recovery.can_rollback() {
+            debug!(
+                "[cleanup] rolling back extended transaction, in \"{}\" state [{}]",
+                self.stats().get_state(),
+                self.addr(),
+            );
+            self.rollback_and_synchronize().await?;
+        } else {
+            return Ok(false);
+        }
+
+        Ok(true)
+    }
+
+    /// Drain any remaining messages on the server connection,
+    /// attempting to return the connection into a synchronized state.
+    #[cfg(test)]
+    pub(super) async fn drain(&mut self) -> Result<(), Error> {
+        self.drain_pending().await?;
+        self.synchronize().await
     }
 
     /// Synchronize prepared statements from Postgres.
@@ -1022,6 +1182,9 @@ impl Server {
     }
 
     /// Close any prepared statements that exceed cache capacity.
+    ///
+    /// N.B.: Caller is responsible for actually sending these to the server
+    /// to synchronize state, see [`Self::close_many`].
     pub(super) fn ensure_prepared_capacity(&mut self) -> Vec<Close> {
         let close = self.prepared_statements.ensure_capacity();
         self.stats
@@ -1037,10 +1200,10 @@ impl Server {
 
         let mut buf = vec![];
         for close in close {
-            buf.push(close.message()?);
+            buf.push(close.message());
         }
 
-        buf.push(Sync.message()?);
+        buf.push(Sync.message());
 
         debug!(
             "closing {} prepared statements [{}]",
@@ -1074,63 +1237,50 @@ impl Server {
     }
 
     /// Reset error state caused by schema change.
-    #[inline]
-    pub fn reset_schema_changed(&mut self) {
+    pub(super) fn reset_schema_changed(&mut self) {
         self.schema_changed = false;
         self.prepared_statements.clear();
     }
 
-    #[inline]
-    pub fn reset_params(&mut self) {
-        self.client_params.clear();
+    /// Reset server params to their original startup state.
+    pub(super) fn reset_params(&mut self) {
+        self.client_params.server_reset();
     }
 
-    #[inline]
-    pub fn reset_re_synced(&mut self) {
+    /// Reset the connection re_synced state to default.
+    pub(super) fn reset_re_synced(&mut self) {
         self.re_synced = false;
     }
 
-    #[inline]
-    pub fn re_synced(&self) -> bool {
+    /// Get server connection re_synced state.
+    pub(super) fn re_synced(&self) -> bool {
         self.re_synced
     }
 
-    #[inline]
-    pub fn disconnect_reason(&mut self, reason: DisconnectReason) {
+    pub(super) fn disconnect_reason(&mut self, reason: DisconnectReason) {
         if self.disconnect_reason.is_none() {
             self.disconnect_reason = Some(reason);
         }
     }
 
     /// Server connection unique identifier.
-    #[inline]
-    pub fn id(&self) -> BackendPid {
+    pub(crate) fn id(&self) -> BackendPid {
         self.id
     }
 
     /// Backend key data for query cancellation.
-    #[inline]
-    pub fn key(&self) -> &BackendKeyData {
+    pub(crate) fn key(&self) -> &BackendKeyData {
         &self.key
     }
 
     /// Number of password attempts it took to authenticate this connection.
-    #[inline]
-    pub fn password_attempts(&self) -> usize {
+    pub(crate) fn password_attempts(&self) -> usize {
         self.password_attempts
     }
 
     /// How old this connection is.
-    #[inline]
-    pub fn age(&self, instant: Instant) -> Duration {
+    pub(crate) fn age(&self, instant: Instant) -> Duration {
         instant.duration_since(self.stats().created_at())
-    }
-
-    /// Set this connection's lifetime cap directly. Bypasses jitter
-    /// sampling; mainly useful in tests.
-    #[inline]
-    pub fn set_max_age(&mut self, max_age: Duration) {
-        self.max_age = Some(max_age);
     }
 
     /// Sample and apply a per-connection `max_age` uniformly from
@@ -1138,12 +1288,11 @@ impl Server {
     /// retirement of connection cohorts. Saturates at zero on
     /// negative overflow. No-op when `jitter` is zero. Called once
     /// by the pool after a successful connect.
-    #[inline]
-    pub fn apply_lifetime_jitter(&mut self, base: Duration, jitter: Duration) {
+    pub(crate) fn apply_lifetime_jitter(&mut self, base: Duration, jitter: Duration) {
         if jitter.is_zero() {
             return;
         }
-        use rand::Rng;
+        use rand::RngExt;
         // Sampling is signed, so drop into ms locally; result goes back
         // out as a Duration immediately, no leak across the API.
         let jitter_ms = jitter.as_millis() as i64;
@@ -1158,30 +1307,25 @@ impl Server {
 
     /// Effective max_age for this connection: the per-connection
     /// jittered value if one was sampled, otherwise `base`.
-    #[inline]
-    pub fn effective_max_age(&self, base: Duration) -> Duration {
+    pub(crate) fn effective_max_age(&self, base: Duration) -> Duration {
         self.max_age.unwrap_or(base)
     }
 
-    #[inline]
-    pub fn credentials_generation(&self) -> u64 {
+    pub(crate) fn credentials_generation(&self) -> u64 {
         self.credentials_generation
     }
 
-    #[inline]
-    pub fn set_credentials_generation(&mut self, generation: u64) {
+    pub(crate) fn set_credentials_generation(&mut self, generation: u64) {
         self.credentials_generation = generation;
     }
 
     /// How long this connection has been idle.
-    #[inline]
-    pub fn idle_for(&self, instant: Instant) -> Duration {
+    pub(crate) fn idle_for(&self, instant: Instant) -> Duration {
         instant.duration_since(self.stats().last_used())
     }
 
     /// How long has it been since the last connection healthcheck.
-    #[inline]
-    pub fn healthcheck_age(&self, instant: Instant) -> Duration {
+    pub(crate) fn healthcheck_age(&self, instant: Instant) -> Duration {
         if let Some(last_healthcheck) = self.stats().last_healthcheck() {
             instant.duration_since(last_healthcheck)
         } else {
@@ -1190,78 +1334,60 @@ impl Server {
     }
 
     /// Get server address.
-    #[inline]
-    pub fn addr(&self) -> &Address {
+    pub(crate) fn addr(&self) -> &Address {
         &self.addr
     }
 
-    #[inline]
     fn stream(&mut self) -> &mut Stream {
         self.stream.as_mut().unwrap()
     }
 
     /// Server needs a cleanup because client changed a session variable,
     /// parameter, or advisory lock state
-    #[inline]
-    pub fn dirty(&self) -> bool {
+    pub(crate) fn dirty(&self) -> bool {
         self.dirty
     }
 
-    #[inline]
-    pub fn mark_dirty(&mut self, dirty: bool) {
+    pub(crate) fn mark_dirty(&mut self, dirty: bool) {
         self.dirty = dirty;
     }
 
     /// Server has been cleaned.
-    #[inline]
     pub(super) fn cleaned(&mut self) {
         self.dirty = false;
         self.stats.cleaned();
     }
 
-    /// Server is streaming data.
-    #[inline]
-    pub fn streaming(&self) -> bool {
-        self.streaming
-    }
-
-    #[inline]
-    pub fn stats(&self) -> &Stats {
+    pub(crate) fn stats(&self) -> &Stats {
         &self.stats
     }
 
-    #[inline]
-    pub fn stats_mut(&mut self) -> &mut Stats {
+    pub(crate) fn stats_mut(&mut self) -> &mut Stats {
         &mut self.stats
     }
 
-    #[inline]
-    pub fn set_pooler_mode(&mut self, pooler_mode: PoolerMode) {
+    pub(crate) fn set_pooler_mode(&mut self, pooler_mode: PoolerMode) {
         self.pooler_mode = pooler_mode;
     }
 
-    #[inline]
-    pub fn pooler_mode(&self) -> &PoolerMode {
+    pub(crate) fn pooler_mode(&self) -> &PoolerMode {
         &self.pooler_mode
     }
 
-    #[inline]
-    pub fn replication_mode(&self) -> bool {
+    pub(crate) fn replication_mode(&self) -> bool {
         self.replication_mode
     }
 
-    #[inline]
-    pub fn prepared_statements_mut(&mut self) -> &mut PreparedStatements {
+    pub(crate) fn prepared_statements_mut(&mut self) -> &mut PreparedStatements {
         &mut self.prepared_statements
     }
 
-    #[inline]
-    pub fn prepared_statements(&self) -> &PreparedStatements {
+    #[cfg(test)]
+    pub(crate) fn prepared_statements(&self) -> &PreparedStatements {
         &self.prepared_statements
     }
 
-    #[inline]
-    pub fn memory_stats(&self) -> MemoryStats {
+    pub(crate) fn memory_stats(&self) -> MemoryStats {
         MemoryStats {
             inner: pgdog_stats::MemoryStats {
                 buffer: *self.stream_buffer.stats(),
@@ -1278,11 +1404,8 @@ impl Server {
     pub(crate) fn replace_oids(&mut self, oids: &Arc<Oids>) {
         self.prepared_statements.replace_oids(oids);
     }
-}
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stats().disconnect();
+    pub(crate) fn terminate(&mut self) {
         if let Some(mut stream) = self.stream.take() {
             info!(
                 "closing server connection: state={}, reason={} [{}]",
@@ -1300,20 +1423,30 @@ impl Drop for Server {
     }
 }
 
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stats().disconnect();
+        self.terminate();
+    }
+}
+
 // Used for testing.
 #[cfg(test)]
-pub mod test {
-    use std::time::SystemTime;
+pub(crate) mod test {
+    use std::time::{Duration, SystemTime};
 
-    use bytes::{BufMut, BytesMut};
+    use bytes::{BufMut, Bytes, BytesMut};
+    use pgdog_config::prepared_statements::PreparedStatementsConfig;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
 
     use crate::{
-        backend::pool::token_cache::TokenCache, config::Memory, frontend::PreparedStatements,
-        net::*,
+        backend::pool::token_cache::TokenCache,
+        config::Memory,
+        frontend::PreparedStatements,
+        net::{Prepare, *},
     };
 
     use super::{Error, *};
@@ -1341,16 +1474,10 @@ pub mod test {
                 stream: None,
                 key,
                 id,
-                params: Parameters::default(),
+                params: Arc::default(),
                 changed_params: Parameters::default(),
-                client_params: Parameters::default(),
-                stats: Stats::connect(
-                    id,
-                    &addr,
-                    &Parameters::default(),
-                    &ServerOptions::default(),
-                    &Memory::default(),
-                ),
+                client_params: ParameterStore::default(),
+                stats: Stats::connect(id, &addr, &Parameters::default(), &Memory::default()),
                 prepared_statements: super::PreparedStatements::default(),
                 addr,
                 dirty: false,
@@ -1364,6 +1491,7 @@ pub mod test {
                 stream_buffer: MessageBuffer::new(4096, None),
                 disconnect_reason: None,
                 statement_executed: false,
+                last_query_exec_time: None,
                 sending_request: false,
                 password_attempts: 1,
                 max_age: None,
@@ -1373,7 +1501,7 @@ pub mod test {
     }
 
     impl Server {
-        pub fn new_error() -> Server {
+        pub(crate) fn new_error() -> Server {
             let mut server = Server::default();
             server.stats.state(State::Error);
 
@@ -1392,32 +1520,65 @@ pub mod test {
         .unwrap()
     }
 
-    /// Connect to the `pgdog1` database on the test server.
-    /// Used by tests that need a second, distinct database so that
-    /// row locks on the two databases do not share a lock namespace.
-    pub async fn test_server_pgdog1_db() -> Server {
+    pub(crate) async fn test_replication_server() -> Server {
         Server::connect(
-            &Address {
-                database_name: "pgdog1".into(),
-                ..Address::new_test()
-            },
-            ServerOptions::default(),
-            ConnectReason::Other,
+            &Address::new_test(),
+            ServerOptions::new_replication(),
+            ConnectReason::Resharding,
             Default::default(),
         )
         .await
         .unwrap()
     }
 
-    pub async fn test_replication_server() -> Server {
-        Server::connect(
-            &Address::new_test(),
-            ServerOptions::new_replication(),
-            ConnectReason::Replication,
-            Default::default(),
-        )
+    async fn server_with_peer() -> (Server, tokio::net::TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+        let (ours, _) = listener.accept().await.unwrap();
+
+        let mut server = Server::default();
+        server.stream = Some(Stream::plain(ours, 4096));
+
+        (server, peer.await.unwrap())
+    }
+
+    async fn wait_for_liveness(server: &mut Server, expected: Liveness) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while server.liveness() != expected {
+                tokio::task::yield_now().await;
+            }
+        })
         .await
-        .unwrap()
+        .expect("server socket did not reach expected liveness state");
+    }
+
+    #[test]
+    fn test_liveness_without_stream_is_closed() {
+        let mut server = Server::default();
+
+        assert_eq!(server.liveness(), Liveness::Closed);
+    }
+
+    #[tokio::test]
+    async fn test_liveness_tracks_the_underlying_socket() {
+        let (mut server, peer) = server_with_peer().await;
+
+        assert_eq!(server.liveness(), Liveness::Clean);
+
+        drop(peer);
+
+        wait_for_liveness(&mut server, Liveness::Closed).await;
+    }
+
+    #[tokio::test]
+    async fn test_liveness_reports_unsolicited_server_data() {
+        let (mut server, mut peer) = server_with_peer().await;
+
+        peer.write_all(b"E").await.unwrap();
+        peer.flush().await.unwrap();
+
+        wait_for_liveness(&mut server, Liveness::DataPending).await;
     }
 
     #[tokio::test]
@@ -1641,52 +1802,6 @@ pub mod test {
     }
 
     #[tokio::test]
-    async fn test_fetch_all_params() {
-        use crate::net::bind::Parameter;
-        let mut server = test_server().await;
-
-        let rows = server
-            .fetch_all_params::<String>("SELECT $1::text", &[Parameter::new(b"hello")])
-            .await
-            .unwrap();
-        assert_eq!(rows, vec!["hello".to_string()]);
-        assert!(server.done());
-
-        // Values are bound by the server, not spliced into the query.
-        let injection = "'; DROP TABLE users; --";
-        let rows = server
-            .fetch_all_params::<String>("SELECT $1::text", &[Parameter::new(injection.as_bytes())])
-            .await
-            .unwrap();
-        assert_eq!(rows, vec![injection.to_string()]);
-        assert!(server.done());
-
-        // No rows.
-        let rows = server
-            .fetch_all_params::<String>(
-                "SELECT relname::text FROM pg_class WHERE relname = $1",
-                &[Parameter::new(b"no_such_table_fetch_all_params")],
-            )
-            .await
-            .unwrap();
-        assert!(rows.is_empty());
-        assert!(server.done());
-
-        // Errors are returned and the connection stays usable.
-        let err = server
-            .fetch_all_params::<String>("SELECT no_such_column", &[])
-            .await;
-        assert!(err.is_err());
-        assert!(server.done());
-
-        let rows = server
-            .fetch_all_params::<String>("SELECT $1::text", &[Parameter::new(b"still works")])
-            .await
-            .unwrap();
-        assert_eq!(rows, vec!["still works".to_string()]);
-    }
-
-    #[tokio::test]
     async fn test_extended_anonymous() {
         let mut server = test_server().await;
         use crate::net::bind::Parameter;
@@ -1720,7 +1835,7 @@ pub mod test {
 
             assert!(server.done());
             assert_eq!(
-                server.stats().total().idle_in_transaction_time,
+                server.stats().last_checkout().idle_in_transaction_time,
                 Duration::ZERO
             );
         }
@@ -1736,7 +1851,7 @@ pub mod test {
             let parse = Parse::named(&name, format!("SELECT $1, 'test_{}'", name));
             let (new, new_name) = PreparedStatements::global().write().insert(&parse);
             let name = new_name;
-            let parse = parse.rename(&name);
+            let parse = parse.renamed(&name);
             assert!(new);
 
             let describe = Describe::new_statement(&name);
@@ -1810,7 +1925,7 @@ pub mod test {
         let parse = Parse::named("random_name", "SELECT $1");
         let (new, name) = global.write().insert(&parse);
         assert!(new);
-        let parse = parse.rename(&name);
+        let parse = parse.renamed(&name);
         assert_eq!(parse.name(), "__pgdog_1");
 
         let mut server = test_server().await;
@@ -1953,7 +2068,7 @@ pub mod test {
             let msg = server.read().await.unwrap();
             assert_eq!(msg.code(), c);
         }
-        assert!(server.prepared_statements.is_empty());
+        assert_eq!(server.prepared_statements.len(), 0);
 
         server
             .send(
@@ -2250,20 +2365,20 @@ pub mod test {
 
     #[tokio::test]
     async fn test_manual_prepared() {
+        crate::logger();
         let mut server = test_server().await;
 
         let mut prep = PreparedStatements::new();
-        let mut parse = Parse::named("test", "SELECT 1::bigint");
-        prep.insert_anyway(&mut parse);
-        assert_eq!(parse.name(), "__pgdog_1");
+        let name = "test";
+        let query = Bytes::from("SELECT 1::bigint".to_owned());
+        let prepare = prep.insert_test(name, query.clone());
+        assert_eq!(prepare.name(), "__pgdog_1");
 
         server
             .send(
-                &vec![ProtocolMessage::from(Query::new(format!(
-                    "PREPARE {} AS {}",
-                    parse.name(),
-                    parse.query()
-                )))]
+                &vec![ProtocolMessage::Query(Query::new(
+                    "PREPARE __pgdog_1 AS SELECT 1::bigint",
+                ))]
                 .into(),
             )
             .await
@@ -2342,9 +2457,9 @@ pub mod test {
             "on"
         };
 
-        let mut params = Parameters::default();
-        params.insert("application_name", "test_sync_params");
-        params.insert("is_superuser", opposite);
+        let mut params = ParameterStore::default();
+        params.set("application_name", "test_sync_params");
+        params.set("is_superuser", opposite);
         let changed = server
             .link_client(FrontendPid::new(), &params, None)
             .await
@@ -2451,8 +2566,8 @@ pub mod test {
 
     #[tokio::test]
     async fn test_params_sync() -> Result<(), Box<dyn std::error::Error>> {
-        let mut params = Parameters::default();
-        params.insert("application_name", "test");
+        let mut params = ParameterStore::default();
+        params.set("application_name", "test");
 
         let mut server = test_server().await;
 
@@ -2468,7 +2583,7 @@ pub mod test {
 
         for i in 0..25 {
             let value = format!("apples_{}", i);
-            params.insert("application_name", value);
+            params.set("application_name", value);
 
             let changed = server
                 .link_client(FrontendPid::new(), &params, None)
@@ -2709,8 +2824,12 @@ pub mod test {
             let in_sync = server.fetch_all::<i64>("SELECT 1::bigint").await.unwrap();
             assert_eq!(in_sync[0], 1);
 
-            server.prepared_statements.set_capacity(3);
-            assert_eq!(server.prepared_statements.capacity(), 3);
+            server
+                .prepared_statements
+                .configure(PreparedStatementsConfig {
+                    limit: 3,
+                    ..Default::default()
+                });
 
             server
                 .send(
@@ -2751,6 +2870,87 @@ pub mod test {
                 assert_eq!(msg.code(), c);
             }
         }
+    }
+
+    /// What Postgres itself thinks is prepared on this connection.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct PreparedInPostgres {
+        pub(crate) name: String,
+        pub(crate) prepared_at: String,
+    }
+
+    impl From<DataRow> for PreparedInPostgres {
+        fn from(value: DataRow) -> Self {
+            Self {
+                name: value.get_text(0).unwrap_or_default(),
+                prepared_at: value.get_text(1).unwrap_or_default(),
+            }
+        }
+    }
+
+    pub(crate) async fn prepared_in_postgres(server: &mut Server) -> Vec<PreparedInPostgres> {
+        server
+            .fetch_all::<PreparedInPostgres>(
+                "SELECT name, prepare_time::text FROM pg_prepared_statements ORDER BY name",
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Run a named statement the way a client would, leaving it to the
+    /// connection to prepare it first if it isn't already.
+    pub(crate) async fn execute_prepared(
+        server: &mut Server,
+        name: &str,
+        param: &[u8],
+    ) -> Vec<i64> {
+        use crate::net::bind::Parameter;
+
+        let request = ServerRequest {
+            messages: vec![
+                Bind::new_params(name, &[Parameter::new(param)]).into(),
+                Execute::new().into(),
+                Sync::new().into(),
+            ],
+            expected: 1,
+        };
+
+        server.fetch_all::<i64>(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_prepared_statement_is_re_prepared_once_its_ttl_runs_out() {
+        use crate::backend::prepared_statements::test::prepare_expired;
+
+        let parse = Parse::named("ttl_client", "SELECT $1::bigint");
+        let (_, name) = crate::frontend::PreparedStatements::global()
+            .write()
+            .insert(&parse);
+
+        let mut server = test_server().await;
+        let statements = server.prepared_statements_mut();
+        statements.configure(PreparedStatementsConfig {
+            ttl: Some(Duration::from_secs(300)),
+            ..statements.config()
+        });
+
+        assert_eq!(execute_prepared(&mut server, &name, b"1").await, [1]);
+        let prepared = prepared_in_postgres(&mut server).await;
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].name, name);
+
+        assert_eq!(execute_prepared(&mut server, &name, b"1").await, [1]);
+        assert_eq!(prepared_in_postgres(&mut server).await, prepared);
+
+        prepare_expired(server.prepared_statements_mut(), &name);
+
+        assert_eq!(execute_prepared(&mut server, &name, b"1").await, [1]);
+        let re_prepared = prepared_in_postgres(&mut server).await;
+        assert_eq!(re_prepared.len(), 1);
+        assert_eq!(re_prepared[0].name, name);
+        assert_ne!(re_prepared, prepared);
+
+        assert!(server.done());
     }
 
     #[tokio::test]
@@ -2834,7 +3034,7 @@ pub mod test {
     #[tokio::test]
     async fn test_drain_chaos() {
         use crate::net::bind::Parameter;
-        use rand::Rng;
+        use rand::RngExt;
 
         let mut server = test_server().await;
         let mut rng = rand::rng();
@@ -2924,17 +3124,13 @@ pub mod test {
 
         server.execute("SELECT 1").await.unwrap();
         assert_eq!(
-            server.stats().total().idle_in_transaction_time,
-            Duration::ZERO,
-        );
-        assert_eq!(
             server.stats().last_checkout().idle_in_transaction_time,
             Duration::ZERO,
         );
 
         server.execute("BEGIN").await.unwrap();
         assert_eq!(
-            server.stats().total().idle_in_transaction_time,
+            server.stats().last_checkout().idle_in_transaction_time,
             Duration::ZERO,
         );
 
@@ -2943,7 +3139,7 @@ pub mod test {
 
         server.execute("SELECT 2").await.unwrap();
 
-        let idle_time = server.stats().total().idle_in_transaction_time;
+        let idle_time = server.stats().last_checkout().idle_in_transaction_time;
         assert!(
             idle_time >= Duration::from_millis(50),
             "Expected idle time >= 50ms, got {:?}",
@@ -2959,7 +3155,7 @@ pub mod test {
 
         server.execute("COMMIT").await.unwrap();
 
-        let final_idle_time = server.stats().total().idle_in_transaction_time;
+        let final_idle_time = server.stats().last_checkout().idle_in_transaction_time;
         assert!(
             final_idle_time >= Duration::from_millis(150),
             "Expected final idle time >= 150ms, got {:?}",
@@ -2973,9 +3169,25 @@ pub mod test {
 
         server.execute("SELECT 3").await.unwrap();
         assert_eq!(
-            server.stats().total().idle_in_transaction_time,
+            server.stats().last_checkout().idle_in_transaction_time,
             final_idle_time,
         );
+    }
+
+    #[tokio::test]
+    async fn test_idle_in_transaction_timeout_count() {
+        let mut server = test_server().await;
+
+        server
+            .execute("SET idle_in_transaction_session_timeout TO 50")
+            .await
+            .unwrap();
+        server.execute("BEGIN").await.unwrap();
+        server.execute("SELECT 1").await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(server.read().await.is_err());
+        assert_eq!(server.stats().last_checkout().idle_xact_timeouts, 1);
     }
 
     #[tokio::test]
@@ -3049,8 +3261,8 @@ pub mod test {
     #[tokio::test]
     async fn test_reset_clears_client_params() {
         let mut server = test_server().await;
-        let mut params = Parameters::default();
-        params.insert("application_name", "test_reset");
+        let mut params = ParameterStore::default();
+        params.set("application_name", "test_reset");
 
         // Sync params to server
         let changed = server
@@ -3501,7 +3713,7 @@ pub mod test {
     }
 
     async fn verify_server_usable(server: &mut Server) {
-        use rand::Rng;
+        use rand::RngExt;
         let expected: i32 = rand::rng().random_range(1..1_000_000);
         let result = server
             .execute(&format!("SELECT {}", expected))
@@ -3879,7 +4091,7 @@ pub mod test {
             }
         };
         assert!(matches!(err, Error::ExecutionError(_)));
-        assert!(server.force_close());
+        assert!(server.is_force_close());
         assert_eq!(server.stats().get_state(), State::ForceClose);
     }
 
@@ -3889,10 +4101,13 @@ pub mod test {
 
     /// Set a server's prepared_statements level to ExtendedAnonymous.
     fn set_extended_anonymous(server: &mut Server) {
-        use pgdog_config::PreparedStatements as PSLevel;
-        server
-            .prepared_statements_mut()
-            .set_prepared_statements_level(PSLevel::ExtendedAnonymous);
+        use pgdog_config::PreparedStatementsLevel as PSLevel;
+        let statements = server.prepared_statements_mut();
+        let config = statements.config();
+        statements.configure(PreparedStatementsConfig {
+            level: PSLevel::ExtendedAnonymous,
+            ..config
+        });
     }
 
     #[tokio::test]
@@ -4160,7 +4375,9 @@ pub mod test {
         use crate::net::bind::Parameter;
         let mut server = test_server().await;
         set_extended_anonymous(&mut server);
-        server.prepared_statements_mut().set_capacity(3);
+        let statements = server.prepared_statements_mut();
+        let config = statements.config();
+        statements.configure(PreparedStatementsConfig { limit: 3, ..config });
 
         // Send many different "named" statements.
         // Because they're all anonymized, no named statements are stored in Postgres,
@@ -4207,6 +4424,126 @@ pub mod test {
         );
     }
 
+    #[tokio::test]
+    async fn test_prepare_from_client() {
+        let mut server = test_server().await;
+
+        // The last 2 will be simulated
+        // and we won't receive a "prepared statement already exists" error.
+        for _ in 0..3 {
+            server
+                .send(
+                    &vec![ProtocolMessage::PrepareFromClient(Prepare::new(
+                        "__stmt_1",
+                        "PREPARE __pgdog_template_name AS SELECT $1",
+                    ))]
+                    .into(),
+                )
+                .await
+                .unwrap();
+
+            for c in ['C', 'Z'] {
+                let msg = server.read().await.unwrap();
+                assert_eq!(msg.code(), c);
+            }
+        }
+
+        assert!(server.prepared_statements_mut().contains("__stmt_1"));
+    }
+
+    #[tokio::test]
+    async fn test_prepared_execute() {
+        let mut server = test_server().await;
+
+        for _ in 0..3 {
+            let req = vec![
+                ProtocolMessage::EnsurePrepared(Prepare::new(
+                    "__stmt_1",
+                    "PREPARE __pgdog_template_name (int) AS SELECT $1",
+                )),
+                ProtocolMessage::Query(Query::new("EXECUTE __stmt_1 (1)")),
+            ];
+
+            server.send(&req.into()).await.unwrap();
+
+            for c in ['T', 'D', 'C', 'Z'] {
+                let msg = server.read().await.unwrap();
+                assert_eq!(msg.code(), c);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prepare_in_transaction() {
+        let mut server = test_server().await;
+
+        server.execute("BEGIN").await.unwrap();
+
+        for _ in 0..3 {
+            server
+                .send(
+                    &vec![ProtocolMessage::PrepareFromClient(Prepare::new(
+                        "__stmt_1",
+                        "PREPARE __pgdog_template_name AS SELECT $1",
+                    ))]
+                    .into(),
+                )
+                .await
+                .unwrap();
+
+            let cmd = server.read().await.unwrap();
+            assert_eq!(cmd.code(), 'C');
+            let rfq = server.read().await.unwrap();
+            assert!(rfq.in_transaction());
+        }
+
+        server.execute("ROLLBACK").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_prepare_in_transaction_error() {
+        let mut server = test_server().await;
+
+        server
+            .send(
+                &vec![ProtocolMessage::PrepareFromClient(Prepare::new(
+                    "__stmt_1",
+                    "PREPARE __pgdog_template_name AS SELECT $1",
+                ))]
+                .into(),
+            )
+            .await
+            .unwrap();
+
+        let cmd = server.read().await.unwrap();
+        assert_eq!(cmd.code(), 'C');
+        let rfq = server.read().await.unwrap();
+        assert!(!rfq.in_transaction());
+
+        server.execute("BEGIN").await.unwrap();
+
+        let _ = server.execute("SELECT asd").await;
+
+        for _ in 0..3 {
+            server
+                .send(
+                    &vec![ProtocolMessage::PrepareFromClient(Prepare::new(
+                        "__stmt_1",
+                        "PREPARE __pgdog_template_name AS SELECT $1",
+                    ))]
+                    .into(),
+                )
+                .await
+                .unwrap();
+
+            let err = ErrorResponse::try_from(server.read().await.unwrap()).unwrap();
+            assert_eq!(err.code, "25P02");
+
+            let rfq = ReadyForQuery::try_from(server.read().await.unwrap()).unwrap();
+            assert!(rfq.is_transaction_aborted());
+        }
+    }
+
     #[test]
     fn test_effective_max_age_default_is_base() {
         let server = Server::default();
@@ -4217,7 +4554,7 @@ pub mod test {
     #[test]
     fn test_effective_max_age_uses_stored_value() {
         let mut server = Server::default();
-        server.set_max_age(Duration::from_millis(1500));
+        server.max_age = Some(Duration::from_millis(1500));
         let base = Duration::from_secs(60);
         // Stored value wins regardless of the supplied base.
         assert_eq!(Duration::from_millis(1500), server.effective_max_age(base));

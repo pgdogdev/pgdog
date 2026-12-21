@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use once_cell::sync::Lazy;
 use tracing::{info, warn};
 
 use super::otel;
@@ -16,7 +17,7 @@ use crate::{config::config, tasks};
 const BATCH_SIZE: usize = 10;
 
 /// Run the push exporter loop. Exits only if the task is cancelled.
-pub async fn run() {
+pub(crate) async fn run() {
     let client = reqwest::Client::new();
     let otel_config = config().config.otel.clone();
     let interval = Duration::from_millis(otel_config.push_interval);
@@ -33,6 +34,10 @@ pub async fn run() {
     );
 
     let shutdown = tasks::shutdown_signal();
+
+    // We set the start time before the first push.
+    // This is necessary as, if we have a counter where the start time is after the end time, GCP rejects it.
+    Lazy::force(&otel::COUNTERS_START_TIME);
 
     loop {
         tokio::select! {
@@ -105,7 +110,7 @@ pub async fn run() {
 mod test {
     use crate::config::{self, ConfigAndUsers};
     use crate::stats::Metric;
-    use crate::stats::open_metric::{Measurement, MeasurementType};
+    use crate::stats::open_metric::{Label, Measurement, MeasurementType, MetricType};
     use crate::stats::otel;
     use crate::stats::pools::PoolMetric;
 
@@ -116,14 +121,14 @@ mod test {
         config::set(ConfigAndUsers::default()).unwrap();
 
         let metric = Metric::new(PoolMetric {
-            name: "sv_idle".into(),
+            name: "sv_idle",
             measurements: vec![Measurement {
-                labels: vec![("user".into(), "test".into())],
+                labels: vec![Label::new("user", "test")],
                 measurement: MeasurementType::Integer(7),
             }],
-            help: "Idle servers".into(),
+            help: "Idle servers",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         });
 
         let request = otel::build_request(&[&metric], &otel::now_nanos());

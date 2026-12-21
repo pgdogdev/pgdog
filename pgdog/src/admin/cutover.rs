@@ -1,11 +1,11 @@
-use crate::api::async_task::AsyncTaskId;
 use crate::api::replication::ReplicationTask;
+use crate::api::task::TaskId;
 use crate::backend::replication::logical::Error as ReplicationError;
 
 use super::prelude::*;
 
-pub struct Cutover {
-    task_id: Option<AsyncTaskId>,
+pub(crate) struct Cutover {
+    task_id: Option<TaskId>,
 }
 
 #[async_trait]
@@ -39,8 +39,8 @@ impl Command for Cutover {
         dr.add("OK");
 
         Ok(vec![
-            RowDescription::new(&[Field::text("cutover")]).message()?,
-            dr.message()?,
+            RowDescription::new(&[Field::text("cutover")]).message(),
+            dr.message(),
         ])
     }
 }

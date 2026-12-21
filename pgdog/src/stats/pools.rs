@@ -1,111 +1,145 @@
 use crate::backend::{self, databases::databases};
 use crate::util::millis;
 
-use super::{Measurement, Metric, OpenMetric};
+use super::{Label, Measurement, Metric, MetricType, MetricUnit, OpenMetric};
 
-pub struct PoolMetric {
-    pub name: String,
-    pub measurements: Vec<Measurement>,
-    pub help: String,
-    pub unit: Option<String>,
-    pub metric_type: Option<String>,
+pub(crate) struct PoolMetric {
+    pub(crate) name: &'static str,
+    pub(crate) measurements: Vec<Measurement>,
+    pub(crate) help: &'static str,
+    pub(crate) unit: Option<MetricUnit>,
+    pub(crate) metric_type: MetricType,
 }
 
 impl OpenMetric for PoolMetric {
-    fn help(&self) -> Option<String> {
-        Some(self.help.clone())
+    fn help(&self) -> Option<&'static str> {
+        Some(self.help)
     }
 
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &'static str {
+        self.name
     }
 
-    fn measurements(&self) -> Vec<Measurement> {
-        self.measurements.clone()
+    fn measurements(&self) -> &[Measurement] {
+        &self.measurements
     }
 
-    fn unit(&self) -> Option<String> {
-        self.unit.clone()
+    fn unit(&self) -> Option<MetricUnit> {
+        self.unit
     }
 
-    fn metric_type(&self) -> String {
-        if let Some(ref metric_type) = self.metric_type {
-            metric_type.clone()
-        } else {
-            "gauge".into()
-        }
+    fn metric_type(&self) -> MetricType {
+        self.metric_type
     }
 }
 
-pub struct Pools {
+pub(crate) struct Pools {
     metrics: Vec<Metric>,
 }
 
 impl Pools {
-    pub fn load() -> Pools {
-        let mut metrics = vec![];
-        let mut max_connections = vec![];
-        let mut cl_waiting = vec![];
-        let mut sv_active = vec![];
-        let mut sv_idle = vec![];
-        let mut sv_locked = vec![];
-        let mut maxwait = vec![];
-        let mut errors = vec![];
-        let mut out_of_sync = vec![];
-        let mut total_xact_count = vec![];
-        let mut total_xact_2pc_count = vec![];
-        let mut avg_xact_count = vec![];
-        let mut avg_xact_2pc_count = vec![];
-        let mut total_query_count = vec![];
-        let mut avg_query_count = vec![];
-        let mut total_sent = vec![];
-        let mut avg_sent = vec![];
-        let mut total_received = vec![];
-        let mut avg_received = vec![];
-        let mut total_xact_time = vec![];
-        let mut avg_xact_time = vec![];
-        let mut total_idle_xact_time = vec![];
-        let mut avg_idle_xact_time = vec![];
-        let mut total_query_time = vec![];
-        let mut avg_query_time = vec![];
-        let mut total_close = vec![];
-        let mut avg_close = vec![];
-        let mut total_server_errors = vec![];
-        let mut avg_server_errors = vec![];
-        let mut total_cleaned = vec![];
-        let mut avg_cleaned = vec![];
-        let mut total_rollbacks = vec![];
-        let mut avg_rollbacks = vec![];
-        let mut total_connect_time = vec![];
-        let mut avg_connect_time = vec![];
-        let mut total_connect_count = vec![];
-        let mut avg_connect_count = vec![];
-        let mut total_reads = vec![];
-        let mut avg_reads = vec![];
-        let mut total_writes = vec![];
-        let mut avg_writes = vec![];
-        let mut total_sv_xact_idle = vec![];
-        let mut total_auth_attempts = vec![];
-        let mut avg_auth_attempts = vec![];
+    pub(crate) fn load() -> Pools {
+        let databases = databases();
+        let pool_count = databases
+            .all()
+            .values()
+            .flat_map(|cluster| cluster.shards().iter())
+            .map(|shard| shard.pool_iter().count())
+            .sum::<usize>();
+
+        let mut metrics = Vec::with_capacity(69); // How many metrics we record in total.
+
+        let mut max_connections = Vec::with_capacity(pool_count);
+        let mut min_connections = Vec::with_capacity(pool_count);
+        let mut cl_waiting = Vec::with_capacity(pool_count);
+        let mut sv_active = Vec::with_capacity(pool_count);
+        let mut sv_idle = Vec::with_capacity(pool_count);
+        let mut sv_locked = Vec::with_capacity(pool_count);
+        let mut maxwait = Vec::with_capacity(pool_count);
+        let mut errors = Vec::with_capacity(pool_count);
+        let mut out_of_sync = Vec::with_capacity(pool_count);
+        let mut banned = Vec::with_capacity(pool_count);
+        let mut total_xact_count = Vec::with_capacity(pool_count);
+        let mut total_xact_2pc_count = Vec::with_capacity(pool_count);
+        let mut avg_xact_count = Vec::with_capacity(pool_count);
+        let mut avg_xact_2pc_count = Vec::with_capacity(pool_count);
+        let mut total_query_count = Vec::with_capacity(pool_count);
+        let mut avg_query_count = Vec::with_capacity(pool_count);
+        let mut total_sent = Vec::with_capacity(pool_count);
+        let mut avg_sent = Vec::with_capacity(pool_count);
+        let mut total_received = Vec::with_capacity(pool_count);
+        let mut avg_received = Vec::with_capacity(pool_count);
+        let mut total_xact_time = Vec::with_capacity(pool_count);
+        let mut avg_xact_time = Vec::with_capacity(pool_count);
+        let mut total_idle_xact_time = Vec::with_capacity(pool_count);
+        let mut avg_idle_xact_time = Vec::with_capacity(pool_count);
+        let mut total_query_time = Vec::with_capacity(pool_count);
+        let mut avg_query_time = Vec::with_capacity(pool_count);
+        let mut total_wait_time = Vec::with_capacity(pool_count);
+        let mut avg_wait_time = Vec::with_capacity(pool_count);
+        let mut total_close = Vec::with_capacity(pool_count);
+        let mut avg_close = Vec::with_capacity(pool_count);
+        let mut total_server_errors = Vec::with_capacity(pool_count);
+        let mut avg_server_errors = Vec::with_capacity(pool_count);
+        let mut total_cleaned = Vec::with_capacity(pool_count);
+        let mut avg_cleaned = Vec::with_capacity(pool_count);
+        let mut total_rollbacks = Vec::with_capacity(pool_count);
+        let mut avg_rollbacks = Vec::with_capacity(pool_count);
+        let mut total_idle_xact_timeouts = Vec::with_capacity(pool_count);
+        let mut avg_idle_xact_timeouts = Vec::with_capacity(pool_count);
+        let mut total_connect_time = Vec::with_capacity(pool_count);
+        let mut avg_connect_time = Vec::with_capacity(pool_count);
+        let mut total_connect_count = Vec::with_capacity(pool_count);
+        let mut avg_connect_count = Vec::with_capacity(pool_count);
+        let mut total_reads = Vec::with_capacity(pool_count);
+        let mut avg_reads = Vec::with_capacity(pool_count);
+        let mut total_writes = Vec::with_capacity(pool_count);
+        let mut avg_writes = Vec::with_capacity(pool_count);
+        let mut total_sv_xact_idle = Vec::with_capacity(pool_count);
+        let mut total_auth_attempts = Vec::with_capacity(pool_count);
+        let mut avg_auth_attempts = Vec::with_capacity(pool_count);
+        let mut total_rows_inserted = Vec::with_capacity(pool_count);
+        let mut avg_rows_inserted = Vec::with_capacity(pool_count);
+        let mut total_rows_updated = Vec::with_capacity(pool_count);
+        let mut avg_rows_updated = Vec::with_capacity(pool_count);
+        let mut total_rows_deleted = Vec::with_capacity(pool_count);
+        let mut avg_rows_deleted = Vec::with_capacity(pool_count);
+        let mut total_rows_copied = Vec::with_capacity(pool_count);
+        let mut avg_rows_copied = Vec::with_capacity(pool_count);
+        let mut total_tables_created = Vec::with_capacity(pool_count);
+        let mut avg_tables_created = Vec::with_capacity(pool_count);
+        let mut total_tables_dropped = Vec::with_capacity(pool_count);
+        let mut avg_tables_dropped = Vec::with_capacity(pool_count);
+        let mut total_ddl_commands = Vec::with_capacity(pool_count);
+        let mut avg_ddl_commands = Vec::with_capacity(pool_count);
+        let mut total_dml_commands = Vec::with_capacity(pool_count);
+        let mut avg_dml_commands = Vec::with_capacity(pool_count);
+        let mut total_checkout_timeouts = Vec::with_capacity(pool_count);
+        let mut avg_checkout_timeouts = Vec::with_capacity(pool_count);
 
         let general = &crate::config::config().config.general;
 
-        for (user, cluster) in databases().all() {
+        for (user, cluster) in databases.all() {
             for (shard_num, shard) in cluster.shards().iter().enumerate() {
-                for (role, pool) in shard.pools_with_roles() {
+                for (role, ban, pool) in shard.pools_with_roles_and_bans() {
                     let state = pool.state();
                     let labels = vec![
-                        ("user".into(), user.user.clone()),
-                        ("database".into(), user.database.clone()),
-                        ("host".into(), pool.addr().host.clone()),
-                        ("port".into(), pool.addr().port.to_string()),
-                        ("shard".into(), shard_num.to_string()),
-                        ("role".into(), role.to_string()),
+                        Label::new("user", user.user.clone()),
+                        Label::new("database", user.database.clone()),
+                        Label::new("host", pool.addr().host.clone()),
+                        Label::new("port", pool.addr().port),
+                        Label::new("shard", shard_num),
+                        Label::new("role", role),
                     ];
 
                     max_connections.push(Measurement {
                         labels: labels.clone(),
                         measurement: state.config.max.into(),
+                    });
+
+                    min_connections.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: state.config.min.into(),
                     });
 
                     cl_waiting.push(Measurement {
@@ -141,6 +175,11 @@ impl Pools {
                     out_of_sync.push(Measurement {
                         labels: labels.clone(),
                         measurement: state.out_of_sync.into(),
+                    });
+
+                    banned.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: (ban.banned() as i64).into(),
                     });
 
                     let stats = state.stats;
@@ -227,6 +266,16 @@ impl Pools {
                         measurement: millis(averages.query_time).into(),
                     });
 
+                    total_wait_time.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: millis(totals.wait_time).into(),
+                    });
+
+                    avg_wait_time.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: millis(averages.wait_time).into(),
+                    });
+
                     total_close.push(Measurement {
                         labels: labels.clone(),
                         measurement: totals.close.into(),
@@ -265,6 +314,16 @@ impl Pools {
                     avg_rollbacks.push(Measurement {
                         labels: labels.clone(),
                         measurement: averages.rollbacks.into(),
+                    });
+
+                    total_idle_xact_timeouts.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: totals.idle_xact_timeouts.into(),
+                    });
+
+                    avg_idle_xact_timeouts.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: averages.idle_xact_timeouts.into(),
                     });
 
                     total_connect_time.push(Measurement {
@@ -321,400 +380,676 @@ impl Pools {
                         labels: labels.clone(),
                         measurement: averages.auth_attempts.into(),
                     });
+
+                    total_rows_inserted.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: totals.rows_inserted.into(),
+                    });
+
+                    avg_rows_inserted.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: averages.rows_inserted.into(),
+                    });
+
+                    total_rows_updated.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: totals.rows_updated.into(),
+                    });
+
+                    avg_rows_updated.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: averages.rows_updated.into(),
+                    });
+
+                    total_rows_deleted.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: totals.rows_deleted.into(),
+                    });
+
+                    avg_rows_deleted.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: averages.rows_deleted.into(),
+                    });
+
+                    total_rows_copied.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: totals.rows_copied.into(),
+                    });
+
+                    avg_rows_copied.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: averages.rows_copied.into(),
+                    });
+
+                    total_tables_created.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: totals.tables_created.into(),
+                    });
+
+                    avg_tables_created.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: averages.tables_created.into(),
+                    });
+
+                    total_tables_dropped.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: totals.tables_dropped.into(),
+                    });
+
+                    avg_tables_dropped.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: averages.tables_dropped.into(),
+                    });
+
+                    total_ddl_commands.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: totals.ddl_commands.into(),
+                    });
+
+                    avg_ddl_commands.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: averages.ddl_commands.into(),
+                    });
+
+                    total_dml_commands.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: totals.dml_commands.into(),
+                    });
+
+                    avg_dml_commands.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: averages.dml_commands.into(),
+                    });
+
+                    total_checkout_timeouts.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: totals.checkout_timeouts.into(),
+                    });
+
+                    avg_checkout_timeouts.push(Measurement {
+                        labels: labels.clone(),
+                        measurement: averages.checkout_timeouts.into(),
+                    });
                 }
             }
         }
 
         metrics.push(Metric::new(PoolMetric {
-            name: "max_connections".into(),
+            name: "max_connections",
             measurements: max_connections,
-            help: "Maximum number of allowed server connections".into(),
+            help: "Maximum number of allowed server connections",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "prepared_statements_limit".into(),
+            name: "min_connections",
+            measurements: min_connections,
+            help: "Minimum number of server connections kept open",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "prepared_statements_limit",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: general.prepared_statements_limit.into(),
             }],
-            help: "Maximum number of prepared statements that can be cached".into(),
+            help: "Maximum number of prepared statements that can be cached",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "prepared_statements_memory_limit".into(),
+            name: "prepared_statements_memory_limit",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: general.prepared_statements_memory_limit.into(),
             }],
-            help: "Memory limit (bytes) for the prepared statements cache, 0 = unlimited".into(),
+            help: "Memory limit (bytes) for the prepared statements cache, 0 = unlimited",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "query_cache_limit".into(),
+            name: "query_cache_limit",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: general.query_cache_limit.into(),
             }],
-            help: "Maximum number of queries that can be stored in the cache".into(),
+            help: "Maximum number of queries that can be stored in the cache",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "cl_waiting".into(),
+            name: "cl_waiting",
             measurements: cl_waiting,
-            help: "Clients waiting for a connection from a pool.".into(),
+            help: "Clients waiting for a connection from a pool.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "sv_active".into(),
+            name: "sv_active",
             measurements: sv_active,
-            help: "Servers currently serving client requests.".into(),
+            help: "Servers currently serving client requests.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "sv_idle".into(),
+            name: "sv_idle",
             measurements: sv_idle,
-            help: "Servers available for clients to use.".into(),
+            help: "Servers available for clients to use.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "sv_locked".into(),
+            name: "sv_locked",
             measurements: sv_locked,
             help: "Servers pinned to a client (advisory lock or manual pin), \
-                   ineligible for transaction pooling."
-                .into(),
+                   ineligible for transaction pooling.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "maxwait".into(),
+            name: "maxwait",
             measurements: maxwait,
-            help: "How long clients have been waiting for a connection.".into(),
-            unit: Some("seconds".into()),
-            metric_type: None,
+            help: "How long clients have been waiting for a connection.",
+            unit: Some(MetricUnit::Seconds),
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "errors".into(),
+            name: "errors",
             measurements: errors,
-            help: "Errors connections in the pool have experienced.".into(),
+            help: "Errors connections in the pool have experienced.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "out_of_sync".into(),
+            name: "out_of_sync",
             measurements: out_of_sync,
-            help: "Connections that have been returned to the pool in a broken state.".into(),
+            help: "Connections that have been returned to the pool in a broken state.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_xact_count".into(),
+            name: "banned",
+            measurements: banned,
+            help: "Whether the pool is currently banned from serving traffic (1 = banned, 0 = available).",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_xact_count",
             measurements: total_xact_count,
-            help: "Total number of executed transactions.".into(),
+            help: "Total number of executed transactions.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_xact_2pc_count".into(),
+            name: "total_xact_2pc_count",
             measurements: total_xact_2pc_count,
-            help: "Total number of executed two-phase commit transactions.".into(),
+            help: "Total number of executed two-phase commit transactions.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_xact_count".into(),
+            name: "avg_xact_count",
             measurements: avg_xact_count,
-            help: "Average number of executed transactions per statistics period.".into(),
+            help: "Average number of executed transactions per statistics period.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_xact_2pc_count".into(),
+            name: "avg_xact_2pc_count",
             measurements: avg_xact_2pc_count,
-            help: "Average number of executed two-phase commit transactions per statistics period."
-                .into(),
+            help: "Average number of executed two-phase commit transactions per statistics period.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_query_count".into(),
+            name: "total_query_count",
             measurements: total_query_count,
-            help: "Total number of executed queries.".into(),
+            help: "Total number of executed queries.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_query_count".into(),
+            name: "avg_query_count",
             measurements: avg_query_count,
-            help: "Average number of executed queries per statistics period.".into(),
+            help: "Average number of executed queries per statistics period.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_received".into(),
+            name: "total_received",
             measurements: total_received,
-            help: "Total number of bytes received.".into(),
+            help: "Total number of bytes received.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_received".into(),
+            name: "avg_received",
             measurements: avg_received,
-            help: "Average number of bytes received.".into(),
+            help: "Average number of bytes received.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_sent".into(),
+            name: "total_sent",
             measurements: total_sent,
-            help: "Total number of bytes sent.".into(),
+            help: "Total number of bytes sent.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_sent".into(),
+            name: "avg_sent",
             measurements: avg_sent,
-            help: "Average number of bytes sent.".into(),
+            help: "Average number of bytes sent.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_xact_time".into(),
+            name: "total_xact_time",
             measurements: total_xact_time,
-            help: "Total time spent executing transactions.".into(),
+            help: "Total time spent executing transactions.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_xact_time".into(),
+            name: "avg_xact_time",
             measurements: avg_xact_time,
-            help: "Average time spent executing transactions.".into(),
+            help: "Average time spent executing transactions.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_idle_xact_time".into(),
+            name: "total_idle_xact_time",
             measurements: total_idle_xact_time,
-            help: "Total time spent idling inside transactions.".into(),
+            help: "Total time spent idling inside transactions.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_idle_xact_time".into(),
+            name: "avg_idle_xact_time",
             measurements: avg_idle_xact_time,
-            help: "Average time spent idling inside transactions.".into(),
+            help: "Average time spent idling inside transactions.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_query_time".into(),
+            name: "total_query_time",
             measurements: total_query_time,
-            help: "Total time spent executing queries.".into(),
+            help: "Total time spent executing queries.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_query_time".into(),
+            name: "avg_query_time",
             measurements: avg_query_time,
-            help: "Average time spent executing queries.".into(),
+            help: "Average time spent executing queries.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_prepared_evictions".into(),
+            name: "total_wait_time",
+            measurements: total_wait_time,
+            help: "Total time spent waiting for connection.",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_wait_time",
+            measurements: avg_wait_time,
+            help: "Average time spent waiting for connection.",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_prepared_evictions",
             measurements: total_close,
-            help: "Total number of prepared statements closed because of cache evictions.".into(),
+            help: "Total number of prepared statements closed because of cache evictions.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_prepared_evictions".into(),
+            name: "avg_prepared_evictions",
             measurements: avg_close,
-            help: "Average number of prepared statements closed because of cache evictions.".into(),
+            help: "Average number of prepared statements closed because of cache evictions.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_server_errors".into(),
+            name: "total_server_errors",
             measurements: total_server_errors,
-            help: "Total number of errors returned by server connections.".into(),
+            help: "Total number of errors returned by server connections.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_server_errors".into(),
+            name: "avg_server_errors",
             measurements: avg_server_errors,
-            help: "Average number of errors returned by server connections.".into(),
+            help: "Average number of errors returned by server connections.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_cleaned".into(),
+            name: "total_cleaned",
             measurements: total_cleaned,
-            help: "Total number of times server connections were cleaned from client parameters."
-                .into(),
+            help: "Total number of times server connections were cleaned from client parameters.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_cleaned".into(),
+            name: "avg_cleaned",
             measurements: avg_cleaned,
-            help: "Average number of times server connections were cleaned from client parameters."
-                .into(),
+            help: "Average number of times server connections were cleaned from client parameters.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_rollbacks".into(),
+            name: "total_rollbacks",
             measurements: total_rollbacks,
             help:
-                "Total number of abandoned transactions that had to be rolled back automatically."
-                    .into(),
+                "Total number of abandoned transactions that had to be rolled back automatically.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_rollbacks".into(),
+            name: "avg_rollbacks",
             measurements: avg_rollbacks,
             help:
-                "Average number of abandoned transactions that had to be rolled back automatically."
-                    .into(),
+                "Average number of abandoned transactions that had to be rolled back automatically.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_connect_time".into(),
+            name: "total_idle_xact_timeouts",
+            measurements: total_idle_xact_timeouts,
+            help: "Total number of server connections terminated by Postgres with idle-in-transaction session timeout (25P03).",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_idle_xact_timeouts",
+            measurements: avg_idle_xact_timeouts,
+            help: "Average number of server connections terminated by Postgres with idle-in-transaction session timeout (25P03).",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_connect_time",
             measurements: total_connect_time,
-            help: "Total time spent connecting to servers.".into(),
+            help: "Total time spent connecting to servers.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_connect_time".into(),
+            name: "avg_connect_time",
             measurements: avg_connect_time,
-            help: "Average time spent connecting to servers.".into(),
+            help: "Average time spent connecting to servers.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_connect_count".into(),
+            name: "total_connect_count",
             measurements: total_connect_count,
-            help: "Total number of connections established to servers.".into(),
+            help: "Total number of connections established to servers.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_connect_count".into(),
+            name: "avg_connect_count",
             measurements: avg_connect_count,
-            help: "Average number of connections established to servers.".into(),
+            help: "Average number of connections established to servers.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_reads".into(),
+            name: "total_reads",
             measurements: total_reads,
-            help: "Total number of read transactions.".into(),
+            help: "Total number of read transactions.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_reads".into(),
+            name: "avg_reads",
             measurements: avg_reads,
-            help: "Average number of read transactions per statistics period.".into(),
+            help: "Average number of read transactions per statistics period.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_writes".into(),
+            name: "total_writes",
             measurements: total_writes,
-            help: "Total number of write transactions.".into(),
+            help: "Total number of write transactions.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_writes".into(),
+            name: "avg_writes",
             measurements: avg_writes,
-            help: "Average number of write transactions per statistics period.".into(),
+            help: "Average number of write transactions per statistics period.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "sv_idle_xact".into(),
+            name: "sv_idle_xact",
             measurements: total_sv_xact_idle,
-            help: "Servers currently idle in transaction.".into(),
+            help: "Servers currently idle in transaction.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "total_auth_attempts".into(),
+            name: "total_auth_attempts",
             measurements: total_auth_attempts,
-            help: "Total number of server authentication attempts.".into(),
+            help: "Total number of server authentication attempts.",
             unit: None,
-            metric_type: Some("counter".into()),
+            metric_type: MetricType::Counter,
         }));
 
         metrics.push(Metric::new(PoolMetric {
-            name: "avg_auth_attempts".into(),
+            name: "avg_auth_attempts",
             measurements: avg_auth_attempts,
-            help: "Average number of server authentication attempts per statistics period.".into(),
+            help: "Average number of server authentication attempts per statistics period.",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_rows_inserted",
+            measurements: total_rows_inserted,
+            help: "Total rows reported affected by INSERT command tags.",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_rows_inserted",
+            measurements: avg_rows_inserted,
+            help: "Average rows inserted per statistics period.",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_rows_updated",
+            measurements: total_rows_updated,
+            help: "Total rows reported affected by UPDATE command tags.",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_rows_updated",
+            measurements: avg_rows_updated,
+            help: "Average rows updated per statistics period.",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_rows_deleted",
+            measurements: total_rows_deleted,
+            help: "Total rows reported affected by DELETE command tags.",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_rows_deleted",
+            measurements: avg_rows_deleted,
+            help: "Average rows deleted per statistics period.",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_rows_copied",
+            measurements: total_rows_copied,
+            help: "Total rows reported by COPY command tags.",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_rows_copied",
+            measurements: avg_rows_copied,
+            help: "Average rows copied per statistics period.",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_tables_created",
+            measurements: total_tables_created,
+            help: "Total tables created by successfully executed parsed statements.",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_tables_created",
+            measurements: avg_tables_created,
+            help: "Average tables created per statistics period.",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_tables_dropped",
+            measurements: total_tables_dropped,
+            help: "Total tables dropped by successfully executed parsed statements.",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_tables_dropped",
+            measurements: avg_tables_dropped,
+            help: "Average tables dropped per statistics period.",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_ddl_commands",
+            measurements: total_ddl_commands,
+            help: "Total successfully executed DDL commands identified by the query parser.",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_ddl_commands",
+            measurements: avg_ddl_commands,
+            help: "Average successfully executed DDL commands per statistics period.",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_dml_commands",
+            measurements: total_dml_commands,
+            help: "Total successfully executed DML commands identified by the query parser.",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_dml_commands",
+            measurements: avg_dml_commands,
+            help: "Average successfully executed DML commands per statistics period.",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "total_checkout_timeouts",
+            measurements: total_checkout_timeouts,
+            help: "Total number of connection pool checkout timeouts.",
+            unit: None,
+            metric_type: MetricType::Counter,
+        }));
+
+        metrics.push(Metric::new(PoolMetric {
+            name: "avg_checkout_timeouts",
+            measurements: avg_checkout_timeouts,
+            help: "Average number of connection pool checkout timeouts.",
+            unit: None,
+            metric_type: MetricType::Gauge,
         }));
 
         Pools { metrics }
     }
 
-    pub fn into_metrics(self) -> Vec<Metric> {
+    pub(crate) fn into_metrics(self) -> Vec<Metric> {
         self.metrics
     }
 }
@@ -728,19 +1063,19 @@ mod tests {
     #[test]
     fn pool_metric_defaults_to_gauge() {
         let metric = PoolMetric {
-            name: "cl_waiting".into(),
+            name: "cl_waiting",
             measurements: vec![Measurement {
                 labels: vec![],
                 measurement: 3usize.into(),
             }],
-            help: "Waiting clients per pool".into(),
+            help: "Waiting clients per pool",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         };
 
-        assert_eq!(metric.metric_type(), "gauge");
+        assert_eq!(metric.metric_type(), MetricType::Gauge);
         assert!(metric.unit().is_none());
-        assert_eq!(metric.help(), Some("Waiting clients per pool".into()));
+        assert_eq!(metric.help(), Some("Waiting clients per pool"));
     }
 
     #[test]
@@ -748,17 +1083,14 @@ mod tests {
         config::set(ConfigAndUsers::default()).unwrap();
 
         let metric = PoolMetric {
-            name: "sv_active".into(),
+            name: "sv_active",
             measurements: vec![Measurement {
-                labels: vec![
-                    ("user".into(), "alice".into()),
-                    ("database".into(), "app".into()),
-                ],
+                labels: vec![Label::new("user", "alice"), Label::new("database", "app")],
                 measurement: 5usize.into(),
             }],
-            help: "Active servers per pool".into(),
-            unit: Some("connections".into()),
-            metric_type: Some("gauge".into()),
+            help: "Active servers per pool",
+            unit: Some(MetricUnit::Connections),
+            metric_type: MetricType::Gauge,
         };
 
         let rendered = Metric::new(metric).to_string();
@@ -767,6 +1099,31 @@ mod tests {
         assert_eq!(lines[1], "# UNIT sv_active connections");
         assert_eq!(lines[2], "# HELP sv_active Active servers per pool");
         assert_eq!(lines[3], "sv_active{user=\"alice\",database=\"app\"} 5");
+    }
+
+    #[test]
+    fn banned_metric_renders_as_gauge() {
+        config::set(ConfigAndUsers::default()).unwrap();
+
+        let metric = PoolMetric {
+            name: "banned",
+            measurements: vec![Measurement {
+                labels: vec![Label::new("database", "app"), Label::new("role", "replica")],
+                measurement: (true as i64).into(),
+            }],
+            help: "Whether the pool is currently banned from serving traffic (1 = banned, 0 = available).",
+            unit: None,
+            metric_type: MetricType::Gauge,
+        };
+
+        let rendered = Metric::new(metric).to_string();
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines[0], "# TYPE banned gauge");
+        assert_eq!(
+            lines[1],
+            "# HELP banned Whether the pool is currently banned from serving traffic (1 = banned, 0 = available)."
+        );
+        assert_eq!(lines[2], "banned{database=\"app\",role=\"replica\"} 1");
     }
 }
 
@@ -788,17 +1145,17 @@ mod test {
     fn test_pools() {
         let pools = Pools {
             metrics: vec![Metric::new(PoolMetric {
-                name: "maxwait".into(),
+                name: "maxwait",
                 measurements: vec![Measurement {
                     measurement: 45.0.into(),
                     labels: vec![
-                        ("database".into(), "test_db".into()),
-                        ("user".into(), "test_user".into()),
+                        Label::new("database", "test_db"),
+                        Label::new("user", "test_user"),
                     ],
                 }],
-                help: "How long clients wait.".into(),
-                unit: Some("seconds".into()),
-                metric_type: Some("counter".into()), // Not correct, just testing display.
+                help: "How long clients wait.",
+                unit: Some(MetricUnit::Seconds),
+                metric_type: MetricType::Counter, // Not correct, just testing display.
             })],
         };
         let rendered = pools.to_string();

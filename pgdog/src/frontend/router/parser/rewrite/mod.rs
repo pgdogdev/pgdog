@@ -1,5 +1,3 @@
-mod shard_key;
-pub mod statement;
-pub use statement::{StatementRewrite, StatementRewriteContext};
-
-pub use shard_key::{Assignment, AssignmentValue};
+pub(crate) mod ee;
+pub(crate) mod statement;
+pub(crate) use statement::{StatementRewrite, StatementRewriteContext};

@@ -10,7 +10,7 @@ use crate::net::messages::*;
 use crate::util::format_time;
 
 /// Show clients command.
-pub struct ShowClients {
+pub(crate) struct ShowClients {
     filter: NamedRow,
 }
 
@@ -94,7 +94,7 @@ impl Command for ShowClients {
                 .add("connect_time", format_time(client.connected_at))
                 .add(
                     "last_request",
-                    format_time(DateTime::from(client.stats.last_request)),
+                    format_time(DateTime::from(client.stats.last_request())),
                 )
                 .add("queries", client.stats.queries)
                 .add("transactions", client.stats.transactions)
@@ -121,10 +121,10 @@ impl Command for ShowClients {
                 .add("locked", client.stats.locked)
                 .add("prepared_statements", client.stats.prepared_statements)
                 .data_row();
-            rows.push(row.message()?);
+            rows.push(row.message());
         }
 
-        let mut messages = vec![self.filter.row_description().message()?];
+        let mut messages = vec![self.filter.row_description().message()];
         messages.extend(rows);
 
         Ok(messages)

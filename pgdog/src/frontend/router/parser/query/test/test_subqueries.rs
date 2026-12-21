@@ -1,5 +1,5 @@
 use crate::frontend::router::parser::Shard;
-use crate::net::messages::Parameter;
+use crate::net::messages::bind::Parameter;
 
 use super::setup::{QueryParserTest, *};
 
@@ -72,6 +72,43 @@ fn test_subquery_with_sharding_key() {
 
     // Can't route to specific shard because we don't know the subquery result
     assert_eq!(command.route().shard(), &Shard::All);
+}
+
+/// Example query:
+///   SELECT id FROM teams
+///   WHERE id IN (SELECT team_id FROM members WHERE tenant_id = 1 AND user_id = 7)
+///      OR id IN (SELECT team_id FROM invites WHERE invitee_id = 7)
+/// tables:
+/// - teams and invites are omnisharded
+/// - members is sharded by tenant_id
+///
+/// Shard corresponding to tenant 1 has all qualifying members rows required for this query plus all rows of teams and invites (as they're omnisharded).
+/// We expect the query below to go to the shard corresponding to id = 1 only.
+///
+/// Cluster::new_test has tables that stand in for the tables of the example:
+///  - sharded_omni is omnisharded (teams in the example)
+///  - sharded_omni_sticky is omnisharded (invites in the example)
+///  - sharded is sharded by id (members in the example)
+#[test]
+fn test_or_with_both_sharded_and_omnisharded_subqueries_go_to_single_shard() {
+    let mut test = QueryParserTest::new();
+
+    let shard_corresponding_to_id_1 = test
+        .execute(vec![
+            Query::new("SELECT * FROM sharded WHERE id = 1").into(),
+        ])
+        .route()
+        .shard()
+        .clone();
+
+    let query = Query::new(
+        "SELECT * FROM sharded_omni
+         WHERE id IN (SELECT id FROM sharded WHERE id = 1)
+            OR id IN (SELECT id FROM sharded_omni_sticky)",
+    );
+    let command = test.execute(vec![query.into()]);
+
+    assert_eq!(command.route().shard(), &shard_corresponding_to_id_1);
 }
 
 #[test]

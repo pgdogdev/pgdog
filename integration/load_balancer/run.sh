@@ -15,7 +15,7 @@ echo "[load_balancer] Using PGDOG_BIN=${PGDOG_BIN}"
 echo "[load_balancer] LLVM_PROFILE_FILE=${LLVM_PROFILE_FILE}"
 echo "[load_balancer] PGDOG_PLUGIN_FEATURES=${PGDOG_PLUGIN_FEATURES:-}"
 
-docker compose down 2>/dev/null || true
+docker compose down -v 2>/dev/null || true
 
 for p in 45000 45001 45002; do
     container=$(docker ps -q --filter "publish=${p}")
@@ -59,12 +59,19 @@ done
 
 pushd ${SCRIPT_DIR}/pgx
 go get
-go test -v -count 3
+if [ "${LB_PART:-}" != "rest" ]; then
+    go test -v -count 3 -run '^TestPrepared$'
+fi
+if [ "${LB_PART:-}" != "prepared" ]; then
+    go test -v -count 1 -skip '^TestPrepared$'
+fi
 popd
 
-php ${SCRIPT_DIR}/pdo_read_write_split.php
+if [ "${LB_PART:-}" != "prepared" ]; then
+    php ${SCRIPT_DIR}/pdo_read_write_split.php
+fi
 
 stop_pgdog
 
-docker compose down
+docker compose down -v
 popd

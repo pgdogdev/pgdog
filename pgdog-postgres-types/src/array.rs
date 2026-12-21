@@ -1,13 +1,40 @@
+use std::cmp::Ordering;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use super::{Error, Format};
 use crate::{DataType, Datum};
 
-#[derive(Debug, Clone, PartialOrd, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Array {
     elements: Vec<Datum>,
     pub(crate) element_oid: i32,
     dim: Dimension,
+}
+
+impl PartialOrd for Array {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        for (left, right) in self.elements.iter().zip(&other.elements) {
+            // PostgreSQL orders NULL array elements after all non-NULL elements.
+            let ordering = match (left, right) {
+                (Datum::Null, Datum::Null) => Ordering::Equal,
+                (Datum::Null, _) => Ordering::Greater,
+                (_, Datum::Null) => Ordering::Less,
+                _ => left.partial_cmp(right)?,
+            };
+            if ordering != Ordering::Equal {
+                return Some(ordering);
+            }
+        }
+
+        Some(
+            self.elements
+                .len()
+                .cmp(&other.elements.len())
+                .then_with(|| self.element_oid.cmp(&other.element_oid))
+                .then_with(|| self.dim.cmp(&other.dim)),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Hash, Ord, PartialOrd, PartialEq, Eq)]
@@ -26,6 +53,29 @@ impl Default for Dimension {
 }
 
 impl Array {
+    /// Create an `Array` with pre-existing elements, primarily used for purposes of
+    /// getting the binary encoding of a list of `DataRow`s
+    pub fn new(elements: Vec<Datum>, element_oid: i32) -> Self {
+        let size = elements.len() as i32;
+
+        Self {
+            elements,
+            element_oid,
+            dim: Dimension {
+                size,
+                lower_bound: 1,
+            },
+        }
+    }
+
+    pub fn elements(&self) -> &Vec<Datum> {
+        &self.elements
+    }
+
+    pub fn into_elements(self) -> Vec<Datum> {
+        self.elements
+    }
+
     /// Decode an array with a known element type OID.
     ///
     /// For binary format, the element OID is also present in the wire header
@@ -57,16 +107,17 @@ impl Array {
         let mut result = String::new();
         if self.dim.lower_bound != 1 {
             use std::fmt::Write;
+            #[allow(clippy::unnecessary_lazy_evaluations)]
             let ub = if self.dim.size == 0 {
                 self.dim
                     .lower_bound
                     .checked_sub(1)
-                    .ok_or(Error::UnexpectedPayload)?
+                    .ok_or_else(|| Error::UnexpectedPayload)?
             } else {
                 self.dim
                     .lower_bound
                     .checked_add(self.dim.size - 1)
-                    .ok_or(Error::UnexpectedPayload)?
+                    .ok_or_else(|| Error::UnexpectedPayload)?
             };
             write!(result, "[{}:{}]=", self.dim.lower_bound, ub).unwrap();
         }
@@ -98,6 +149,88 @@ impl Array {
         }
         result.push('}');
         Ok(Bytes::from(result))
+    }
+
+    /// Builds a 1D array in binary format
+    ///
+    /// INVARIANT: the elements are values that Postgres returned in binary for the type `element_oid`, e.g., the rows of subqueries, which we pass on to the shards as `unnest(..)` arrays.
+    /// We don't reuse `Array::encode` here, since `Array::encode` takes decoded elements, thus, we would have to decode those values first.
+    pub fn binary_from_encoded_elements<'a>(
+        element_oid: i32,
+        elements: impl ExactSizeIterator<Item = Option<&'a [u8]>> + Clone,
+    ) -> Bytes {
+        let element_count = elements.len();
+        let dimensions = if element_count > 0 { 1 } else { 0 };
+
+        let mut has_nulls = false;
+        let mut elements_len = 0;
+        for element in elements.clone() {
+            match element {
+                Some(element) => elements_len += element.len(),
+                None => has_nulls = true,
+            }
+        }
+
+        let mut buf = BytesMut::with_capacity(12 + 8 + element_count * 4 + elements_len);
+
+        buf.put_i32(dimensions);
+        buf.put_i32(i32::from(has_nulls));
+        buf.put_i32(element_oid);
+
+        if dimensions > 0 {
+            buf.put_i32(element_count as i32);
+            // Index of the first element.
+            buf.put_i32(1);
+        }
+
+        for element in elements {
+            match element {
+                Some(element) => {
+                    buf.put_i32(element.len() as i32);
+                    buf.extend_from_slice(element);
+                }
+                None => buf.put_i32(-1),
+            }
+        }
+
+        buf.freeze()
+    }
+
+    /// Splits `array` (array in binary format) into the values of the elements of `array`.
+    /// E.g., for bigint[] {1,NULL,3}, we return [8 bytes of 1], [None], and [8 bytes of 3]
+    /// Returns None for arrays with more than one dimension (e.g., {{1,2},{3,4}}) or that don't start at index 1 (e.g., '[0:1]={1,2}')
+    pub fn binary_elements(array: &[u8]) -> Option<Vec<Option<&[u8]>>> {
+        let read_i32 = |pos: usize| -> Option<i32> {
+            Some(i32::from_be_bytes(
+                array.get(pos..pos + 4)?.try_into().ok()?,
+            ))
+        };
+
+        let dimensions = read_i32(0)?;
+        let mut pos = 12;
+        let element_count = match dimensions {
+            0 => 0,
+            1 if read_i32(16)? == 1 => {
+                pos += 8;
+                usize::try_from(read_i32(12)?).ok()?
+            }
+            _ => return None,
+        };
+
+        let mut elements = Vec::with_capacity(element_count);
+        for _ in 0..element_count {
+            let len = read_i32(pos)?;
+            pos += 4;
+            if len < 0 {
+                elements.push(None);
+            } else {
+                let end = pos + len as usize;
+                elements.push(Some(array.get(pos..end)?));
+                pos = end;
+            }
+        }
+
+        Some(elements)
     }
 
     fn encode_binary(&self) -> Result<Bytes, Error> {
@@ -168,10 +301,11 @@ fn decode_text(input: &str, element_oid: i32) -> Result<Array, Error> {
         let ub = ub_str
             .parse::<i32>()
             .map_err(|_| Error::UnexpectedPayload)?;
+        #[allow(clippy::unnecessary_lazy_evaluations)]
         let expected = ub
             .checked_sub(lb)
             .and_then(|d| d.checked_add(1))
-            .ok_or(Error::UnexpectedPayload)?;
+            .ok_or_else(|| Error::UnexpectedPayload)?;
         (lb, Some(expected))
     } else {
         (1, None)
@@ -350,9 +484,10 @@ fn decode_binary(bytes: &[u8], expected_element_oid: i32) -> Result<Array, Error
         }
         let lower_bound = bytes.get_i32();
         if size > 0 {
+            #[allow(clippy::unnecessary_lazy_evaluations)]
             lower_bound
                 .checked_add(size - 1)
-                .ok_or(Error::UnexpectedPayload)?;
+                .ok_or_else(|| Error::UnexpectedPayload)?;
         }
         Dimension { size, lower_bound }
     };
@@ -391,8 +526,82 @@ fn decode_binary(bytes: &[u8], expected_element_oid: i32) -> Result<Array, Error
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_binary_elements() {
+        let one = 1i64.to_be_bytes();
+        let three = 3i64.to_be_bytes();
+        let elements = [Some(one.as_slice()), None, Some(three.as_slice())];
+
+        // Splitting {1,NULL,3} returns the elements
+        let array = Array::binary_from_encoded_elements(20, elements.into_iter());
+        assert_eq!(Array::binary_elements(&array), Some(elements.to_vec()));
+
+        // {}, no elements
+        let empty = Array::binary_from_encoded_elements(20, std::iter::empty());
+        assert_eq!(Array::binary_elements(&empty), Some(vec![]));
+
+        // Arrays rejected; can't rebuild from just the elements
+        assert_eq!(
+            Array::binary_elements(&binary_header(&[(2, 1), (1, 1)])),
+            None
+        );
+
+        assert_eq!(Array::binary_elements(&binary_header(&[(2, 0)])), None); // '[0:1]={1,3}'
+    }
+
+    /// Returns the header of a bigint[] in binary format (without the elements) for `dimensions`, which is given to us as (length, first index)
+    /// E.g., for [(2, 1), (1, 1)], we return the header of a 2 by 1 array such as {{1},{3}}.
+    fn binary_header(dimensions: &[(i32, i32)]) -> Vec<u8> {
+        let mut header = [dimensions.len() as i32, 0, 20].to_vec();
+        for (length, first_index) in dimensions {
+            header.extend([*length, *first_index]);
+        }
+        header
+            .iter()
+            .flat_map(|value| value.to_be_bytes())
+            .collect()
+    }
+
     use super::*;
     use crate::ToDataRowColumn;
+
+    #[test]
+    fn test_array_null_element_ordering() {
+        let ordered = [
+            "{}",
+            "{1}",
+            "{1,2}",
+            "{1,NULL}",
+            "{2}",
+            "{NULL}",
+            "[0:1]={NULL,1}",
+            "{NULL,1}",
+            "{NULL,2}",
+            "{NULL,NULL}",
+        ];
+        for format in [Format::Text, Format::Binary] {
+            let arrays: Vec<_> = ordered
+                .iter()
+                .map(|text| {
+                    let array = Array::decode_typed(text.as_bytes(), Format::Text, 23)
+                        .expect("valid integer array");
+                    let encoded = array.encode(format).expect("array encoding");
+                    Array::decode_typed(&encoded, format, 23).expect("array decoding")
+                })
+                .collect();
+            for (left_index, left) in arrays.iter().enumerate() {
+                for (right_index, right) in arrays.iter().enumerate() {
+                    assert_eq!(
+                        left.partial_cmp(right),
+                        Some(left_index.cmp(&right_index)),
+                        "{} vs {} ({format:?})",
+                        ordered[left_index],
+                        ordered[right_index]
+                    );
+                }
+            }
+        }
+    }
 
     // ── Text decode ──────────────────────────────────────────────────
 

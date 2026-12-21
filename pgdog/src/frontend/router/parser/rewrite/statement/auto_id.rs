@@ -1,18 +1,15 @@
-//! Auto-inject pgdog.unique_id() for missing BIGINT primary keys in INSERT statements.
+//! Auto-inject generated IDs for missing BIGINT primary keys in INSERT statements.
 
 use indexmap::IndexSet;
-#[cfg(feature = "new_parser")]
 use itertools::*;
-#[cfg(not(feature = "new_parser"))]
-use pg_query::protobuf::{FuncCall, ResTarget, String as PgString};
-#[cfg(not(feature = "new_parser"))]
-use pg_query::{Node as PgNode, NodeEnum};
-#[cfg(feature = "new_parser")]
-use pg_raw_parse::{Node, NodeMut, make, nodes};
+use pg_raw_parse::{ConstValue, Node, NodeMut, make, nodes};
 use pgdog_config::RewriteMode;
 
-use super::{Error, RewritePlan, StatementRewrite};
-use crate::frontend::router::parser::{StatementParser, Table};
+use super::{Error, StatementRewrite};
+use crate::frontend::router::parser::{
+    StatementParser, Table,
+    rewrite::statement::{RewritePlan, insert::Subquery},
+};
 
 impl StatementRewrite<'_> {
     /// Handle BIGINT primary key columns in INSERT statements based on config.
@@ -22,10 +19,12 @@ impl StatementRewrite<'_> {
     /// - `error`: Return an error if a BIGINT primary key is missing
     /// - `rewrite`: Auto-inject pgdog.unique_id() for missing columns,
     ///   or replace DEFAULT values with pgdog.unique_id()
+    /// - `rewrite_omni`: Rewrite only omnisharded tables using pgdog.unique_id()
+    /// - `rewrite_omni_global`: Rewrite only omnisharded tables using
+    ///   pgdog.nextval('schema.table_column_seq')
     ///
-    /// This runs before unique_id replacement so injected function calls
-    /// will be processed by the unique_id rewriter.
-    #[cfg(feature = "new_parser")]
+    /// This runs before function replacement so injected calls will be
+    /// processed by the unique_id and nextval rewriters.
     pub(super) fn inject_auto_id<'a>(
         &mut self,
         mut node: nodes::InsertStmtMut<'a, '_>,
@@ -47,36 +46,45 @@ impl StatementRewrite<'_> {
         // Get the columns specified in the INSERT (preserving order)
         let insert_columns: IndexSet<&str> = self.get_insert_column_names_ordered(&node);
 
-        // Find BIGINT primary key columns
-        let bigint_pk_columns: Vec<&str> = relation
+        let omni_global = mode == RewriteMode::RewriteOmniGlobal && !is_sharded;
+        let pk_columns: Vec<&str> = relation
             .columns()
             .values()
-            .filter(|col| col.is_primary_key && is_bigint_type(&col.data_type))
+            .filter(|col| col.is_primary_key && eligible_pk_type(&col.data_type, omni_global))
             .map(|col| col.column_name.as_str())
             .collect();
 
-        if bigint_pk_columns.is_empty() {
+        if pk_columns.is_empty() {
             return Ok(());
         }
 
         // Find positions of present PK columns (for DEFAULT replacement)
         let (present_pk_positions, missing_columns): (Vec<_>, Vec<_>) =
-            bigint_pk_columns.into_iter().partition_map(|pk_col| {
+            pk_columns.into_iter().partition_map(|pk_col| {
                 insert_columns
                     .get_index_of(&pk_col)
-                    .map(Either::Left)
+                    .map(|pos| Either::Left((pos, pk_col)))
                     .unwrap_or(Either::Right(pk_col))
             });
 
-        let rewrite =
-            mode == RewriteMode::Rewrite || mode == RewriteMode::RewriteOmni && !is_sharded;
+        let rewrite = mode == RewriteMode::Rewrite
+            || matches!(
+                mode,
+                RewriteMode::RewriteOmni | RewriteMode::RewriteOmniGlobal
+            ) && !is_sharded;
 
-        // Replace DEFAULT values with unique_id() for present columns (only in rewrite mode)
+        let sequence_prefix =
+            omni_global.then(|| format!("{}.{}", relation.schema(), relation.name));
+
+        // Replace DEFAULT values for present columns (only in rewrite mode).
         if rewrite {
-            let replaced =
-                self.replace_set_to_default_at_positions(&mut node, mem, &present_pk_positions);
+            let replaced = self.replace_set_to_default_at_positions(
+                &mut node,
+                mem,
+                &present_pk_positions,
+                sequence_prefix.as_deref(),
+            );
             if replaced > 0 {
-                plan.auto_id_injected += replaced as u16;
                 self.rewritten = true;
             }
         }
@@ -90,137 +98,48 @@ impl StatementRewrite<'_> {
         }
 
         if rewrite {
-            for column in missing_columns {
-                self.inject_column_with_unique_id(&mut node, mem, column);
-                plan.auto_id_injected += 1;
+            let insert_select_pk_cols =
+                plan.subqueries
+                    .iter_mut()
+                    .find_map(|subquery| match subquery {
+                        Subquery::InsertSelect { pk_cols_to_inject } => Some(pk_cols_to_inject),
+                        _ => None,
+                    });
+
+            if let Some(pk_cols_to_inject) = insert_select_pk_cols {
+                pk_cols_to_inject.extend(missing_columns.iter().map(|column| column.to_string()));
+            } else {
+                for column in missing_columns {
+                    // TODO: we could still fall into values_lists is empty here (if subqueries is empty). What then?
+                    // Should we error in that case here?
+                    self.inject_column_with_auto_id(
+                        &mut node,
+                        mem,
+                        column,
+                        sequence_prefix.as_deref(),
+                    );
+                }
+
+                self.rewritten = true;
             }
-            self.rewritten = true;
         }
 
         Ok(())
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            pub(super) fn inject_auto_id(
-                &mut self,
-                plan: &mut RewritePlan,
-            ) -> Result<(), Error> {
-                let mode = self.schema.rewrite.primary_key;
-
-                if mode == RewriteMode::Ignore || self.schema.shards == 1 {
-                    return Ok(());
-                }
-
-                let Some((table, is_sharded)) = self.get_insert_table() else {
-                    return Ok(());
-                };
-
-                let Some(relation) = self.db_schema.table(table, self.user, self.search_path) else {
-                    return Ok(());
-                };
-
-                // Get the columns specified in the INSERT (preserving order)
-                let insert_columns: IndexSet<&str> = self.get_insert_column_names_ordered();
-
-                // Find BIGINT primary key columns
-                let bigint_pk_columns: Vec<&str> = relation
-                    .columns()
-                    .values()
-                    .filter(|col| col.is_primary_key && is_bigint_type(&col.data_type))
-                    .map(|col| col.column_name.as_str())
-                    .collect();
-
-                if bigint_pk_columns.is_empty() {
-                    return Ok(());
-                }
-
-                // Find positions of present PK columns (for DEFAULT replacement)
-                let present_pk_positions: Vec<usize> = bigint_pk_columns
-                    .iter()
-                    .filter_map(|pk_col| insert_columns.get_index_of(pk_col))
-                    .collect();
-
-                // Find which PK columns are missing
-                let missing_columns: Vec<&str> = bigint_pk_columns
-                    .iter()
-                    .filter(|pk_col| !insert_columns.contains(*pk_col))
-                    .copied()
-                    .collect();
-
-                let rewrite =
-                    mode == RewriteMode::Rewrite || mode == RewriteMode::RewriteOmni && !is_sharded;
-
-                // Replace DEFAULT values with unique_id() for present columns (only in rewrite mode)
-                if rewrite {
-                    let replaced = self.replace_set_to_default_at_positions(&present_pk_positions);
-                    if replaced > 0 {
-                        plan.auto_id_injected += replaced as u16;
-                        self.rewritten = true;
-                    }
-                }
-
-                if missing_columns.is_empty() {
-                    return Ok(());
-                }
-
-                if mode == RewriteMode::Error {
-                    return Err(Error::MissingPrimaryKey);
-                }
-
-                if rewrite {
-                    for column in missing_columns {
-                        self.inject_column_with_unique_id(column)?;
-                        plan.auto_id_injected += 1;
-                    }
-                    self.rewritten = true;
-                }
-
-                Ok(())
-            }
-        }
-        _ => {}
-    }
-
     /// Get the table from an INSERT statement.
-    #[cfg(feature = "new_parser")]
-    fn get_insert_table<'a>(&self, insert: &'a nodes::InsertStmt) -> (Table<'a>, bool) {
+    pub(crate) fn get_insert_table<'a>(&self, insert: &'a nodes::InsertStmt) -> (Table<'a>, bool) {
         let relation = insert.relation().expect("INSERT always has table");
-        let is_sharded = StatementParser::from_insert(insert.into(), None, self.schema, None)
-            .is_sharded(self.db_schema, self.user, self.search_path);
+        let is_sharded = StatementParser::new(insert.into(), None, self.schema).is_sharded(
+            self.db_schema,
+            self.user,
+            self.search_path,
+        );
 
         (Table::from(relation), is_sharded)
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn get_insert_table(
-                &self,
-            ) -> Option<(Table<'_>, bool)> {
-                let stmt = self.stmt.stmts.first()?;
-                let pg_node = stmt.stmt.as_ref()?;
-
-                if let NodeEnum::InsertStmt(insert) = pg_node.node.as_ref()? {
-                    let relation = insert.relation.as_ref()?;
-                    let is_sharded = StatementParser::from_insert(
-                        insert,
-                        None,
-                        self.schema,
-                        None,
-                    )
-                    .is_sharded(self.db_schema, self.user, self.search_path);
-
-                    return Some((Table::from(relation), is_sharded));
-                }
-
-                None
-            }
-        }
-        _ => {}
-    }
-
     /// Get the column names specified in the INSERT statement, preserving order.
-    #[cfg(feature = "new_parser")]
     fn get_insert_column_names_ordered<'a>(
         &self,
         insert: &'a nodes::InsertStmt,
@@ -235,43 +154,13 @@ impl StatementRewrite<'_> {
             .collect()
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn get_insert_column_names_ordered(&self) -> IndexSet<&str> {
-                let Some(stmt) = self.stmt.stmts.first() else {
-                    return IndexSet::new();
-                };
-                let Some(node) = stmt.stmt.as_ref() else {
-                    return IndexSet::new();
-                };
-                let Some(NodeEnum::InsertStmt(insert)) = node.node.as_ref() else {
-                    return IndexSet::new();
-                };
-
-                insert
-                    .cols
-                    .iter()
-                    .filter_map(|col| {
-                        if let Some(NodeEnum::ResTarget(res)) = &col.node
-                            && !res.name.is_empty()
-                        {
-                            return Some(res.name.as_str());
-                        }
-                        None
-                    })
-                    .collect()
-            }
-        }
-        _ => {}
-    }
-
-    /// Replace SetToDefault nodes at the specified column positions with pgdog.unique_id().
-    #[cfg(feature = "new_parser")]
+    /// Replace SetToDefault nodes at the specified column positions with generated IDs.
     fn replace_set_to_default_at_positions<'a, 'b>(
         &mut self,
         insert: &mut nodes::InsertStmtMut<'a, 'b>,
         mem: make::MemoryToken<'a>,
-        positions: &[usize],
+        positions: &[(usize, &str)],
+        sequence_prefix: Option<&str>,
     ) -> usize {
         let NodeMut::SelectStmt(mut select_stmt) = insert.select_stmt_mut() else {
             return 0; // DEFAULT VALUES
@@ -280,9 +169,12 @@ impl StatementRewrite<'_> {
         let mut replaced = 0;
         for list in select_stmt.values_lists_mut() {
             let mut list = list.expect_node_list();
-            for pos in positions {
+            for (pos, column) in positions {
                 if matches!(list.get(*pos), Some(Node::SetToDefault(..))) {
-                    list.set(*pos, Self::unique_id_func_call(mem).uncast());
+                    list.set(
+                        *pos,
+                        Self::auto_id_func_call(mem, column, sequence_prefix).uncast(),
+                    );
                     replaced += 1;
                 }
             }
@@ -291,54 +183,13 @@ impl StatementRewrite<'_> {
         replaced
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn replace_set_to_default_at_positions(&mut self, positions: &[usize]) -> usize {
-                let Some(stmt) = self.stmt.stmts.first_mut() else {
-                    return 0;
-                };
-                let Some(node) = stmt.stmt.as_mut() else {
-                    return 0;
-                };
-                let Some(NodeEnum::InsertStmt(insert)) = node.node.as_mut() else {
-                    return 0;
-                };
-                let Some(select) = insert.select_stmt.as_mut() else {
-                    return 0;
-                };
-                let Some(NodeEnum::SelectStmt(select_stmt)) = select.node.as_mut() else {
-                    return 0;
-                };
-
-                let mut replaced = 0;
-                let unique_id_call = Self::unique_id_func_call();
-
-                for values_node in &mut select_stmt.values_lists {
-                    if let Some(NodeEnum::List(list)) = &mut values_node.node {
-                        for &pos in positions {
-                            if pos < list.items.len()
-                                && let Some(NodeEnum::SetToDefault(_)) = &list.items[pos].node
-                            {
-                                list.items[pos] = unique_id_call.clone();
-                                replaced += 1;
-                            }
-                        }
-                    }
-                }
-
-                replaced
-            }
-        }
-        _ => {}
-    }
-
-    /// Inject a column with pgdog.unique_id() as the value.
-    #[cfg(feature = "new_parser")]
-    fn inject_column_with_unique_id<'a>(
+    /// Inject a column with a generated ID as the value.
+    fn inject_column_with_auto_id<'a>(
         &mut self,
         insert: &mut nodes::InsertStmtMut<'a, '_>,
         mem: make::MemoryToken<'a>,
         column_name: &str,
+        sequence_prefix: Option<&str>,
     ) {
         insert.cols_mut().push(
             mem,
@@ -347,110 +198,59 @@ impl StatementRewrite<'_> {
         );
 
         let NodeMut::SelectStmt(mut select_stmt) = insert.select_stmt_mut() else {
-            panic!("Attempted to add pgdog.unique_id() to DEFAULT VALUES")
+            panic!("Attempted to add an auto ID to DEFAULT VALUES")
         };
 
         for list in select_stmt.values_lists_mut().into_iter() {
-            list.expect_node_list()
-                .push(mem, Self::unique_id_func_call(mem).uncast())
+            list.expect_node_list().push(
+                mem,
+                Self::auto_id_func_call(mem, column_name, sequence_prefix).uncast(),
+            )
         }
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn inject_column_with_unique_id(&mut self, column_name: &str) -> Result<(), Error> {
-                let Some(stmt) = self.stmt.stmts.first_mut() else {
-                    return Ok(());
-                };
-                let Some(node) = stmt.stmt.as_mut() else {
-                    return Ok(());
-                };
-                let Some(NodeEnum::InsertStmt(insert)) = node.node.as_mut() else {
-                    return Ok(());
-                };
-
-                // Add the column to the column list
-                let col_node = PgNode {
-                    node: Some(NodeEnum::ResTarget(Box::new(ResTarget {
-                        name: column_name.to_string(),
-                        ..Default::default()
-                    }))),
-                };
-                insert.cols.push(col_node);
-
-                // Add pgdog.unique_id() to each values list
-                let Some(select) = insert.select_stmt.as_mut() else {
-                    return Ok(());
-                };
-                let Some(NodeEnum::SelectStmt(select_stmt)) = select.node.as_mut() else {
-                    return Ok(());
-                };
-
-                let unique_id_call = Self::unique_id_func_call();
-
-                for values_node in &mut select_stmt.values_lists {
-                    if let Some(NodeEnum::List(list)) = &mut values_node.node {
-                        list.items.push(unique_id_call.clone());
-                    }
-                }
-
-                Ok(())
-            }
-        }
-        _ => {}
-    }
-
-    /// Create a function call node for pgdog.unique_id().
-    #[cfg(feature = "new_parser")]
-    fn unique_id_func_call(mem: make::MemoryToken<'_>) -> make::Unique<'_, &nodes::FuncCall> {
+    /// Create a pgdog.nextval() or pgdog.unique_id() call for a primary key column.
+    fn auto_id_func_call<'a>(
+        mem: make::MemoryToken<'a>,
+        column: &str,
+        sequence_prefix: Option<&str>,
+    ) -> make::Unique<'a, &'a nodes::FuncCall> {
+        let (function, args) = match sequence_prefix {
+            Some(prefix) => (
+                "nextval",
+                mem.make_list(&[mem
+                    .make_a_const(ConstValue::String(&format!("{prefix}_{column}_seq")))
+                    .uncast()]),
+            ),
+            None => ("unique_id", mem.empty()),
+        };
         mem.make_func_call(
             mem.make_list(&[
                 mem.make_string(Some("pgdog")).uncast(),
-                mem.make_string(Some("unique_id")).uncast(),
+                mem.make_string(Some(function)).uncast(),
             ]),
-            mem.empty(),
+            args,
             Default::default(),
         )
     }
+}
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn unique_id_func_call() -> PgNode {
-                PgNode {
-                    node: Some(NodeEnum::FuncCall(Box::new(FuncCall {
-                        funcname: vec![
-                            PgNode {
-                                node: Some(NodeEnum::String(PgString {
-                                    sval: "pgdog".to_string(),
-                                })),
-                            },
-                            PgNode {
-                                node: Some(NodeEnum::String(PgString {
-                                    sval: "unique_id".to_string(),
-                                })),
-                            },
-                        ],
-                        args: vec![],
-                        func_variadic: false,
-                        ..Default::default()
-                    }))),
-                }
-            }
-        }
-        _ => {}
+fn eligible_pk_type(data_type: &str, omni_global: bool) -> bool {
+    match data_type {
+        "bigint" | "int8" | "bigserial" | "serial8" => true,
+        "integer" | "int" | "int4" | "serial" | "serial4" => omni_global,
+        _ => false,
     }
 }
 
-/// Check if a data type is a BIGINT variant.
-fn is_bigint_type(data_type: &str) -> bool {
-    matches!(
-        data_type.to_lowercase().as_str(),
-        "bigint" | "int8" | "bigserial" | "serial8"
-    )
-}
+#[cfg(test)]
+mod split_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::super::{RewritePlan, nextval::SequenceCall};
+    use crate::frontend::client::QueryTimestamps;
+    use crate::frontend::router::parser::rewrite::statement::plan::BindParam;
     use crate::frontend::router::sharding::ShardedTable;
     use indexmap::IndexMap;
     use pgdog_config::{Rewrite, SystemCatalogsBehavior};
@@ -460,17 +260,29 @@ mod tests {
     use crate::backend::schema::columns::StatsColumn as SchemaColumn;
     use crate::backend::schema::{Relation, Schema};
     use crate::backend::{ShardedTables, ShardingSchema};
+    use crate::config::PreparedStatementsLevel;
     use crate::frontend::PreparedStatements;
     use crate::frontend::router::parser::StatementRewriteContext;
+    use crate::net::parameter::ParameterValue;
     use crate::test_utils::set_env_var;
 
-    fn make_schema_with_bigint_pk() -> Schema {
+    pub(super) fn make_schema_with_bigint_pk() -> Schema {
+        make_schema_with_bigint_pk_in("public")
+    }
+
+    fn make_schema_with_bigint_pk_in(schema: &str) -> Schema {
+        let relation = make_bigint_pk_relation(schema);
+        let relations = HashMap::from([((schema.into(), "users".into()), relation)]);
+        Schema::from_parts(vec![schema.into()], relations)
+    }
+
+    fn make_bigint_pk_relation(schema: &str) -> Relation {
         let mut columns = IndexMap::new();
         columns.insert(
             "id".to_string(),
             SchemaColumn {
                 table_catalog: "test".into(),
-                table_schema: "public".into(),
+                table_schema: schema.into(),
                 table_name: "users".into(),
                 column_name: "id".into(),
                 column_default: String::new(),
@@ -478,6 +290,9 @@ mod tests {
                 data_type: "bigint".into(),
                 ordinal_position: 1,
                 is_primary_key: true,
+                is_generated: false,
+                udt_schema: "pg_catalog".into(),
+                udt_name: "int8".into(),
                 foreign_keys: Vec::new(),
             }
             .into(),
@@ -486,7 +301,7 @@ mod tests {
             "name".to_string(),
             SchemaColumn {
                 table_catalog: "test".into(),
-                table_schema: "public".into(),
+                table_schema: schema.into(),
                 table_name: "users".into(),
                 column_name: "name".into(),
                 column_default: String::new(),
@@ -494,16 +309,17 @@ mod tests {
                 data_type: "text".into(),
                 ordinal_position: 2,
                 is_primary_key: false,
+                is_generated: false,
+                udt_schema: "pg_catalog".into(),
+                udt_name: "text".into(),
                 foreign_keys: Vec::new(),
             }
             .into(),
         );
-        let relation = Relation::test_table("public", "users", columns);
-        let relations = HashMap::from([(("public".into(), "users".into()), relation)]);
-        Schema::from_parts(vec!["public".into()], relations)
+        Relation::test_table(schema, "users", columns)
     }
 
-    fn make_schema_with_non_bigint_pk() -> Schema {
+    fn make_schema_with_non_bigint_pk(data_type: &str) -> Schema {
         let mut columns = IndexMap::new();
         columns.insert(
             "id".to_string(),
@@ -514,9 +330,12 @@ mod tests {
                 column_name: "id".into(),
                 column_default: String::new(),
                 is_nullable: false,
-                data_type: "uuid".into(),
+                data_type: data_type.into(),
                 ordinal_position: 1,
                 is_primary_key: true,
+                is_generated: false,
+                udt_schema: String::new(),
+                udt_name: String::new(),
                 foreign_keys: Vec::new(),
             }
             .into(),
@@ -533,6 +352,9 @@ mod tests {
                 data_type: "text".into(),
                 ordinal_position: 2,
                 is_primary_key: false,
+                is_generated: false,
+                udt_schema: "pg_catalog".into(),
+                udt_name: "text".into(),
                 foreign_keys: Vec::new(),
             }
             .into(),
@@ -571,8 +393,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(plan.auto_id_injected, 1);
-        assert_eq!(plan.unique_ids, 1); // confirms unique_id was processed
+        assert_eq!(plan.bind_params.len(), 1); // confirms unique_id was processed
         assert!(sql.contains("id"));
         // pgdog.unique_id() should be replaced with actual bigint value
         assert!(!sql.contains("pgdog.unique_id"));
@@ -607,7 +428,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(plan.auto_id_injected, 0);
+        assert_eq!(plan.bind_params.len(), 0);
         assert!(!sql.contains("id,"));
     }
 
@@ -621,13 +442,13 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(plan.auto_id_injected, 0);
+        assert_eq!(plan.bind_params.len(), 0);
         assert!(!sql.contains("pgdog.unique_id"));
     }
 
     #[test]
     fn test_no_inject_for_non_bigint_pk() {
-        let db_schema = make_schema_with_non_bigint_pk();
+        let db_schema = make_schema_with_non_bigint_pk("uuid");
         let (sql, plan) = rewrite_sql_with_mode(
             "INSERT INTO users (name) VALUES ('test')",
             &db_schema,
@@ -635,7 +456,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(plan.auto_id_injected, 0);
+        assert_eq!(plan.bind_params.len(), 0);
         assert!(!sql.contains("pgdog.unique_id"));
     }
 
@@ -649,7 +470,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(plan.auto_id_injected, 0);
+        assert_eq!(plan.bind_params.len(), 0);
     }
 
     #[test]
@@ -662,7 +483,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(plan.auto_id_injected, 1);
+        // One auto ID per row
+        assert_eq!(plan.bind_params.len(), 2);
         assert!(sql.contains("id"));
     }
 
@@ -691,7 +513,7 @@ mod tests {
         // DEFAULT should be replaced with unique_id
         assert!(!sql.to_uppercase().contains("DEFAULT"));
         assert!(sql.contains("::bigint")); // value is cast to bigint
-        assert_eq!(plan.unique_ids, 1);
+        assert_eq!(plan.bind_params.len(), 1);
     }
 
     #[test]
@@ -706,7 +528,7 @@ mod tests {
 
         // Both DEFAULT values should be replaced
         assert!(!sql.to_uppercase().contains("DEFAULT"));
-        assert_eq!(plan.unique_ids, 2);
+        assert_eq!(plan.bind_params.len(), 2);
     }
 
     #[test]
@@ -744,23 +566,52 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "new_parser")]
     fn rewrite_sql_with_sharding_schema(
         sql: &str,
         db_schema: &Schema,
         schema: &ShardingSchema,
     ) -> Result<(String, RewritePlan), Error> {
+        rewrite_sql_with_search_path(sql, db_schema, schema, None)
+    }
+
+    fn rewrite_sql_with_search_path(
+        sql: &str,
+        db_schema: &Schema,
+        schema: &ShardingSchema,
+        search_path: Option<&ParameterValue>,
+    ) -> Result<(String, RewritePlan), Error> {
+        let mut prepared = PreparedStatements::default();
+        rewrite_sql_with_context(sql, db_schema, schema, &mut prepared, search_path)
+    }
+
+    fn rewrite_sql_with_prepared_statements(
+        sql: &str,
+        db_schema: &Schema,
+        schema: &ShardingSchema,
+        prepared: &mut PreparedStatements,
+    ) -> Result<(String, RewritePlan), Error> {
+        rewrite_sql_with_context(sql, db_schema, schema, prepared, None)
+    }
+
+    fn rewrite_sql_with_context(
+        sql: &str,
+        db_schema: &Schema,
+        schema: &ShardingSchema,
+        prepared: &mut PreparedStatements,
+        search_path: Option<&ParameterValue>,
+    ) -> Result<(String, RewritePlan), Error> {
         let _guard = set_env_var("NODE_ID", "pgdog-1");
         let ast = pg_raw_parse::parse(sql).unwrap();
-        let mut prepared = PreparedStatements::default();
         let mut rewriter = StatementRewrite::new(StatementRewriteContext {
             extended: false,
             prepared: false,
-            prepared_statements: &mut prepared,
+            prepared_statements: prepared,
             schema,
             db_schema,
             user: "",
-            search_path: None,
+            search_path,
+            timezone: None,
+            query_timestamps: QueryTimestamps::default(),
         });
         let mut plan = Default::default();
         let ast = make::try_owned(|mem| {
@@ -772,36 +623,49 @@ mod tests {
         Ok((sql, plan))
     }
 
-    cfg_select! {
-        not(feature = "new_parser") => {
-            fn rewrite_sql_with_sharding_schema(
-                sql: &str,
-                db_schema: &Schema,
-                schema: &ShardingSchema,
-            ) -> Result<(String, RewritePlan), Error> {
-                let _guard = set_env_var("NODE_ID", "pgdog-1");
-                let mut ast = pg_query::parse(sql).unwrap().protobuf;
-                let mut prepared = PreparedStatements::default();
-                let mut rewriter = StatementRewrite::new(StatementRewriteContext {
-                    stmt: &mut ast,
-                    extended: false,
-                    prepared: false,
-                    prepared_statements: &mut prepared,
-                    schema,
-                    db_schema,
-                    user: "",
-                    search_path: None,
-                });
-                let plan = rewriter.maybe_rewrite()?;
-                let result = if plan.stmt.is_some() {
-                    plan.stmt.clone().unwrap()
-                } else {
-                    ast.deparse().unwrap()
-                };
-                Ok((result, plan))
-            }
-        }
-        _ => {}
+    #[test]
+    fn test_prepare_execute_rewrite_injects_auto_id() {
+        let db_schema = make_schema_with_bigint_pk();
+        let schema = sharding_schema_with_mode(RewriteMode::Rewrite);
+        let mut prepared = PreparedStatements::default();
+        prepared.set_level(PreparedStatementsLevel::Full);
+
+        let (prepare_sql, prepare_plan) = rewrite_sql_with_prepared_statements(
+            "PREPARE stmt(text) AS INSERT INTO users (name) VALUES ($1)",
+            &db_schema,
+            &schema,
+            &mut prepared,
+        )
+        .unwrap();
+
+        assert_eq!(prepare_plan.bind_params.len(), 2);
+        assert!(prepare_sql.contains("(name, id)"));
+        assert!(prepare_sql.contains("$2::bigint"));
+
+        let (execute_sql, _) = rewrite_sql_with_prepared_statements(
+            "EXECUTE stmt('alice')",
+            &db_schema,
+            &schema,
+            &mut prepared,
+        )
+        .unwrap();
+        let ast = pg_raw_parse::parse(&execute_sql).unwrap();
+        let Node::ExecuteStmt(execute) = ast.stmts().next().unwrap() else {
+            panic!("expected EXECUTE statement");
+        };
+
+        assert_eq!(execute.params().len(), 2);
+        assert!(matches!(
+            execute.params().first(),
+            Some(Node::A_Const(value))
+                if matches!(value.val(), Some(pg_raw_parse::ConstValue::String("alice")))
+        ));
+        assert!(matches!(
+            execute.params().get(1),
+            Some(Node::A_Const(value))
+                if matches!(value.val(), Some(pg_raw_parse::ConstValue::Float(id))
+                    if id.parse::<i64>().is_ok())
+        ));
     }
 
     #[test]
@@ -816,7 +680,7 @@ mod tests {
         .unwrap();
 
         // users is sharded, so RewriteOmni should NOT inject auto id
-        assert_eq!(plan.auto_id_injected, 0);
+        assert_eq!(plan.bind_params.len(), 0);
         assert!(!sql.contains("::bigint"));
     }
 
@@ -840,7 +704,141 @@ mod tests {
         .unwrap();
 
         // users is NOT sharded, so RewriteOmni should inject auto id
-        assert_eq!(plan.auto_id_injected, 1);
+        assert_eq!(plan.bind_params.len(), 1);
         assert!(sql.contains("::bigint"));
+    }
+
+    #[test]
+    fn test_rewrite_omni_global_uses_column_sequence() {
+        let schema = ShardingSchema {
+            shards: 3,
+            ..sharding_schema_with_mode(RewriteMode::RewriteOmniGlobal)
+        };
+
+        let sequence = "public.users_id_seq";
+        for (table, db_schema) in [
+            ("users", make_schema_with_bigint_pk()),
+            ("public.users", make_schema_with_bigint_pk()),
+            ("users", make_schema_with_non_bigint_pk("integer")),
+        ] {
+            for (columns, values, expected_values) in [
+                (
+                    "name",
+                    "('a'), ('b')",
+                    format!(
+                        "('a', pgdog.nextval('{sequence}')), ('b', pgdog.nextval('{sequence}'))"
+                    ),
+                ),
+                (
+                    "name, id",
+                    "('a', DEFAULT), ('b', 42), ('c', DEFAULT)",
+                    format!(
+                        "('a', pgdog.nextval('{sequence}')), ('b', 42), ('c', pgdog.nextval('{sequence}'))"
+                    ),
+                ),
+            ] {
+                let (sql, plan) = rewrite_sql_with_sharding_schema(
+                    &format!("INSERT INTO {table} ({columns}) VALUES {values}"),
+                    &db_schema,
+                    &schema,
+                )
+                .expect("rewrite succeeds");
+
+                assert_eq!(
+                    sql,
+                    format!("INSERT INTO {table} (name, id) VALUES {expected_values}")
+                );
+                assert_eq!(
+                    plan.bind_params,
+                    vec![BindParam::Sequence(SequenceCall::Nextval(sequence.to_owned())); 2]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_rewrite_omni_global_uses_search_path_schema() {
+        let db_schema = Schema::from_parts(
+            vec!["public".into()],
+            HashMap::from([
+                (
+                    ("public".into(), "users".into()),
+                    make_bigint_pk_relation("public"),
+                ),
+                (
+                    ("tenant".into(), "users".into()),
+                    make_bigint_pk_relation("tenant"),
+                ),
+            ]),
+        );
+        let schema = ShardingSchema {
+            shards: 3,
+            ..sharding_schema_with_mode(RewriteMode::RewriteOmniGlobal)
+        };
+        let search_path = ParameterValue::Tuple(vec!["tenant".into(), "public".into()]);
+
+        let (sql, plan) = rewrite_sql_with_search_path(
+            "INSERT INTO users (name) VALUES ('test')",
+            &db_schema,
+            &schema,
+            Some(&search_path),
+        )
+        .expect("rewrite succeeds");
+
+        assert_eq!(
+            sql,
+            "INSERT INTO users (name, id) VALUES ('test', pgdog.nextval('tenant.users_id_seq'))"
+        );
+        assert_eq!(
+            plan.bind_params,
+            [BindParam::Sequence(SequenceCall::Nextval(
+                "tenant.users_id_seq".into()
+            ))]
+        );
+    }
+
+    #[test]
+    fn test_rewrite_omni_global_skips_missing_search_path_schema() {
+        let db_schema = make_schema_with_bigint_pk();
+        let schema = ShardingSchema {
+            shards: 3,
+            ..sharding_schema_with_mode(RewriteMode::RewriteOmniGlobal)
+        };
+        let search_path = ParameterValue::Tuple(vec!["customer_a".into(), "public".into()]);
+
+        let (sql, plan) = rewrite_sql_with_search_path(
+            "INSERT INTO users (name) VALUES ('test')",
+            &db_schema,
+            &schema,
+            Some(&search_path),
+        )
+        .expect("rewrite succeeds");
+
+        assert_eq!(
+            sql,
+            "INSERT INTO users (name, id) VALUES ('test', pgdog.nextval('public.users_id_seq'))"
+        );
+        assert_eq!(
+            plan.bind_params,
+            [BindParam::Sequence(SequenceCall::Nextval(
+                "public.users_id_seq".into()
+            ))]
+        );
+    }
+
+    #[test]
+    fn test_rewrite_omni_global_skips_sharded_table() {
+        let db_schema = make_schema_with_bigint_pk();
+        let schema = sharding_schema_with_sharded_users(RewriteMode::RewriteOmniGlobal);
+        for original in [
+            "INSERT INTO users (name) VALUES ('test')",
+            "INSERT INTO users (id, name) VALUES (DEFAULT, 'test')",
+        ] {
+            let (sql, plan) = rewrite_sql_with_sharding_schema(original, &db_schema, &schema)
+                .expect("rewrite succeeds");
+
+            assert_eq!(sql, original);
+            assert_eq!(plan.bind_params.len(), 0);
+        }
     }
 }

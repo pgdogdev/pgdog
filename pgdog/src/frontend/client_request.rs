@@ -2,13 +2,13 @@
 //!
 //! Contains exactly one request.
 //!
-use std::ops::{Deref, DerefMut};
-
 use lazy_static::lazy_static;
 use regex::Regex;
+use std::mem;
+use std::sync::Arc;
 
 use crate::{
-    frontend::router::Ast,
+    frontend::router::{Ast, RoutingComment, parser::comment::CommentSpans},
     net::{
         Error, Flush, Parse, ProtocolMessage,
         messages::{Bind, CopyData, Protocol},
@@ -18,29 +18,43 @@ use crate::{
 
 use super::{PreparedStatements, router::Route};
 
-pub use super::BufferedQuery;
+pub(crate) use super::BufferedQuery;
 
 /// Client request, containing exactly one query.
 #[derive(Debug, Clone)]
-pub struct ClientRequest {
+pub(crate) struct ClientRequest {
     /// Messages, e.g. Query, or Parse, Bind, Execute, etc.
-    pub messages: Vec<ProtocolMessage>,
+    pub(crate) messages: Vec<ProtocolMessage>,
     /// The route this request will take in our query engine.
     /// When the request is created, this is not known yet.
     /// The QueryEngine will set the route once it handles the request.
-    pub route: Option<Route>,
+    pub(crate) route: Option<Route>,
     /// The statement AST, if we parsed the request with our query parser.
-    pub ast: Option<Ast>,
+    pub(crate) ast: Option<Arc<Ast>>,
+    /// Was the statement AST loaded from the cache?
+    pub(in crate::frontend) cached: bool,
+    /// Any routing comment that was present on the client's query
+    pub(in crate::frontend) routing_comment: Option<Arc<RoutingComment>>,
+    /// Where the edge comments sit in the query text, recorded when the query
+    /// parser ran. Positions refer to the text as parsed, before any rewrite.
+    #[allow(dead_code)] // used by ee
+    pub(crate) comment_spans: CommentSpans,
     /// Last Parse we received.
-    pub last_parse: Option<Parse>,
+    pub(crate) last_parse: Option<Parse>,
+    /// How many parameters the client wrote in the unnamed prepared statement
+    pub(crate) anonymous_client_params: Option<u16>,
+    /// If statement re-wrote, represents aliases of the rows that we fetched and put in place of tables
+    /// Mostly applicable to JOINs re-writing the fetched rows into a derived table.
+    /// We don't want them treated as sharded since we have the derived table have the same name as the fetched table for the JOIN
+    pub(crate) aliases_of_fetched_rows: Vec<String>,
 }
 
 impl MemoryUsage for ClientRequest {
-    #[inline]
     fn memory_usage(&self) -> usize {
         // ProtocolMessage uses memory allocated by BytesMut (mostly).
-        self.messages.capacity() * std::mem::size_of::<ProtocolMessage>()
-            + std::mem::size_of::<Option<Ast>>()
+        self.messages.capacity() * mem::size_of::<ProtocolMessage>()
+            - mem::size_of::<Vec<ProtocolMessage>>()
+            + mem::size_of::<Self>()
     }
 }
 
@@ -57,7 +71,12 @@ impl ClientRequest {
             messages: Vec::with_capacity(5),
             route: None,
             ast: None,
+            cached: false,
+            routing_comment: None,
+            comment_spans: CommentSpans::default(),
             last_parse: None,
+            anonymous_client_params: None,
+            aliases_of_fetched_rows: Vec::new(),
         }
     }
 
@@ -78,7 +97,7 @@ impl ClientRequest {
     }
 
     /// Remove any saved state from the request.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         // We drop `last_parse` once the client has executed it. The gate is
         // `is_executable` (Bind/Execute/Query present), not the presence of
         // Sync: lib/pq sends Parse, Describe, Sync to learn parameter/row
@@ -94,9 +113,25 @@ impl ClientRequest {
         self.ast = None;
     }
 
+    /// Discard messages before [`crate::net::Sync`] after an extended protocol error.
+    /// Return true if the entire request was discarded.
+    pub(crate) fn discard_until_sync(&mut self) -> bool {
+        let discard = self
+            .messages
+            .iter()
+            .position(|message| message.code() == 'S')
+            .unwrap_or(self.messages.len());
+        self.messages.drain(..discard);
+
+        // Don't replay Parse in a failed transaction.
+        self.last_parse = None;
+
+        self.messages.is_empty()
+    }
+
     /// We received a complete request and we are ready to
     /// send it to the query engine.
-    pub fn is_complete(&self) -> bool {
+    pub(crate) fn is_complete(&self) -> bool {
         if let Some(message) = self.messages.last() {
             // Flush (H) | Sync (S) | Query (Q) | CopyDone (c) | CopyFail (f) | Fastpath (F)
             if matches!(message.code(), 'H' | 'S' | 'Q' | 'c' | 'f' | 'F') {
@@ -119,12 +154,12 @@ impl ClientRequest {
     }
 
     /// Number of bytes in the buffer.
-    pub fn total_message_len(&self) -> usize {
+    pub(crate) fn total_message_len(&self) -> usize {
         self.messages.iter().map(|b| b.len()).sum()
     }
 
     /// If this buffer contains a query, retrieve it.
-    pub fn query(&self) -> Result<Option<BufferedQuery>, Error> {
+    pub(crate) fn query(&self) -> Result<Option<BufferedQuery>, Error> {
         for message in &self.messages {
             match message {
                 ProtocolMessage::Query(query) => {
@@ -182,8 +217,17 @@ impl ClientRequest {
         false
     }
 
+    /// Check for a standalone empty simple query used as a health check.
+    pub(crate) fn is_healthcheck(&self) -> bool {
+        let [ProtocolMessage::Query(query)] = self.messages.as_slice() else {
+            return false;
+        };
+
+        matches!(query.query().trim(), "" | ";")
+    }
+
     /// If this buffer contains bound parameters, retrieve them.
-    pub fn parameters(&self) -> Result<Option<&Bind>, Error> {
+    pub(crate) fn parameters(&self) -> Result<Option<&Bind>, Error> {
         for message in &self.messages {
             if let ProtocolMessage::Bind(bind) = message {
                 return Ok(Some(bind));
@@ -194,7 +238,7 @@ impl ClientRequest {
     }
 
     /// Get all CopyData messages.
-    pub fn copy_data(&self) -> Result<Vec<CopyData>, Error> {
+    pub(crate) fn copy_data(&self) -> Result<Vec<CopyData>, Error> {
         let mut rows = vec![];
         for message in &self.messages {
             if let ProtocolMessage::CopyData(copy_data) = message {
@@ -206,20 +250,31 @@ impl ClientRequest {
     }
 
     /// Remove all CopyData messages and return the rest.
-    pub fn without_copy_data(&self) -> Self {
+    pub(crate) fn without_copy_data(&self) -> Self {
         let mut messages = self.messages.clone();
         messages.retain(|m| m.code() != 'd');
 
+        self.with_messages(messages)
+    }
+
+    /// The same request, sending these messages instead.
+    pub(crate) fn with_messages(&self, messages: Vec<ProtocolMessage>) -> Self {
         Self {
             messages,
             route: self.route.clone(),
             ast: self.ast.clone(),
+            cached: self.cached,
+            routing_comment: self.routing_comment.clone(),
+            // Positions belong to the original text, not these messages.
+            comment_spans: CommentSpans::default(),
             last_parse: None,
+            anonymous_client_params: self.anonymous_client_params,
+            aliases_of_fetched_rows: self.aliases_of_fetched_rows.clone(),
         }
     }
 
     /// The buffer has COPY messages.
-    pub fn is_copy(&self) -> bool {
+    pub(crate) fn is_copy(&self) -> bool {
         self.messages
             .last()
             .map(|m| m.code() == 'd' || m.code() == 'c')
@@ -229,7 +284,7 @@ impl ClientRequest {
     /// The buffer contains only Sync (and possibly Flush) messages.
     /// Used to avoid resetting multi-shard state when Sync is sent
     /// as a separate request (via splice).
-    pub fn is_sync_only(&self) -> bool {
+    pub(crate) fn is_sync_only(&self) -> bool {
         !self.messages.is_empty()
             && self
                 .messages
@@ -243,6 +298,15 @@ impl ClientRequest {
         self.messages
             .iter()
             .any(|m| ['E', 'Q', 'B'].contains(&m.code()))
+    }
+
+    /// Portal should outlive the batch, only Sync closes.
+    pub(crate) fn opens_portal(&self) -> bool {
+        self.messages
+            .last()
+            .map(|m| m.code() == 'H')
+            .unwrap_or(false)
+            && self.messages.iter().any(|m| ['B', 'E'].contains(&m.code()))
     }
 
     /// We split up the extended protocol exhange as soon as we see
@@ -284,26 +348,22 @@ impl ClientRequest {
         references_anonymous
     }
 
-    /// Rewrite query in buffer.
-    pub fn rewrite(&mut self, request: &[ProtocolMessage]) -> Result<(), Error> {
-        if self.messages.iter().any(|c| c.code() != 'Q') {
-            return Err(Error::OnlySimpleForRewrites);
-        }
-        self.messages.clear();
-        self.messages.extend(request.to_vec());
-        Ok(())
-    }
-
     /// Get the route for this client request.
-    pub fn route(&self) -> &Route {
+    pub(crate) fn route(&self) -> &Route {
         lazy_static! {
             static ref DEFAULT_ROUTE: Route = Route::default();
         }
         self.route.as_ref().unwrap_or(&DEFAULT_ROUTE)
     }
 
+    /// The request contains multiple queries
+    /// sent via the extended protocol.
+    pub(crate) fn is_multi_exec(&self) -> bool {
+        self.messages.iter().filter(|m| m.code() == 'E').count() > 1
+    }
+
     /// Split request into multiple serviceable requests by the query engine.
-    pub fn spliced(&self) -> Result<Vec<Self>, Error> {
+    pub(crate) fn split_extended(&self) -> Result<Vec<Self>, Error> {
         // Splice iff using extended protocol and it executes
         // more than one statement.
         let req_count = self.messages.iter().filter(|m| m.code() == 'E').count();
@@ -330,7 +390,7 @@ impl ClientRequest {
                 // it if we haven't already. We also don't want to send requests
                 // that contain Flush only since they will get stuck.
                 'H' => {
-                    if let Some(last_message) = current_request.last()
+                    if let Some(last_message) = current_request.messages.last()
                         && last_message.code() != 'H'
                     {
                         current_request.push(message.clone());
@@ -348,8 +408,17 @@ impl ClientRequest {
                 // Sync is always in its own request. This ensures
                 // we can handle ReadyForQuery separately from query results.
                 'S' => {
-                    // Push any accumulated messages first
-                    if !current_request.is_empty() {
+                    // Push any accumulated messages first. Since Sync is moved
+                    // to a separate request, force Postgres to deliver the
+                    // responses for this request before we wait for them.
+                    if !current_request.messages.is_empty() {
+                        if current_request
+                            .messages
+                            .last()
+                            .is_none_or(|message| message.code() != 'H')
+                        {
+                            current_request.push(Flush.into());
+                        }
                         requests.push(std::mem::take(&mut current_request));
                     }
                     // Sync goes in its own request
@@ -363,7 +432,7 @@ impl ClientRequest {
 
         // Collect any remaining messages that aren't followed
         // by Flush or Sync.
-        if !current_request.is_empty() {
+        if !current_request.messages.is_empty() {
             requests.push(current_request);
         }
 
@@ -383,22 +452,13 @@ impl From<Vec<ProtocolMessage>> for ClientRequest {
             messages,
             route: None,
             ast: None,
+            cached: false,
+            routing_comment: None,
+            comment_spans: CommentSpans::default(),
             last_parse: None,
+            anonymous_client_params: None,
+            aliases_of_fetched_rows: Vec::new(),
         }
-    }
-}
-
-impl Deref for ClientRequest {
-    type Target = Vec<ProtocolMessage>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.messages
-    }
-}
-
-impl DerefMut for ClientRequest {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.messages
     }
 }
 
@@ -417,15 +477,15 @@ mod test {
             Parse::named("test", "SELECT $1").into(),
             Bind::new_statement("test").into(),
             Execute::new().into(),
-            Describe::new_statement("test").into(),
+            Describe::new_portal("").into(),
             Sync::new().into(),
         ];
         let req = ClientRequest::from(messages);
-        let splice = req.spliced().unwrap();
+        let splice = req.split_extended().unwrap();
         assert_eq!(splice.len(), 4);
 
         // First slice should contain: Parse("start"), Bind("start"), Execute, Flush
-        let first_slice = &splice[0];
+        let first_slice = &splice[0].messages;
         assert_eq!(first_slice.len(), 4);
         assert_eq!(first_slice[0].code(), 'P'); // Parse
         assert_eq!(first_slice[1].code(), 'B'); // Bind
@@ -444,7 +504,7 @@ mod test {
         }
 
         // Second slice should contain: Parse("test"), Bind("test"), Execute, Flush
-        let second_slice = &splice[1];
+        let second_slice = &splice[1].messages;
         assert_eq!(second_slice.len(), 4);
         assert_eq!(second_slice[0].code(), 'P'); // Parse
         assert_eq!(second_slice[1].code(), 'B'); // Bind
@@ -462,13 +522,14 @@ mod test {
             panic!("Expected Bind message");
         }
 
-        // Third slice should contain: Describe("test")
-        let third_slice = &splice[2];
-        assert_eq!(third_slice.len(), 1);
+        // Third slice should contain: Describe portal, Flush
+        let third_slice = &splice[2].messages;
+        assert_eq!(third_slice.len(), 2);
         assert_eq!(third_slice[0].code(), 'D'); // Describe
+        assert_eq!(third_slice[1].code(), 'H'); // Flush
 
         // Fourth slice should contain: Sync (always separate)
-        let fourth_slice = &splice[3];
+        let fourth_slice = &splice[3].messages;
         assert_eq!(fourth_slice.len(), 1);
         assert_eq!(fourth_slice[0].code(), 'S'); // Sync
 
@@ -479,7 +540,7 @@ mod test {
             Sync.into(),
         ];
         let req = ClientRequest::from(messages);
-        let splice = req.spliced().unwrap();
+        let splice = req.split_extended().unwrap();
         assert!(splice.is_empty());
 
         let messages = vec![
@@ -492,11 +553,11 @@ mod test {
             Flush.into(),
         ];
         let req = ClientRequest::from(messages);
-        let splice = req.spliced().unwrap();
+        let splice = req.split_extended().unwrap();
         assert_eq!(splice.len(), 2);
 
         // First slice: Parse("test"), Bind("test"), Execute, Flush
-        let first_slice = &splice[0];
+        let first_slice = &splice[0].messages;
         assert_eq!(first_slice.len(), 4);
         assert_eq!(first_slice[0].code(), 'P'); // Parse
         assert_eq!(first_slice[1].code(), 'B'); // Bind
@@ -515,7 +576,7 @@ mod test {
         }
 
         // Second slice: Parse("test_1"), Bind("test_1"), Execute, Flush
-        let second_slice = &splice[1];
+        let second_slice = &splice[1].messages;
         assert_eq!(second_slice.len(), 4);
         assert_eq!(second_slice[0].code(), 'P'); // Parse
         assert_eq!(second_slice[1].code(), 'B'); // Bind
@@ -554,11 +615,11 @@ mod test {
             Sync::new().into(),
         ];
         let req = ClientRequest::from(messages);
-        let splice = req.spliced().unwrap();
+        let splice = req.split_extended().unwrap();
         assert_eq!(splice.len(), 3);
 
         // First slice should contain: Parse("stmt"), Describe("stmt"), Flush, Bind("stmt"), Execute, Flush
-        let first_slice = &splice[0];
+        let first_slice = &splice[0].messages;
         assert_eq!(first_slice.len(), 6);
         assert_eq!(first_slice[0].code(), 'P'); // Parse
         assert_eq!(first_slice[1].code(), 'D'); // Describe
@@ -568,14 +629,14 @@ mod test {
         assert_eq!(first_slice[5].code(), 'H'); // Flush (added by splice logic)
 
         // Second slice should contain: Bind("stmt"), Execute, Flush
-        let second_slice = &splice[1];
+        let second_slice = &splice[1].messages;
         assert_eq!(second_slice.len(), 3);
         assert_eq!(second_slice[0].code(), 'B'); // Bind
         assert_eq!(second_slice[1].code(), 'E'); // Execute
         assert_eq!(second_slice[2].code(), 'H'); // Flush
 
         // Third slice should contain: Sync (always separate)
-        let third_slice = &splice[2];
+        let third_slice = &splice[2].messages;
         assert_eq!(third_slice.len(), 1);
         assert_eq!(third_slice[0].code(), 'S'); // Sync
     }
@@ -837,5 +898,49 @@ mod test {
         // Flush alone is meaningless — no statement references.
         let req = ClientRequest::from(vec![Flush.into()]);
         assert!(!req.needs_parse_injection());
+    }
+
+    #[test]
+    fn opens_portal_bind_then_flush() {
+        let req = ClientRequest::from(vec![
+            Parse::new_anonymous("SELECT 1").into(),
+            Bind::new_statement("").into(),
+            Describe::new_statement("").into(),
+            Flush.into(),
+        ]);
+        assert!(req.opens_portal());
+    }
+
+    #[test]
+    fn opens_portal_parse_describe_flush_does_not() {
+        // No portal yet — existing last_parse replay covers this.
+        let req = ClientRequest::from(vec![
+            Parse::new_anonymous("SELECT 1").into(),
+            Describe::new_statement("").into(),
+            Flush.into(),
+        ]);
+        assert!(!req.opens_portal());
+    }
+
+    #[test]
+    fn opens_portal_execute_then_flush() {
+        let req = ClientRequest::from(vec![Execute::new().into(), Flush.into()]);
+        assert!(req.opens_portal());
+    }
+
+    #[test]
+    fn opens_portal_sync_terminated_does_not() {
+        let req = ClientRequest::from(vec![
+            Bind::new_statement("").into(),
+            Execute::new().into(),
+            Sync::new().into(),
+        ]);
+        assert!(!req.opens_portal());
+    }
+
+    #[test]
+    fn opens_portal_sync_only_does_not() {
+        let req = ClientRequest::from(vec![Sync::new().into()]);
+        assert!(!req.opens_portal());
     }
 }

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use pgdog_config::MirroringLevel;
-use rand::{Rng, rng};
+use rand::{RngExt, rng};
 use tokio::select;
 use tokio::sync::mpsc::*;
 use tokio::time::Instant;
@@ -11,43 +11,43 @@ use tracing::{debug, error, warn};
 
 use crate::backend::Cluster;
 use crate::config::{ConfigAndUsers, config};
-use crate::frontend::client::TransactionType;
 use crate::frontend::client::query_engine::{QueryEngine, QueryEngineContext};
 use crate::frontend::client::timeouts::Timeouts;
+use crate::frontend::client::transaction_type::{StatementStart, Transaction};
 use crate::frontend::{ClientComms, PreparedStatements};
 use crate::net::{FrontendPid, Parameter, Parameters, Stream};
+use crate::parameters::ParameterStore;
 use crate::tasks;
 
 use super::Error;
 use crate::util::safe_sleep;
 
-pub mod buffer_with_delay;
-pub mod handler;
-pub mod request;
+pub(crate) mod buffer_with_delay;
+pub(crate) mod handler;
+pub(crate) mod request;
 
-pub use buffer_with_delay::*;
-pub use handler::*;
-pub use request::*;
+pub(crate) use buffer_with_delay::*;
+pub(crate) use handler::*;
+pub(crate) use request::*;
 
 /// Mirror handler. One is created for each client connected
 /// to PgDog.
 #[derive(Debug)]
-pub struct Mirror {
+pub(crate) struct Mirror {
     /// Random identifier for this mirror connection.
-    pub id: FrontendPid,
+    pub(crate) id: FrontendPid,
     /// Mirror's prepared statements. Should be similar
     /// to client's statements, if exposure is high.
-    pub prepared_statements: PreparedStatements,
+    pub(crate) prepared_statements: PreparedStatements,
     /// Mirror connection parameters.
-    pub params: Parameters,
+    pub(crate) params: ParameterStore,
     /// Timeouts.
-    pub timeouts: Timeouts,
+    pub(crate) timeouts: Timeouts,
     /// Stream that absorbs all data.
-    pub stream: Stream,
+    pub(crate) stream: Stream,
     /// Transaction state.
-    pub transaction: Option<TransactionType>,
-    /// Cross-shard queries.
-    pub cross_shard_disabled: bool,
+    pub(crate) transaction: Option<Transaction>,
+    pub(crate) statement_start: StatementStart,
 }
 
 impl Mirror {
@@ -58,11 +58,11 @@ impl Mirror {
         Self {
             id: FrontendPid::new(),
             prepared_statements,
-            params: params.clone(),
+            params: ParameterStore::new(params.clone()),
             timeouts: Timeouts::from_config(&config.config.general),
             stream: Stream::dev_null(),
             transaction: None,
-            cross_shard_disabled: config.config.general.cross_shard_disabled,
+            statement_start: StatementStart::default(),
         }
     }
 
@@ -78,7 +78,7 @@ impl Mirror {
     ///
     /// Handler for sending queries to the background task.
     ///
-    pub fn spawn(
+    pub(crate) fn spawn(
         _source_db: &str,
         cluster: &Cluster,
         mirror_config: Option<&crate::config::MirrorConfig>,
@@ -146,7 +146,7 @@ impl Mirror {
     }
 
     /// Handle a single mirror request.
-    pub async fn handle(
+    pub(crate) async fn handle(
         &mut self,
         request: &mut MirrorRequest,
         query_engine: &mut QueryEngine,
@@ -158,8 +158,8 @@ impl Mirror {
                 safe_sleep(req.delay).await;
             }
 
-            let mut context = QueryEngineContext::new_mirror(self, &mut req.buffer);
-            query_engine.handle(&mut context).await?;
+            let mut context = QueryEngineContext::new_mirror(self);
+            query_engine.handle(&mut context, &mut req.buffer).await?;
             self.transaction = context.transaction();
         }
 
@@ -172,9 +172,10 @@ mod test {
     use pgdog_config::MirrorConfig;
 
     use crate::{
-        backend::pool::Request,
-        config::{self, PoolerMode, PreparedStatements as PreparedStatementsLevel},
+        backend::{Error as BackendError, pool::LbRequest},
+        config::{self, PoolerMode, PreparedStatementsLevel},
         net::{Parameter, Parameters, Query},
+        util::safe_timeout,
     };
 
     use super::*;
@@ -193,7 +194,7 @@ mod test {
                 exposure: 1.0,
                 ..Default::default()
             },
-            stats.clone(),
+            Arc::clone(&stats),
         );
 
         for _ in 0..25 {
@@ -234,16 +235,16 @@ mod test {
         );
     }
 
-    // This test relies on data written to multiple databases.
-    // It's flaky. Not sure why yet.
-    #[pgdog_macros::flaky]
     #[tokio::test]
     async fn test_mirror() {
         config::load_test();
         let cluster = Cluster::new_test(&config());
         cluster.launch();
         let mut mirror = Mirror::spawn("pgdog", &cluster, None).unwrap();
-        let mut conn = cluster.primary(0, &Request::default()).await.unwrap();
+        let mut conn = cluster.primary(0, &LbRequest::default()).await.unwrap();
+        conn.execute("DROP TABLE IF EXISTS pgdog.test_mirror")
+            .await
+            .expect("clear the mirror fixture");
 
         for _ in 0..3 {
             assert!(
@@ -276,11 +277,19 @@ mod test {
                 "table pgdog.test_mirror shouldn't exist yet"
             );
             assert!(mirror.flush(), "mirror didn't flush");
-            safe_sleep(Duration::from_millis(50)).await;
-            assert!(
-                conn.execute("DROP TABLE pgdog.test_mirror").await.is_ok(),
-                "pgdog.test_mirror should exist"
-            );
+            safe_timeout(Duration::from_secs(5), async {
+                loop {
+                    match conn.execute("DROP TABLE pgdog.test_mirror").await {
+                        Ok(_) => break,
+                        Err(BackendError::ExecutionError(error)) if error.code == "42P01" => {
+                            safe_sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(error) => panic!("checking the mirrored table failed: {error}"),
+                    }
+                }
+            })
+            .await
+            .expect("the flushed mirror request should create pgdog.test_mirror");
             assert!(mirror.buffer().is_empty(), "mirror buffer should be empty");
         }
 

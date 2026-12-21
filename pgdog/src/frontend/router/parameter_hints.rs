@@ -10,34 +10,32 @@ use crate::{
             lookup::shard_for_bare_key,
         },
     },
-    net::{Parameters, parameter::ParameterValue},
+    parameters::{KnownParameter, ParameterStore, ParameterValue},
 };
 
 /// `SET pgdog.shard` — pin queries to an explicit shard number.
-pub const PGDOG_SHARD: &str = "pgdog.shard";
+pub(crate) const PGDOG_SHARD: &str = KnownParameter::PgdogShard.name();
 /// `SET pgdog.sharding_key` — pin queries to the shard a key resolves to.
-pub const PGDOG_SHARDING_KEY: &str = "pgdog.sharding_key";
-/// `SET pgdog.role` — pin queries to a primary or replica.
-pub const PGDOG_ROLE: &str = "pgdog.role";
+pub(crate) const PGDOG_SHARDING_KEY: &str = KnownParameter::PgdogShardingKey.name();
 /// Connection pinning.
-pub const PGDOG_PIN: &str = "pgdog.pin";
+pub(crate) const PGDOG_PIN: &str = "pgdog.pin";
 
 #[derive(Debug, Clone, Default)]
-pub struct ParameterHints<'a> {
-    pub search_path: Option<&'a ParameterValue>,
-    pub pgdog_shard: Option<&'a ParameterValue>,
-    pub pgdog_sharding_key: Option<&'a ParameterValue>,
-    pub pgdog_role: Option<&'a ParameterValue>,
+pub(crate) struct ParameterHints<'a> {
+    pub(crate) search_path: Option<&'a ParameterValue>,
+    pub(crate) pgdog_shard: Option<&'a ParameterValue>,
+    pub(crate) pgdog_sharding_key: Option<&'a ParameterValue>,
+    pub(crate) pgdog_role: Option<&'a ParameterValue>,
     hooks: ParserHooks,
 }
 
-impl<'a> From<&'a Parameters> for ParameterHints<'a> {
-    fn from(value: &'a Parameters) -> Self {
+impl<'a> From<&'a ParameterStore> for ParameterHints<'a> {
+    fn from(value: &'a ParameterStore) -> Self {
         Self {
             search_path: value.search_path(),
-            pgdog_shard: value.get(PGDOG_SHARD),
-            pgdog_role: value.get(PGDOG_ROLE),
-            pgdog_sharding_key: value.get(PGDOG_SHARDING_KEY),
+            pgdog_shard: value.get_known(KnownParameter::PgdogShard),
+            pgdog_role: value.get_known(KnownParameter::PgdogRole),
+            pgdog_sharding_key: value.get_known(KnownParameter::PgdogShardingKey),
             hooks: ParserHooks::default(),
         }
     }
@@ -54,11 +52,6 @@ impl ParameterHints<'_> {
     ) -> Result<(), Error> {
         let mut schema_sharder = SchemaSharder::default();
 
-        if let Some(ParameterValue::Integer(val)) = self.pgdog_shard {
-            let shard = Shard::Direct(*val as usize);
-            self.hooks.record_set_shard(&shard);
-            shards.push(ShardWithPriority::new_set(shard));
-        }
         if let Some(ParameterValue::String(val)) = self.pgdog_shard
             && let Ok(shard) = val.parse()
         {
@@ -90,19 +83,9 @@ impl ParameterHints<'_> {
             }
         }
         if let Some(search_path) = self.search_path {
-            match search_path {
-                ParameterValue::String(search_path) => {
-                    let schema = Schema::from(search_path.as_str());
-                    schema_sharder.resolve(Some(schema), &sharding_schema.schemas);
-                }
-                ParameterValue::Tuple(search_paths) => {
-                    for schema in search_paths {
-                        let schema = Schema::from(schema.as_str());
-                        schema_sharder.resolve(Some(schema), &sharding_schema.schemas);
-                    }
-                }
-
-                _ => (),
+            for schema in search_path.as_slice() {
+                let schema = Schema::from(schema.as_str());
+                schema_sharder.resolve(Some(schema), &sharding_schema.schemas);
             }
 
             if let Some((shard, schema)) = schema_sharder.get() {
@@ -111,6 +94,15 @@ impl ParameterHints<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Get a custom backend label from the role parameter.
+    pub(crate) fn compute_label(&self) -> Option<&str> {
+        let value = self.pgdog_role?.as_str()?;
+        if matches!(value, "" | "primary" | "replica") || value.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(value)
     }
 
     /// Compute role from parameter value.

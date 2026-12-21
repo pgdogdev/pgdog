@@ -3,16 +3,12 @@ use crate::frontend::prepared_statements::PreparedStatements;
 
 use super::prelude::*;
 
-/// The admin console spelling of this command. The limit-0 warning quotes
-/// it, and a parser test keeps the advice parseable.
-pub(super) const RESET_PREPARED: &str = "RESET PREPARED";
-
-pub struct ResetPrepared;
+pub(crate) struct ResetPrepared;
 
 #[async_trait]
 impl Command for ResetPrepared {
     fn name(&self) -> String {
-        RESET_PREPARED.into()
+        "RESET PREPARED".into()
     }
 
     fn parse(_: &str) -> Result<Self, Error> {
@@ -20,10 +16,40 @@ impl Command for ResetPrepared {
     }
 
     async fn execute(&self) -> Result<Vec<Message>, Error> {
-        // Explicit 0: drop everything not in use, whatever the configured
-        // limit is. With the default (unlimited) limit this would otherwise
-        // be a no-op.
+        // Deliberately not the configured limit: RESET clears everything
+        // not in use regardless of it.
         PreparedStatements::global().write().close_unused(0);
         Ok(vec![])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::messages::Parse;
+
+    #[tokio::test]
+    async fn reset_prepared_clears_released_statements() {
+        let held;
+        let released;
+        {
+            let global = PreparedStatements::global();
+            let mut cache = global.write();
+            held = cache.insert(&Parse::named("s", "SELECT 'rp_held'")).1;
+            released = cache.insert(&Parse::named("s", "SELECT 'rp_released'")).1;
+            cache.close(&released);
+        }
+
+        // Default prepared_statements_limit is unlimited;
+        // the command must clear released statements anyway.
+        ResetPrepared.execute().await.unwrap();
+
+        let global = PreparedStatements::global();
+        let cache = global.read();
+        assert!(
+            cache.parse(&released).is_none(),
+            "released statement cleared"
+        );
+        assert!(cache.parse(&held).is_some(), "statement in use survives");
     }
 }

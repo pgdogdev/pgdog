@@ -1,16 +1,18 @@
 //! Integration tests asserting admin command output over the wire.
 //!
 //! Each submodule connects to the live PgDog admin database (`rust::setup::admin_sqlx`).
+pub mod resharding;
 pub mod show_config;
 pub mod show_version;
 pub mod tasks;
 
+use pgdog_stats::TaskProgress;
 use sqlx::{Column, Executor, Pool, Postgres, Row, TypeInfo};
 
 /// Wire layout expected from `SHOW TASKS`.
 const SHOW_TASKS_LAYOUT: &[(&str, &str)] = &[
     ("id", "INT8"),
-    ("scope", "TEXT"),
+    ("parent_id", "INT8"),
     ("type", "TEXT"),
     ("status", "TEXT"),
     ("inner_status", "TEXT"),
@@ -23,10 +25,10 @@ const SHOW_TASKS_LAYOUT: &[(&str, &str)] = &[
 /// A parsed, validated `SHOW TASKS` row. Built only via [`Tasks::fetch`].
 #[derive(Debug, Clone)]
 pub struct Task {
+    pub parent_id: Option<i64>,
     pub id: Option<i64>,
-    pub scope: String,
     pub kind: String,
-    pub status: String,
+    pub status: TaskProgress,
     pub inner_status: String,
     pub started_at: String,
     pub updated_at: String,
@@ -53,28 +55,35 @@ impl Tasks {
         let rows = raw
             .iter()
             .map(|row| {
+                let parent_id: Option<i64> = row.get("parent_id");
                 let id: Option<i64> = row.get("id");
-                let scope: String = row.get("scope");
                 let status: String = row.get("status");
                 let started_at: String = row.get("started_at");
                 let updated_at: String = row.get("updated_at");
                 let elapsed: String = row.get("elapsed");
                 let elapsed_ms: i64 = row.get("elapsed_ms");
+                let task_type: &str = row.get("type");
+                let kind = task_type
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
 
                 assert!(!started_at.is_empty(), "task {id:?}: started_at is empty");
                 assert!(!updated_at.is_empty(), "task {id:?}: updated_at is empty");
                 assert!(!elapsed.is_empty(), "task {id:?}: elapsed is empty");
                 assert!(!status.is_empty(), "task {id:?}: status is empty");
+                let status: TaskProgress = status.parse().unwrap();
                 assert!(elapsed_ms >= 0, "task {id:?}: elapsed_ms is negative");
                 assert!(
-                    scope == "root" || scope == "subtask",
-                    "task {id:?}: unexpected scope {scope:?}"
+                    id.is_some() != parent_id.is_some(),
+                    "task {id:?}: exactly one of id and parent_id must be set"
                 );
 
                 Task {
+                    parent_id,
                     id,
-                    scope,
-                    kind: row.get("type"),
+                    kind,
                     status,
                     inner_status: row.get("inner_status"),
                     started_at,

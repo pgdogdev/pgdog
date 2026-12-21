@@ -1,20 +1,22 @@
 //! Keep track of server stats.
 
-use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use fnv::FnvHashMap as HashMap;
 use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
-pub use pgdog_stats::server::Counts;
+use pgdog_stats::memory::MemoryStats as StatsMemoryStats;
+pub(crate) use pgdog_stats::server::Counts;
 use tokio::time::Instant;
 
 use crate::{
-    backend::{Pool, ServerOptions, pool::stats::MemoryStats},
+    backend::{Pool, pool::stats::MemoryStats},
     config::Memory,
+    frontend::router::parser::{StatementType, TableChange},
     net::{
         Parameters,
-        messages::{BackendPid, FrontendPid},
+        messages::{BackendPid, CommandComplete, FrontendPid},
     },
     state::State,
 };
@@ -25,12 +27,12 @@ static STATS: Lazy<RwLock<HashMap<BackendPid, Arc<Mutex<ConnectedServer>>>>> =
     Lazy::new(|| RwLock::new(HashMap::default()));
 
 /// Get a snapshot of all connected-server stats.
-pub fn stats() -> Vec<ConnectedServer> {
+pub(crate) fn stats() -> Vec<ConnectedServer> {
     STATS.read().values().map(|v| v.lock().clone()).collect()
 }
 
 /// Get idle-in-transaction server connections for connection pool.
-pub fn idle_in_transaction(pool: &Pool) -> usize {
+pub(crate) fn idle_in_transaction(pool: &Pool) -> usize {
     STATS
         .read()
         .values()
@@ -41,63 +43,119 @@ pub fn idle_in_transaction(pool: &Pool) -> usize {
         .count()
 }
 
-/// Core server statistics (shared between local and global).
-#[derive(Clone, Debug, Copy)]
-pub struct ServerStats {
-    pub inner: pgdog_stats::server::Stats,
-    pub id: BackendPid,
-    pub last_used: Instant,
-    pub last_healthcheck: Option<Instant>,
-    pub created_at: Instant,
-    pub client_id: Option<FrontendPid>,
-    query_timer: Option<Instant>,
-    transaction_timer: Option<Instant>,
-    idle_in_transaction_timer: Option<Instant>,
+#[derive(Clone, Debug, Copy, Default)]
+pub(crate) struct SharedCounts {
+    pub(crate) bytes_sent: usize,
+    pub(crate) bytes_received: usize,
+    pub(crate) transactions: usize,
+    pub(crate) queries: usize,
+    pub(crate) rollbacks: usize,
+    pub(crate) errors: usize,
+    pub(crate) healthchecks: usize,
+    pub(crate) prepared_statements: usize,
 }
 
-impl ServerStats {
-    fn new(id: BackendPid, options: &ServerOptions, config: &Memory) -> Self {
-        let now = Instant::now();
-        let inner = pgdog_stats::server::Stats {
-            memory: *MemoryStats::new(config),
-            pool_id: options.pool_id,
-            ..Default::default()
-        };
+// All server connections keep a stats handle (Stats) with: (1) a local copy of the stats (ServerStats), which the connection updates, and (2) a shared copy behind a mutex (SharedServerStats).
+// Admin commands, e.g., SHOW SERVERS and SHOW POOLS, use (2).
+// SharedServerStats is a minimal set of fields representing only what (2) needs to ensure that we only copy those fields under the mutex (and not all fields of (1)).
+#[derive(Clone, Debug, Copy)]
+pub(crate) struct SharedServerStats {
+    pub(crate) id: BackendPid,
+    pub(crate) client_id: Option<FrontendPid>,
+    pub(crate) state: State,
+    pub(crate) pool_id: u64,
+    pub(crate) created_at: Instant,
+    pub(crate) created_at_time: SystemTime,
+    pub(crate) last_used: Instant,
+    pub(crate) last_healthcheck: Option<Instant>,
+    pub(crate) last_sent: u8,
+    pub(crate) last_received: u8,
+    pub(crate) memory: StatsMemoryStats,
+    pub(crate) total: SharedCounts,
+}
 
-        Self {
-            inner,
-            id,
-            last_used: now,
-            last_healthcheck: None,
-            created_at: now,
-            client_id: None,
-            query_timer: None,
-            transaction_timer: None,
-            idle_in_transaction_timer: None,
+mod local {
+    use tokio::time::Instant;
+
+    use super::{Counts, SharedServerStats};
+
+    // The shared field of ServerStats is private to this module, so all changes to the values in that field go through shared_mut(), which sets the dirty flag (except in sent() and received(), since sent() and received() also copy the byte count and the last message code to the shared copy right away).
+    // This is necessary as sent() and received() only copy the byte count and the last message code when dirty isn't set, so if a change skipped dirty, the shared copy would keep the old value (e.g., the old queries count after query()).
+    #[derive(Clone, Debug, Copy)]
+    pub(super) struct ServerStats {
+        shared: SharedServerStats,
+        dirty: bool,
+        pub(super) last_checkout: Counts,
+        pub(super) query_timer: Option<Instant>,
+        pub(super) transaction_timer: Option<Instant>,
+        pub(super) idle_in_transaction_timer: Option<Instant>,
+    }
+
+    impl ServerStats {
+        pub(super) fn new(shared: SharedServerStats) -> Self {
+            Self {
+                shared,
+                dirty: false,
+                last_checkout: Counts::default(),
+                query_timer: None,
+                transaction_timer: None,
+                idle_in_transaction_timer: None,
+            }
+        }
+
+        pub(super) fn shared(&self) -> &SharedServerStats {
+            &self.shared
+        }
+
+        pub(super) fn shared_mut(&mut self) -> &mut SharedServerStats {
+            self.dirty = true;
+            &mut self.shared
+        }
+
+        pub(super) fn sync_to(&mut self, destination: &mut SharedServerStats) {
+            *destination = self.shared;
+            self.dirty = false;
+        }
+
+        pub(super) fn sent(&mut self, bytes: usize, code: u8, destination: &mut SharedServerStats) {
+            self.shared.total.bytes_sent += bytes;
+            self.shared.last_sent = code;
+
+            if self.dirty {
+                self.sync_to(destination);
+            } else {
+                destination.total.bytes_sent = self.shared.total.bytes_sent;
+                destination.last_sent = code;
+            }
+        }
+
+        pub(super) fn received(
+            &mut self,
+            bytes: usize,
+            code: u8,
+            destination: &mut SharedServerStats,
+        ) {
+            self.shared.total.bytes_received += bytes;
+            self.shared.last_received = code;
+
+            if self.dirty {
+                self.sync_to(destination);
+            } else {
+                destination.total.bytes_received = self.shared.total.bytes_received;
+                destination.last_received = code;
+            }
         }
     }
 }
 
-impl Deref for ServerStats {
-    type Target = pgdog_stats::server::Stats;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for ServerStats {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
+use local::ServerStats;
 
 /// Connected server (shared globally).
 #[derive(Clone, Debug)]
-pub struct ConnectedServer {
-    pub stats: ServerStats,
-    pub addr: Address,
-    pub application_name: String,
+pub(crate) struct ConnectedServer {
+    pub(crate) stats: SharedServerStats,
+    pub(crate) addr: Address,
+    pub(crate) application_name: String,
 }
 
 /// Server statistics handle.
@@ -106,24 +164,37 @@ pub struct ConnectedServer {
 /// and a reference to shared stats for global visibility.
 /// Syncs local to shared on I/O operations.
 #[derive(Clone, Debug)]
-pub struct Stats {
+pub(crate) struct Stats {
     local: ServerStats,
     shared: Arc<Mutex<ConnectedServer>>,
 }
 
 impl Stats {
     /// Register new server with statistics.
-    pub fn connect(
+    pub(crate) fn connect(
         id: BackendPid,
         addr: &Address,
         params: &Parameters,
-        options: &ServerOptions,
         config: &Memory,
     ) -> Self {
-        let local = ServerStats::new(id, options, config);
+        let now = Instant::now();
+        let local = ServerStats::new(SharedServerStats {
+            id,
+            client_id: None,
+            state: State::Idle,
+            pool_id: 0,
+            created_at: now,
+            created_at_time: SystemTime::now(),
+            last_used: now,
+            last_healthcheck: None,
+            last_sent: 0,
+            last_received: 0,
+            memory: *MemoryStats::new(config),
+            total: SharedCounts::default(),
+        });
 
         let server = ConnectedServer {
-            stats: local,
+            stats: *local.shared(),
             addr: addr.clone(),
             application_name: params.get_default("application_name", "PgDog").to_owned(),
         };
@@ -134,91 +205,141 @@ impl Stats {
         Stats { local, shared }
     }
 
-    /// Sync local stats to shared (called on I/O operations).
-    #[inline]
-    fn sync_to_shared(&self) {
-        self.shared.lock().stats = self.local;
+    /// Copies all fields of SharedServerStats from the local copy to the shared copy and clears dirty.
+    fn sync_to_shared(&mut self) {
+        self.local.sync_to(&mut self.shared.lock().stats);
     }
 
     fn transaction_state(&mut self, now: Instant, state: State) {
-        self.local.total.transactions += 1;
+        let shared = self.local.shared_mut();
+        shared.total.transactions += 1;
+        shared.state = state;
+        shared.last_used = now;
+
         self.local.last_checkout.transactions += 1;
-        self.local.state = state;
-        self.local.last_used = now;
         if let Some(transaction_timer) = self.local.transaction_timer.take() {
             let duration = now.duration_since(transaction_timer);
-            self.local.total.transaction_time += duration;
             self.local.last_checkout.transaction_time += duration;
         }
         self.sync_to_shared();
     }
 
-    pub fn link_client(&mut self, client_name: &str, server_name: &str, id: FrontendPid) {
-        self.local.client_id = Some(id);
+    pub(crate) fn link_client(&mut self, client_name: &str, server_name: &str, id: FrontendPid) {
+        self.local.shared_mut().client_id = Some(id);
         if client_name != server_name {
             let mut guard = self.shared.lock();
-            guard.stats.client_id = self.local.client_id;
+            guard.stats.client_id = Some(id);
             guard.application_name.clear();
             guard.application_name.push_str(client_name);
         }
     }
 
-    pub fn parse_complete(&mut self) {
-        self.local.total.parse += 1;
+    pub(crate) fn parse_complete(&mut self) {
+        self.local.shared_mut().total.prepared_statements += 1;
         self.local.last_checkout.parse += 1;
-        self.local.total.prepared_statements += 1;
         self.local.last_checkout.prepared_statements += 1;
     }
 
     /// Overwrite how many prepared statements we have in the cache for stats.
-    pub fn set_prepared_statements(&mut self, size: usize) {
-        self.local.total.prepared_statements = size;
-        self.local.total.prepared_sync += 1;
+    pub(crate) fn set_prepared_statements(&mut self, size: usize) {
+        self.local.shared_mut().total.prepared_statements = size;
         self.local.last_checkout.prepared_sync += 1;
         self.sync_to_shared();
     }
 
-    pub fn close_many(&mut self, closed: usize, size: usize) {
-        self.local.total.prepared_statements = size;
-        self.local.total.close += closed;
+    pub(crate) fn close_many(&mut self, closed: usize, size: usize) {
+        self.local.shared_mut().total.prepared_statements = size;
         self.local.last_checkout.close += closed;
         self.sync_to_shared();
     }
 
-    pub fn copy_mode(&mut self) {
+    pub(crate) fn copy_mode(&mut self) {
         self.state(State::CopyMode);
     }
 
-    pub fn bind_complete(&mut self) {
-        self.local.total.bind += 1;
+    pub(crate) fn bind_complete(&mut self) {
         self.local.last_checkout.bind += 1;
     }
 
+    /// Record rows affected from a Postgres CommandComplete message.
+    pub(crate) fn rows_affected(&mut self, cmd: &CommandComplete) {
+        let Some(rows) = cmd.rows() else {
+            return;
+        };
+        match cmd.tag() {
+            "INSERT" => {
+                self.local.last_checkout.rows_inserted += rows;
+            }
+            "UPDATE" => {
+                self.local.last_checkout.rows_updated += rows;
+            }
+            "DELETE" => {
+                self.local.last_checkout.rows_deleted += rows;
+            }
+            "COPY" => {
+                self.local.last_checkout.rows_copied += rows;
+            }
+            _ => {}
+        }
+    }
+
+    /// Record a successfully executed statement classified by the query parser.
+    pub(crate) fn statement_completed(
+        &mut self,
+        statement_type: StatementType,
+        table_change: TableChange,
+    ) {
+        match statement_type {
+            StatementType::Ddl => {
+                self.local.last_checkout.ddl_commands += 1;
+            }
+            StatementType::Dml => {
+                self.local.last_checkout.dml_commands += 1;
+            }
+            StatementType::SessionControl | StatementType::TransactionControl => {}
+        }
+
+        match table_change {
+            TableChange::Created => {
+                self.local.last_checkout.tables_created += 1;
+            }
+            TableChange::Dropped(tables) => {
+                self.local.last_checkout.tables_dropped += tables as usize;
+            }
+            TableChange::None => {}
+        }
+    }
+
     /// A transaction has been completed.
-    pub fn transaction(&mut self, now: Instant) {
+    pub(crate) fn transaction(&mut self, now: Instant) {
         self.transaction_state(now, State::Idle);
     }
 
     /// Increment two-phase commit transaction count.
-    pub fn transaction_2pc(&mut self) {
+    pub(crate) fn transaction_2pc(&mut self) {
         self.local.last_checkout.transactions_2pc += 1;
-        self.local.total.transactions_2pc += 1;
     }
 
     /// Error occurred in a transaction.
-    pub fn transaction_error(&mut self, now: Instant) {
+    pub(crate) fn transaction_error(&mut self, now: Instant) {
         self.transaction_state(now, State::TransactionError);
     }
 
     /// An error occurred in general.
-    pub fn error(&mut self) {
-        self.local.total.errors += 1;
+    pub(crate) fn error(&mut self) {
+        self.local.shared_mut().total.errors += 1;
         self.local.last_checkout.errors += 1;
     }
 
+    /// Postgres disconnected this connection because it exceeded
+    /// `idle_in_transaction_session_timeout`.
+    pub(crate) fn idle_xact_timeout(&mut self) {
+        self.local.last_checkout.idle_xact_timeouts += 1;
+    }
+
     /// A query has been completed.
-    pub fn query(&mut self, now: Instant, idle_in_transaction: bool) {
-        self.local.total.queries += 1;
+    pub(crate) fn query(&mut self, now: Instant, idle_in_transaction: bool) {
+        self.local.shared_mut().total.queries += 1;
         self.local.last_checkout.queries += 1;
 
         if idle_in_transaction {
@@ -227,7 +348,6 @@ impl Stats {
 
         if let Some(query_timer) = self.local.query_timer.take() {
             let duration = now.duration_since(query_timer);
-            self.local.total.query_time += duration;
             self.local.last_checkout.query_time += duration;
         }
     }
@@ -238,10 +358,14 @@ impl Stats {
     }
 
     /// Manual state change.
-    pub fn state(&mut self, state: State) {
-        if self.local.state != state {
-            self.local.state = state;
-            if state == State::Active {
+    pub(crate) fn state(&mut self, state: State) {
+        if self.local.shared().state != state {
+            self.local.shared_mut().state = state;
+            if state == State::Active
+                && (self.local.transaction_timer.is_none()
+                    || self.local.query_timer.is_none()
+                    || self.local.idle_in_transaction_timer.is_some())
+            {
                 let now = Instant::now();
                 if self.local.transaction_timer.is_none() {
                     self.local.transaction_timer = Some(now);
@@ -253,62 +377,59 @@ impl Stats {
                 {
                     let elapsed = now.duration_since(idle_in_transaction_timer);
                     self.local.last_checkout.idle_in_transaction_time += elapsed;
-                    self.local.total.idle_in_transaction_time += elapsed;
                 }
             }
             self.sync_to_shared();
         }
     }
 
-    /// Send bytes to server - syncs to shared for real-time visibility.
-    pub fn send(&mut self, bytes: usize, code: u8) {
-        self.local.total.bytes_sent += bytes;
+    /// Send bytes to server.
+    /// If dirty is set, we copy all fields of SharedServerStats to the shared copy; otherwise, we only copy the byte count and the last message code.
+    pub(crate) fn send(&mut self, bytes: usize, code: u8) {
         self.local.last_checkout.bytes_sent += bytes;
-        self.local.last_sent = code;
-        self.sync_to_shared();
+        self.local.sent(bytes, code, &mut self.shared.lock().stats);
     }
 
-    /// Receive bytes from server - syncs to shared for real-time visibility.
-    pub fn receive(&mut self, bytes: usize, code: u8) {
-        self.local.total.bytes_received += bytes;
+    /// Receive bytes from server.
+    /// If dirty is set, we copy all fields of SharedServerStats to the shared copy; otherwise, we only copy the byte count and the last message code.
+    pub(crate) fn receive(&mut self, bytes: usize, code: u8) {
         self.local.last_checkout.bytes_received += bytes;
-        self.local.last_received = code;
-        self.sync_to_shared();
+        self.local
+            .received(bytes, code, &mut self.shared.lock().stats);
     }
 
     /// Track healthchecks.
-    pub fn healthcheck(&mut self) {
-        self.local.total.healthchecks += 1;
+    pub(crate) fn healthcheck(&mut self) {
+        let shared = self.local.shared_mut();
+        shared.total.healthchecks += 1;
+        shared.last_healthcheck = Some(Instant::now());
+
         self.local.last_checkout.healthchecks += 1;
-        self.local.last_healthcheck = Some(Instant::now());
         self.sync_to_shared();
     }
 
-    #[inline]
-    pub fn memory_used(&mut self, stats: MemoryStats) {
-        self.local.memory = *stats;
+    pub(crate) fn memory_used(&mut self, stats: MemoryStats) {
+        self.local.shared_mut().memory = *stats;
     }
 
-    #[inline]
-    pub fn cleaned(&mut self) {
+    pub(crate) fn cleaned(&mut self) {
         self.local.last_checkout.cleaned += 1;
-        self.local.total.cleaned += 1;
     }
 
     /// Track rollbacks.
-    pub fn rollback(&mut self) {
-        self.local.total.rollbacks += 1;
+    pub(crate) fn rollback(&mut self) {
+        self.local.shared_mut().total.rollbacks += 1;
         self.local.last_checkout.rollbacks += 1;
         self.sync_to_shared();
     }
 
     /// Server is closing.
     pub(super) fn disconnect(&self) {
-        STATS.write().remove(&self.local.id);
+        STATS.write().remove(&self.local.shared().id);
     }
 
     /// Reset last_checkout counts.
-    pub fn reset_last_checkout(&mut self) -> Counts {
+    pub(crate) fn reset_last_checkout(&mut self) -> Counts {
         let counts = self.local.last_checkout;
         self.local.last_checkout = Counts::default();
         counts
@@ -317,63 +438,103 @@ impl Stats {
     // Fast accessor methods - read from local, no locking.
 
     /// Get current state (local, no lock).
-    #[inline]
-    pub fn get_state(&self) -> State {
-        self.local.state
+    pub(crate) fn get_state(&self) -> State {
+        self.local.shared().state
     }
 
     /// Get created_at timestamp (local, no lock).
-    #[inline]
-    pub fn created_at(&self) -> Instant {
-        self.local.created_at
+    pub(crate) fn created_at(&self) -> Instant {
+        self.local.shared().created_at
     }
 
     /// Get last_used timestamp (local, no lock).
-    #[inline]
-    pub fn last_used(&self) -> Instant {
-        self.local.last_used
+    pub(crate) fn last_used(&self) -> Instant {
+        self.local.shared().last_used
     }
 
     /// Get last_healthcheck timestamp (local, no lock).
-    #[inline]
-    pub fn last_healthcheck(&self) -> Option<Instant> {
-        self.local.last_healthcheck
+    pub(crate) fn last_healthcheck(&self) -> Option<Instant> {
+        self.local.shared().last_healthcheck
     }
 
     /// Get pool_id (local, no lock).
-    #[inline]
-    pub fn pool_id(&self) -> u64 {
-        self.local.pool_id
+    #[cfg(test)]
+    pub(crate) fn pool_id(&self) -> u64 {
+        self.local.shared().pool_id
     }
 
     /// Set pool_id.
-    #[inline]
-    pub fn set_pool_id(&mut self, pool_id: u64) {
-        self.local.pool_id = pool_id;
-        self.shared.lock().stats.pool_id = pool_id;
+    pub(crate) fn set_pool_id(&mut self, pool_id: u64) {
+        self.local.shared_mut().pool_id = pool_id;
+        self.sync_to_shared();
     }
 
     /// Get total counts (local, no lock).
-    #[inline]
-    pub fn total(&self) -> Counts {
-        self.local.total
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> SharedCounts {
+        self.local.shared().total
     }
 
     /// Get last_checkout counts (local, no lock).
-    #[inline]
-    pub fn last_checkout(&self) -> Counts {
+    #[cfg(test)]
+    pub(crate) fn last_checkout(&self) -> Counts {
         self.local.last_checkout
     }
 
     /// Clear client_id.
-    #[inline]
-    pub fn clear_client_id(&mut self) {
-        self.local.client_id = None;
+    pub(crate) fn clear_client_id(&mut self) {
+        self.local.shared_mut().client_id = None;
     }
 
     /// Legacy update method - syncs local to shared.
-    #[inline]
-    pub fn update(&self) {
+    pub(crate) fn update(&mut self) {
         self.sync_to_shared();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::router::parser::{StatementType, TableChange};
+
+    fn stats() -> Stats {
+        Stats::connect(
+            BackendPid::for_test(1),
+            &Address::default(),
+            &Parameters::default(),
+            &Memory::default(),
+        )
+    }
+
+    #[test]
+    fn copy_rows_are_counted() {
+        let mut stats = stats();
+        stats.rows_affected(&CommandComplete::from_str("COPY 42"));
+
+        assert_eq!(stats.last_checkout().rows_copied, 42);
+    }
+
+    #[test]
+    fn parsed_statement_metrics_are_counted() {
+        let mut stats = stats();
+        stats.statement_completed(StatementType::Dml, TableChange::None);
+        stats.statement_completed(StatementType::Ddl, TableChange::Created);
+        stats.statement_completed(StatementType::Ddl, TableChange::Dropped(2));
+
+        assert_eq!(stats.last_checkout().dml_commands, 1);
+        assert_eq!(stats.last_checkout().ddl_commands, 2);
+        assert_eq!(stats.last_checkout().tables_created, 1);
+        assert_eq!(stats.last_checkout().tables_dropped, 2);
+    }
+
+    #[test]
+    fn shared_copy_shows_query_after_the_next_send() {
+        let mut stats = stats();
+        stats.query(Instant::now(), false);
+        assert_eq!(stats.shared.lock().stats.total.queries, 0);
+
+        stats.send(10, b'Q');
+
+        assert_eq!(stats.shared.lock().stats.total.queries, 1);
     }
 }

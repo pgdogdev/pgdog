@@ -6,13 +6,13 @@ use tracing::{error, warn};
 
 /// Load balancer target ban.
 #[derive(Clone, Debug)]
-pub struct Ban {
+pub(crate) struct Ban {
     inner: Arc<RwLock<BanInner>>,
     pool: Pool,
 }
 
 #[derive(Debug, Copy, Clone)]
-pub enum UnbanReason {
+pub(crate) enum UnbanReason {
     AllTargetsBanned,
     Expired,
     Manual,
@@ -38,12 +38,26 @@ impl Ban {
     }
 
     /// Check if the database is banned.
-    pub fn banned(&self) -> bool {
+    pub(crate) fn banned(&self) -> bool {
         self.inner.read().ban.is_some()
     }
 
+    /// Carry manual ban over to the new ban state.
+    pub(crate) fn carry_manual_ban(&self, from: &Self) {
+        let ban = from
+            .inner
+            .read()
+            .ban
+            .as_ref()
+            .filter(|ban| ban.error == Error::ManualBan)
+            .cloned();
+        if let Some(ban) = ban {
+            self.inner.write().ban = Some(ban);
+        }
+    }
+
     /// Get ban error, if any.
-    pub fn error(&self) -> Option<Error> {
+    pub(crate) fn error(&self) -> Option<Error> {
         self.inner.read().ban.as_ref().map(|b| b.error)
     }
 
@@ -51,7 +65,7 @@ impl Ban {
     ///
     /// Returns `None` when the pool isn't banned or the ban is manual, since
     /// manual bans never expire on their own.
-    pub fn time_remaining(&self, now: Instant) -> Option<Duration> {
+    pub(crate) fn time_remaining(&self, now: Instant) -> Option<Duration> {
         self.inner.read().ban.as_ref().and_then(|ban| {
             if ban.error == Error::ManualBan {
                 None
@@ -70,7 +84,7 @@ impl Ban {
     /// used as an operand but it's only used for logging.
     /// We should unify methods and provide one public interface to this.
     ///
-    pub fn unban(&self, manual_check: bool, reason: UnbanReason) {
+    pub(crate) fn unban(&self, manual_check: bool, reason: UnbanReason) {
         let mut guard = self.inner.upgradable_read();
         if let Some(ref ban) = guard.ban {
             let mut unbanned = false;
@@ -87,13 +101,8 @@ impl Ban {
         }
     }
 
-    /// Get reference to the connection pool.
-    pub fn pool(&self) -> &Pool {
-        &self.pool
-    }
-
     /// Ban the database for the ban_timeout duration.
-    pub fn ban(&self, error: Error, ban_timeout: Duration) -> bool {
+    pub(crate) fn ban(&self, error: Error, ban_timeout: Duration) -> bool {
         let created_at = Instant::now();
         let mut guard = self.inner.upgradable_read();
 
@@ -151,7 +160,7 @@ impl Ban {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct BanEntry {
     created_at: Instant,
     error: Error,
@@ -278,7 +287,7 @@ mod tests {
     fn test_pool_reference() {
         let pool = Pool::new_test();
         let ban = Ban::new(&pool);
-        assert_eq!(ban.pool().id(), pool.id());
+        assert_eq!(ban.pool.id(), pool.id());
     }
 
     #[test]
@@ -290,9 +299,9 @@ mod tests {
         let ban_clone3 = ban.clone();
 
         let success_count = Arc::new(AtomicUsize::new(0));
-        let success1 = success_count.clone();
-        let success2 = success_count.clone();
-        let success3 = success_count.clone();
+        let success1 = Arc::clone(&success_count);
+        let success2 = Arc::clone(&success_count);
+        let success3 = Arc::clone(&success_count);
 
         let h1 = thread::spawn(move || {
             if ban_clone1.ban(Error::ServerError, Duration::from_secs(1)) {
@@ -352,9 +361,9 @@ mod tests {
         let ban_clone3 = ban.clone();
 
         let unban_count = Arc::new(AtomicUsize::new(0));
-        let count1 = unban_count.clone();
-        let count2 = unban_count.clone();
-        let count3 = unban_count.clone();
+        let count1 = Arc::clone(&unban_count);
+        let count2 = Arc::clone(&unban_count);
+        let count3 = Arc::clone(&unban_count);
 
         let h1 = thread::spawn(move || {
             let now = Instant::now();

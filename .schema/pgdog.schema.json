@@ -13,6 +13,14 @@
         "user": "admin"
       }
     },
+    "cross_shard_fetch": {
+      "description": "Limits for the the amount of rows/data that PgDog fetches from the shards for cross-shard subqueries, CTEs and JOINs.",
+      "$ref": "#/$defs/CrossShardFetch",
+      "default": {
+        "size_limit": 104857600,
+        "timeout": 30000
+      }
+    },
     "databases": {
       "description": "Database settings configure which databases PgDog is managing. This is a TOML list of hosts, ports, and other settings like database roles (primary or replica).\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/databases/>",
       "type": "array",
@@ -25,12 +33,12 @@
       "description": "General settings are relevant to the operations of the pooler itself, or apply to all database pools.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/>",
       "$ref": "#/$defs/General",
       "default": {
+        "auth_token_cache_size": 1000,
         "auth_type": "scram",
+        "background_workers": 0,
         "ban_replica_lag": 9223372036854775807,
         "ban_replica_lag_bytes": 9223372036854775807,
         "ban_timeout": 300000,
-        "broadcast_address": null,
-        "broadcast_port": 6433,
         "canonicalize_type_information": false,
         "checkout_timeout": 5000,
         "client_connection_recovery": "drop",
@@ -44,7 +52,6 @@
         "cross_shard_disabled": false,
         "cutover_last_transaction_delay": 1000,
         "cutover_replication_lag_threshold": 0,
-        "cutover_save_config": false,
         "cutover_timeout": 30000,
         "cutover_timeout_action": "abort",
         "cutover_traffic_stop_threshold": 1000000,
@@ -59,6 +66,7 @@
         "idle_healthcheck_delay": 5000,
         "idle_healthcheck_interval": 30000,
         "idle_timeout": 60000,
+        "listen_backlog": 1024,
         "load_balancing_strategy": "random",
         "load_schema": "auto",
         "log_connections": true,
@@ -76,21 +84,27 @@
         "mirror_exposure": 1.0,
         "mirror_queue": 128,
         "omnisharded_sticky": false,
+        "openmetrics_host": "0.0.0.0",
         "openmetrics_namespace": null,
         "openmetrics_port": null,
         "passthrough_auth": "disabled",
+        "passthrough_auth_debounce_delay": 1000,
         "pooler_mode": "transaction",
         "port": 6432,
         "prepared_statements": "extended",
         "prepared_statements_limit": 9223372036854775807,
         "prepared_statements_memory_limit": 0,
+        "prepared_statements_limit": 5000,
+        "prepared_statements_ttl": null,
+        "prepared_statements_ttl_jitter": 30000,
         "pub_sub_channel_size": 0,
         "query_cache_limit": 1000,
+        "query_cancellation_timeout": 5000,
         "query_log": null,
         "query_log_stdout": false,
         "query_parser": "auto",
         "query_parser_enabled": false,
-        "query_parser_engine": "pg_query_protobuf",
+        "query_parser_engine": "pg_query_raw",
         "query_size_limit": null,
         "query_size_limit_action": "warn",
         "query_timeout": 9223372036854775807,
@@ -98,10 +112,12 @@
         "read_write_strategy": "conservative",
         "regex_parser_limit": 1000,
         "reload_schema_on_ddl": true,
+        "require_healthcheck_on_discovery": false,
         "resharding_copy_format": "binary",
         "resharding_copy_retry_max_attempts": 5,
         "resharding_copy_retry_min_delay": 1000,
         "resharding_parallel_copies": 1,
+        "resharding_parallel_within_table_copies": 1,
         "resharding_replication_retry_max_attempts": 5,
         "resharding_replication_retry_min_delay": 1000,
         "rollback_timeout": 5000,
@@ -130,6 +146,19 @@
         "unique_id_function": "standard",
         "unique_id_min": 0,
         "workers": 2
+      }
+    },
+    "load_balancer": {
+      "description": "Load balancer settings.",
+      "$ref": "#/$defs/LoadBalancer",
+      "default": {
+        "label_fallback": null,
+        "lsn_fallback": null,
+        "lsn_wait": {
+          "enabled": null,
+          "interval": null,
+          "timeout": null
+        }
       }
     },
     "memory": {
@@ -176,7 +205,8 @@
         "endpoint": null,
         "headers": {},
         "namespace": null,
-        "push_interval": 0
+        "push_interval": 0,
+        "temporality": "delta"
       }
     },
     "plugins": {
@@ -214,14 +244,37 @@
         "pg_dump_path": "pg_dump"
       }
     },
+    "resharding": {
+      "$ref": "#/$defs/Resharding",
+      "default": {
+        "cutover_traffic_stop_check_interval": 1000,
+        "post_data_validation": "during_replication",
+        "replication_slot_drop_timeout": 30000,
+        "replication_status_interval": 1000,
+        "retry_delay": 1000,
+        "retry_max_attempts": 10,
+        "state_heartbeat_interval": 5000,
+        "tcp": {
+          "congestion_control": null,
+          "interval": null,
+          "keepalive": true,
+          "retries": null,
+          "time": null,
+          "user_timeout": null
+        },
+        "two_pc_cleanup_timeout": 600000
+      }
+    },
     "rewrite": {
       "description": "Controls PgDog's automatic SQL rewrites for sharded databases. It affects sharding key updates and multi-tuple inserts.\n\n**Note:** Consider enabling two-phase commit when either feature is set to `rewrite`. Without it, rewrites are committed shard-by-shard and can leave partial changes if a transaction fails.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/rewrite/>",
       "$ref": "#/$defs/Rewrite",
       "default": {
         "enabled": false,
+        "non_deterministic_functions": "ignore",
         "primary_key": "ignore",
         "shard_key": "error",
-        "split_inserts": "error"
+        "split_inserts": "error",
+        "subqueries": "ignore"
       }
     },
     "sharded_mappings": {
@@ -318,6 +371,11 @@
           "description": "Plaintext password.",
           "type": "string",
           "const": "plain"
+        },
+        {
+          "description": "RDS IAM, Azure Workload Identity or GCP IAM.",
+          "type": "string",
+          "const": "external_token"
         }
       ]
     },
@@ -355,6 +413,27 @@
           "const": "binary"
         }
       ]
+    },
+    "CrossShardFetch": {
+      "description": "Limits for the rows/data that PgDog fetches from the shards for cross-shard subqueries, CTEs and JOINs.\n\n**Note:** we keep these rows in memory until sending the rows to the shards as parameters within unnest funcs in the outer statement.",
+      "type": "object",
+      "properties": {
+        "size_limit": {
+          "description": "Maximum size in bytes of the rows that PgDog fetches for a singular cross-shard subquery, CTE or JOIN.\nIf the rows are larger, PgDog cancels the query on the shards and returns an error to the client.\n\n**Note:** Statements with fetched rows close to 1 GB will fail even with a limit that's higher.\n          This is because PgDog sends the fetched rows to the shards in one Bind message, and Postgres rejects Bind messages over 1 GB.\n\n_Default:_ `104857600` (100 MB)",
+          "type": "integer",
+          "format": "uint",
+          "default": 104857600,
+          "minimum": 0
+        },
+        "timeout": {
+          "description": "Maximum time in milliseconds that PgDog waits for the shards to return all rows for a singular cross-shard subquery, CTE or JOIN.\nIf the shards take longer, PgDog cancels the query on the shards and returns an error to the client.\n\n**Note:** `query_timeout` in `[general]` also applies to the whole statement; the shorter of the two timeouts will be in effect.\n\n_Default:_ `30000`",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30000,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     },
     "CutoverTimeoutAction": {
       "description": "Action to take when the cutover timeout is reached during online resharding.",
@@ -420,6 +499,37 @@
           "format": "uint64",
           "minimum": 0
         },
+        "idle_timeout_primary": {
+          "description": "Idle connection timeout for the primary database in the cluster.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "idle_timeout_replica": {
+          "description": "Idle connection timeout for the replica databases in the cluster.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "label_required": {
+          "description": "Only queries containing labels will be routed to this replica.",
+          "type": "boolean",
+          "default": false
+        },
+        "labels": {
+          "description": "Labels.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
         "lb_weight": {
           "description": "Used for weighted load balancing.",
           "type": "integer",
@@ -446,6 +556,24 @@
           "format": "uint",
           "minimum": 0
         },
+        "min_pool_size_primary": {
+          "description": "Minimum pool size for the primary database in the cluster.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "min_pool_size_replica": {
+          "description": "Minimum pool size for the replica databases in the cluster.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
         "name": {
           "description": "Name of your database. Clients that connect to PgDog will need to use this name to refer to the database. For multiple entries that are part of the same cluster, use the same value.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/databases/#name>",
           "type": "string"
@@ -459,6 +587,24 @@
         },
         "pool_size": {
           "description": "Overrides the [`default_pool_size`](https://docs.pgdog.dev/configuration/pgdog.toml/general/#default_pool_size) setting. All connection pools for this database will open at most this many connections to Postgres.\n\n**Note:** We strongly recommend keeping this value well below the supported connections of the backend database(s) to allow connections for maintenance in high load scenarios.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/databases/#pool_size>",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "pool_size_primary": {
+          "description": "Maximum pool size for the primary database in the cluster.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "pool_size_replica": {
+          "description": "Maximum pool size for the replica databases in the cluster.",
           "type": [
             "integer",
             "null"
@@ -536,6 +682,38 @@
           "format": "uint64",
           "minimum": 0
         },
+        "tls_server_ca_certificate": {
+          "description": "Overrides the `tls_server_ca_certificate` setting: the CA bundle used to\nverify this server's certificate.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tls_server_certificate": {
+          "description": "Overrides the `tls_server_certificate` setting: the client certificate PgDog\npresents to this server (mTLS). Must be set together with `tls_server_private_key`;\nwhen set, the pair replaces the `[general]` pair for this database.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tls_server_private_key": {
+          "description": "Overrides the `tls_server_private_key` setting: the private key for\n`tls_server_certificate`. Must be set together with `tls_server_certificate`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tls_verify": {
+          "description": "Overrides the `tls_verify` setting for connections to this database.\nUseful when servers in the same cluster require different TLS settings,\ne.g., managed databases where each instance has its own CA.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsVerifyMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "user": {
           "description": "Name of the PostgreSQL user to connect with when creating backend connections from PgDog to Postgres. If not set, this defaults to `name` in users.toml.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/databases/#user>",
           "type": [
@@ -596,10 +774,24 @@
       "description": "General settings are relevant to the operations of the pooler itself, or apply to all database pools.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/>",
       "type": "object",
       "properties": {
+        "auth_token_cache_size": {
+          "description": "Size of the client token passthrough cache.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 1000,
+          "minimum": 0
+        },
         "auth_type": {
           "description": "What kind of authentication mechanism to use for client connections.\n\n_Default:_ `scram`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#auth_type>",
           "$ref": "#/$defs/AuthType",
           "default": "scram"
+        },
+        "background_workers": {
+          "description": "Maximum number of background workers, used for executing blocking tasks. We typically offload CPU-intensive workloads here.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
         },
         "ban_replica_lag": {
           "description": "Ban a replica from serving read queries if its replication lag (in milliseconds) exceeds this threshold.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#ban_replica_lag>",
@@ -620,22 +812,6 @@
           "type": "integer",
           "format": "uint64",
           "default": 300000,
-          "minimum": 0
-        },
-        "broadcast_address": {
-          "description": "Broadcast IP address used for multi-instance coordination (e.g., schema cache invalidation across nodes).",
-          "type": [
-            "string",
-            "null"
-          ],
-          "format": "ipv4"
-        },
-        "broadcast_port": {
-          "description": "UDP port used for multi-instance broadcast coordination.",
-          "type": "integer",
-          "format": "uint16",
-          "default": 6433,
-          "maximum": 65535,
           "minimum": 0
         },
         "canonicalize_type_information": {
@@ -720,11 +896,6 @@
           "format": "uint64",
           "default": 0,
           "minimum": 0
-        },
-        "cutover_save_config": {
-          "description": "Save the swapped configuration to disk after a traffic cutover. When enabled, PgDog will backup both configuration files as `pgdog.bak.toml` and `users.bak.toml`, and write the new configuration to `pgdog.toml` and `users.toml`.\n\n_Default:_ `false`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#cutover_save_config>",
-          "type": "boolean",
-          "default": false
         },
         "cutover_timeout": {
           "description": "Maximum amount of time (in milliseconds) to wait for the cutover thresholds to be met. If exceeded, PgDog will take the action specified by `cutover_timeout_action`.\n\n_Default:_ `30000`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#cutover_timeout>",
@@ -820,6 +991,13 @@
           "type": "integer",
           "format": "uint64",
           "default": 60000,
+          "minimum": 0
+        },
+        "listen_backlog": {
+          "description": "Maximum length of the queue of pending (not yet accepted) client connections,\npassed to `listen(2)`. The kernel caps the effective value at `net.core.somaxconn`,\nso raise both together. Increase this to absorb connection storms, e.g. a large\nclient fleet reconnecting at once after a rolling deploy.\n\n**Note:** This setting cannot be changed at runtime.\n\n_Default:_ `1024`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#listen_backlog>",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1024,
           "minimum": 0
         },
         "load_balancing_strategy": {
@@ -928,6 +1106,11 @@
           "type": "boolean",
           "default": false
         },
+        "openmetrics_host": {
+          "description": "The IP address of the local network interface the OpenMetrics HTTP endpoint will bind to.\n\n**Note:** This setting cannot be changed at runtime.\n\n_Default:_ `0.0.0.0`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#openmetrics_host>",
+          "type": "string",
+          "default": "0.0.0.0"
+        },
         "openmetrics_namespace": {
           "description": "Prefix added to all metric names exposed via the OpenMetrics endpoint.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#openmetrics_namespace>",
           "type": [
@@ -950,6 +1133,13 @@
           "$ref": "#/$defs/PassthroughAuth",
           "default": "disabled"
         },
+        "passthrough_auth_debounce_delay": {
+          "description": "Passthrough auth debounce delay.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 1000,
+          "minimum": 0
+        },
         "pooler_mode": {
           "description": "Default pooler mode to use for database pools.\n\n_Default:_ `transaction`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#pooler_mode>",
           "$ref": "#/$defs/PoolerMode",
@@ -965,14 +1155,31 @@
         },
         "prepared_statements": {
           "description": "Enables support for prepared statements.\n\n_Default:_ `extended`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#prepared_statements>",
-          "$ref": "#/$defs/PreparedStatements",
+          "$ref": "#/$defs/PreparedStatementsLevel",
           "default": "extended"
         },
         "prepared_statements_limit": {
           "description": "Number of prepared statements that will be allowed for each server connection.\n\n**Note:** If this limit is reached, the least used statement is closed and replaced with the newest one. Additionally, any unused statements in the global cache above this limit will be removed.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#prepared_statements_limit>",
           "type": "integer",
           "format": "uint",
-          "default": 9223372036854775807,
+          "default": 5000,
+          "minimum": 0
+        },
+        "prepared_statements_ttl": {
+          "description": "How long a prepared statement is allowed to stay prepared on a server connection, in milliseconds.\n\n**Note:** Expired statements are closed and prepared again the next time they are used. This stops stale execution plans from staying in Postgres. Omit or set to `0` to let statements stay prepared forever.\n\n_Default:_ `None` (disabled)\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#prepared_statements_ttl>",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "prepared_statements_ttl_jitter": {
+          "description": "Maximum random adjustment applied to `prepared_statements_ttl` per prepared\nstatement, in milliseconds. Each statement expires at a point sampled uniformly\nfrom `[ttl - jitter, ttl + jitter]`, chosen once when the statement is prepared.\n\n**Note:** Clients run their whole statement set together, so a small jitter\nleaves them expiring in lockstep for hours. Keep this at a meaningful fraction\nof the TTL.\n\n_Default:_ `30000` (30 seconds)\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#prepared_statements_ttl_jitter>",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30000,
           "minimum": 0
         },
         "prepared_statements_memory_limit": {
@@ -994,6 +1201,13 @@
           "type": "integer",
           "format": "uint",
           "default": 1000,
+          "minimum": 0
+        },
+        "query_cancellation_timeout": {
+          "description": "Maximum time in milliseconds to connect, send a query cancellation request,\nand wait for Postgres to close the cancellation connection.\n\n_Default:_ `5000`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#query_cancellation_timeout>",
+          "type": "integer",
+          "format": "uint64",
+          "default": 5000,
           "minimum": 0
         },
         "query_log": {
@@ -1022,7 +1236,7 @@
         "query_parser_engine": {
           "description": "Underlying parser implementation used to analyze SQL queries.",
           "$ref": "#/$defs/QueryParserEngine",
-          "default": "pg_query_protobuf"
+          "default": "pg_query_raw"
         },
         "query_size_limit": {
           "description": "Maximum size, in bytes, of a query message (`Query` or `Parse`)\nreceived from a client, including the 5-byte message header.\nProtects the query parser from very large SQL texts; other\nprotocol messages (e.g. `Bind`, `CopyData`) are not affected.\nDepending on the setting `query_size_limit_action` oversized messages are\neither logged or blocked.\n\n_Default:_ `None` (disabled)\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#query_size_limit>",
@@ -1068,6 +1282,11 @@
           "type": "boolean",
           "default": true
         },
+        "require_healthcheck_on_discovery": {
+          "description": "Should newly added servers require a successful healthcheck before serving traffic?\n\n_Default_: `false`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#require_healthcheck_on_discovery>",
+          "type": "boolean",
+          "default": false
+        },
         "resharding_copy_format": {
           "description": "Which format to use for `COPY` statements during resharding.\n\n**Note:** Text format is required when migrating from `INTEGER` to `BIGINT` primary keys during resharding.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#resharding_copy_format>",
           "$ref": "#/$defs/CopyFormat",
@@ -1089,6 +1308,13 @@
         },
         "resharding_parallel_copies": {
           "description": "How many parallel copies to launch, irrespective of the number of available replicas.",
+          "type": "integer",
+          "format": "uint",
+          "default": 1,
+          "minimum": 0
+        },
+        "resharding_parallel_within_table_copies": {
+          "description": "How many source copies we'll launch for a singular table copy.\nRecommended when dealing with TOAST-heavy tables, which usually\ncost multiple disk reads and bound the stream by read latency,\nespecially with a cold cache.\n\nWhen used effectively, this will massively speed up table copies\nby a factor of what this is set to (e.g., 30x, depending on disk IOPS),\nfully utilizing the disk IOPS.",
           "type": "integer",
           "format": "uint",
           "default": 1,
@@ -1303,6 +1529,59 @@
         }
       ]
     },
+    "LabelFallback": {
+      "description": "What to do with a read when no replica has the label from its `pgdog_label` comment.",
+      "oneOf": [
+        {
+          "description": "Fail the read (default).",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "Ignore the label and route the read like a read without a label.",
+          "type": "string",
+          "const": "any"
+        }
+      ]
+    },
+    "LoadBalancer": {
+      "description": "Load balancer settings.",
+      "type": "object",
+      "properties": {
+        "label_fallback": {
+          "description": "What to do with a read when no replica has the label from its `pgdog_label` comment.\n\n_Default:_ `error`",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LabelFallback"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lsn_fallback": {
+          "description": "What to do with a read when no replica has reached the LSN from its `pgdog_lsn` comment.\n\n_Default:_ `primary`",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LsnFallback"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lsn_wait": {
+          "description": "Hold reads until a replica reaches the LSN from their `pgdog_lsn` comment.",
+          "$ref": "#/$defs/LsnWait",
+          "default": {
+            "enabled": null,
+            "interval": null,
+            "timeout": null
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "LoadBalancingStrategy": {
       "description": "Which strategy to use for load balancing read queries.\n\nNote: See [load balancer](https://docs.pgdog.dev/features/load-balancer/) for more details.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#load_balancing_strategy>",
       "oneOf": [
@@ -1382,6 +1661,53 @@
           "const": "shard"
         }
       ]
+    },
+    "LsnFallback": {
+      "description": "What to do with a read when no replica has reached the LSN from its `pgdog_lsn` comment.",
+      "oneOf": [
+        {
+          "description": "Send the read to the primary (default), ignoring `read_write_split` setting",
+          "type": "string",
+          "const": "primary"
+        },
+        {
+          "description": "Fail the read, unless other settings enable primary for reads.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    },
+    "LsnWait": {
+      "description": "Hold reads in the load balancer until a replica reaches the LSN from their `pgdog_lsn` comment.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Wait for a replica to reach the LSN before `lsn_fallback` applies.\n\n_Default:_ `false`",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "interval": {
+          "description": "How often the LSN monitor checks a replica while reads wait for it, in milliseconds.\n\n_Default:_ `10`",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "timeout": {
+          "description": "How long a read waits for a replica to reach the LSN, in milliseconds.\n\n_Default:_ `1000`",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     },
     "Memory": {
       "description": "Memory settings manage buffer allocations that PgDog uses during network I/O operations and task execution.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/memory/>",
@@ -1552,9 +1878,29 @@
           "format": "uint64",
           "default": 10000,
           "minimum": 0
+        },
+        "temporality": {
+          "description": "How counters are reported to the OTLP endpoint.\n\n**Note:** If we send `delta`, GCP and Prometheus reject the counters.\nUse `cumulative` for GCP and Prometheus.\n\n_Default:_ `delta`\n\n_Options:_ `delta`, `cumulative`",
+          "$ref": "#/$defs/OtelTemporality",
+          "default": "delta"
         }
       },
       "additionalProperties": false
+    },
+    "OtelTemporality": {
+      "description": "How PgDog reports counters to the OTLP endpoint.",
+      "oneOf": [
+        {
+          "description": "Send the change since the previous push (default).",
+          "type": "string",
+          "const": "delta"
+        },
+        {
+          "description": "Send the running total and the time PgDog started counting.",
+          "type": "string",
+          "const": "cumulative"
+        }
+      ]
     },
     "PassthroughAuth": {
       "description": "toggle automatic creation of connection pools given the user name, database and password.\n\nSee [passthrough authentication](https://docs.pgdog.dev/features/authentication/#passthrough-authentication).\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#passthrough_auth>",
@@ -1627,7 +1973,16 @@
         }
       ]
     },
-    "PreparedStatements": {
+    "PostDataValidationStage": {
+      "type": "string",
+      "enum": [
+        "off",
+        "during_replication",
+        "before_cutover",
+        "after_cutover"
+      ]
+    },
+    "PreparedStatementsLevel": {
       "description": "prepared statement support mode.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/general/#prepared_statements>",
       "oneOf": [
         {
@@ -1663,7 +2018,7 @@
         "engine": {
           "description": "Query parser engine used.",
           "$ref": "#/$defs/QueryParserEngine",
-          "default": "pg_query_protobuf"
+          "default": "pg_query_raw"
         },
         "level": {
           "description": "Query parser level.",
@@ -1680,12 +2035,12 @@
       "description": "Underlying parser implementation used to analyze SQL queries.",
       "oneOf": [
         {
-          "description": "Use the protobuf parse tree from `pg_query` (default).",
+          "description": "Use the protobuf parse tree from `pg_query`.",
           "type": "string",
           "const": "pg_query_protobuf"
         },
         {
-          "description": "Use the raw JSON parse tree from `pg_query`.",
+          "description": "Use the raw JSON parse tree from `pg_query` (default).",
           "type": "string",
           "const": "pg_query_raw"
         }
@@ -1758,6 +2113,12 @@
           "description": "Routes all queries to the primary by default. Replicas are used only when a\nquery explicitly opts in (`SET pgdog.role`, `SET LOCAL pgdog.role`, or a\n`/* pgdog_role: replica */` comment); those opt-in reads go to the replicas.",
           "type": "string",
           "const": "prefer_primary"
+        },
+        {
+          "description": "Include primary if all replicas are lagging.",
+          "type": "string",
+          "const": "include_primary_if_replica_lag",
+          "deprecated": true
         }
       ]
     },
@@ -1805,6 +2166,77 @@
         }
       }
     },
+    "Resharding": {
+      "type": "object",
+      "properties": {
+        "cutover_traffic_stop_check_interval": {
+          "description": "How often, in milliseconds, a cutover compares the replication lag\nwith `cutover_traffic_stop_threshold`.\n_Default:_ `1000` (1 second)",
+          "type": "integer",
+          "format": "uint64",
+          "default": 1000,
+          "minimum": 0
+        },
+        "post_data_validation": {
+          "$ref": "#/$defs/PostDataValidationStage",
+          "default": "during_replication"
+        },
+        "replication_slot_drop_timeout": {
+          "description": "How long, in milliseconds, pgdog waits for one replication slot to drop\nwhen a resharding run cleans up. On timeout, the cleanup fails.\n_Default:_ `30000` (30 seconds)",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30000,
+          "minimum": 0
+        },
+        "replication_status_interval": {
+          "description": "How often, in milliseconds, replication updates its task status\nwith the current progress and lag.\n_Default:_ `1000` (1 second)",
+          "type": "integer",
+          "format": "uint64",
+          "default": 1000,
+          "minimum": 0
+        },
+        "retry_delay": {
+          "description": "How long, in milliseconds, a failed resharding operation waits before\neach retry.\n_Default:_ `1000` (1 second)",
+          "type": "integer",
+          "format": "uint64",
+          "default": 1000,
+          "minimum": 0
+        },
+        "retry_max_attempts": {
+          "description": "How many times a failed resharding operation is retried. `0` retries\nforever.\n_Default:_ `10`",
+          "type": "integer",
+          "format": "uint",
+          "default": 10,
+          "minimum": 0
+        },
+        "state_heartbeat_interval": {
+          "description": "How often, in milliseconds, a resharding state run\nis checked and the connection is updated.\n_Default:_ `5000` (5 seconds)",
+          "type": "integer",
+          "format": "uint64",
+          "default": 5000,
+          "minimum": 0
+        },
+        "tcp": {
+          "description": "TCP settings of all resharding connections: copy, replication and the\nresharding state.\nFields not set here take these defaults:\nkeep-alive after 60 s idle, every 15 s, 4 probes;\n`user_timeout` 120 s (2 minutes)",
+          "$ref": "#/$defs/Tcp",
+          "default": {
+            "congestion_control": null,
+            "interval": null,
+            "keepalive": true,
+            "retries": null,
+            "time": null,
+            "user_timeout": null
+          }
+        },
+        "two_pc_cleanup_timeout": {
+          "description": "How long, in milliseconds, a table copy waits for a failed 2PC commit\nto be committed or rolled back. On timeout, the copy fails.\n_Default:_ `600000` (10 minutes)",
+          "type": "integer",
+          "format": "uint64",
+          "default": 600000,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "Rewrite": {
       "description": "Controls PgDog's automatic SQL rewrites for sharded databases. It affects sharding key updates and multi-tuple inserts.\n\n**Note:** Consider enabling [two-phase commit](https://docs.pgdog.dev/features/sharding/2pc/) when either feature is set to `rewrite`. Without it, rewrites are committed shard-by-shard and can leave partial changes if a transaction fails.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/rewrite/>",
       "type": "object",
@@ -1813,6 +2245,11 @@
           "description": "Enables/disables the query rewrite engine.\n\n_Default:_ `false`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/rewrite/#enabled>",
           "type": "boolean",
           "default": false
+        },
+        "non_deterministic_functions": {
+          "description": "Behavior when an `INSERT` is headed to an omnisharded table using a function (such as date-time functions)\nthat will not be consistent when performing the functions separately on each shard.\nThus, it re-writes all such functions before performing the `INSERT` with constant values to maintain consistency.\n\nIt also handles re-writing `NOW()` (and other funtions that rely on transaction start time) to be consistent\nwithin a transaction. This is especially important when we write such a function to multiple Shards in a singular transaction.\n\nExample: `NOW()` is re-written to `2026-09-15 18:14:09.123456-05` (or whatever the current time is)\nbefore performing the individual `INSERT` operations.\n\nThis applies to both `DEFAULT` table schema and functions called within a VALUES list of an `INSERT`.\n\n`ignore` allows the `INSERT` without modification.\n\n_Default:_ `ignore`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/rewrite/#non_deterministic_functions>",
+          "$ref": "#/$defs/RewriteMode",
+          "default": "ignore"
         },
         "primary_key": {
           "description": "Behavior for `INSERT` missing a `BIGINT` primary key: `error` rejects, `rewrite` auto-injects `pgdog.unique_id()`, `ignore` allows without modification.\n\n_Default:_ `ignore`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/rewrite/#primary_key>",
@@ -1828,6 +2265,11 @@
           "description": "Behavior for multi-row `INSERT` on sharded tables: `error` rejects, `rewrite` distributes rows to their shards, `ignore` forwards unchanged.\n\n_Default:_ `error`\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/rewrite/#split_inserts>",
           "$ref": "#/$defs/RewriteMode",
           "default": "error"
+        },
+        "subqueries": {
+          "description": "Behavior for queries containing subqueries: `rewrite` executes the subquery separately and injects its results into the outer query\n\n**Note:** Highly experimental and in development. Do not use in production.\n\n_Default:_ `ignore`",
+          "$ref": "#/$defs/RewriteMode",
+          "default": "ignore"
         }
       },
       "additionalProperties": false
@@ -1854,6 +2296,11 @@
           "description": "Rewrite only for omnisharded tables.",
           "type": "string",
           "const": "rewrite_omni"
+        },
+        {
+          "description": "Rewrite only for omnisharded tables and use global sequence instead of unique ID.",
+          "type": "string",
+          "const": "rewrite_omni_global"
         }
       ]
     },
@@ -2169,6 +2616,11 @@
             "null"
           ],
           "default": null
+        },
+        "prefix": {
+          "description": "Treat `name` as a prefix, e.g. `name = \"users\"` also matches `users_1` and `users_archive`.\n\n_Default:_ `false`",
+          "type": "boolean",
+          "default": false
         },
         "primary": {
           "description": "Marks this table as the primary sharding anchor (e.g. `users`). PgDog uses the primary table to resolve foreign-key relationships when routing queries.\n\n<https://docs.pgdog.dev/configuration/pgdog.toml/sharded_tables/#primary>",

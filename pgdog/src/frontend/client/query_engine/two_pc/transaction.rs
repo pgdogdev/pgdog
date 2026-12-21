@@ -1,11 +1,11 @@
-use rand::{Rng, rng};
+use rand::{RngExt, rng};
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, str::FromStr};
 
 use crate::util::{deployment_id, instance_id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Hash, Eq, Serialize, Deserialize)]
-pub struct TwoPcTransaction(pub(crate) usize);
+pub(crate) struct TwoPcTransaction(pub(crate) usize);
 
 static PREFIX: &str = "__pgdog_2pc_";
 

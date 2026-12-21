@@ -1,11 +1,22 @@
 use thiserror::Error;
 
-use crate::net::ErrorResponse;
+use std::time::Duration;
+
+use crate::{
+    net::ErrorResponse,
+    util::{human_bytes, time::human_duration},
+};
 
 #[derive(Debug, Error)]
-pub enum Error {
+pub(crate) enum Error {
     #[error("{0}")]
     Update(#[from] UpdateError),
+
+    #[error("{0}")]
+    Subquery(#[from] SubqueryError),
+
+    #[error("parser: {0}")]
+    Parser(Box<crate::frontend::router::parser::Error>),
 
     #[error("frontend: {0}")]
     Frontend(Box<crate::frontend::Error>),
@@ -24,10 +35,34 @@ pub enum Error {
 
     #[error("net: {0}")]
     Net(#[from] crate::net::Error),
+
+    #[error("sql parser: {0}")]
+    SqlParser(#[from] pg_raw_parse::error::Error),
+
+    #[error("unique id: {0}")]
+    UniqueId(#[from] crate::unique_id::Error),
 }
 
 #[derive(Debug, Error)]
-pub enum UpdateError {
+pub(crate) enum SubqueryError {
+    #[error("subquery is returning a column with an unsupported data type")]
+    SubqueryReturningUnsupportedColumn,
+
+    #[error(
+        "rows fetched for cross-shard subquery, CTE or JOIN are too large (more than {})",
+        human_bytes(*.limit)
+    )]
+    FetchTooLarge { limit: usize },
+
+    #[error(
+        "rows fetched for cross-shard subquery, CTE or JOIN took too long (more than {})",
+        human_duration(*.timeout)
+    )]
+    FetchTooSlow { timeout: Duration },
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum UpdateError {
     #[error("sharding key updates are forbidden")]
     Disabled,
 
@@ -47,6 +82,12 @@ pub enum UpdateError {
 impl From<crate::frontend::Error> for Error {
     fn from(value: crate::frontend::Error) -> Self {
         Self::Frontend(Box::new(value))
+    }
+}
+
+impl From<crate::frontend::router::parser::Error> for Error {
+    fn from(value: crate::frontend::router::parser::Error) -> Self {
+        Self::Parser(Box::new(value))
     }
 }
 

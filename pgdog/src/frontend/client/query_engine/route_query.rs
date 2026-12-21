@@ -1,30 +1,29 @@
 use pgdog_config::PoolerMode;
 use tracing::trace;
 
-use crate::backend::Cluster;
+use crate::backend::Error as BackendError;
 use crate::frontend::router::Error as RouterError;
 use crate::frontend::router::parser::Error as ParserError;
+use crate::frontend::router::parser::rewrite::statement::Error as RewriteError;
+use crate::frontend::router::parser::rewrite::statement::plan::RewriteResult;
+use crate::frontend::router::parser::rewrite::statement::projection;
 use crate::frontend::router::sharding::lookup;
 use crate::util::safe_timeout;
 
 use super::*;
 
 #[derive(Debug, Clone)]
-pub enum ClusterCheck {
+pub(crate) enum ClusterCheck {
     Ok,
     Offline,
 }
 
 impl QueryEngine {
-    /// Get mutable reference to the backend connection.
-    pub fn backend(&mut self) -> &mut Connection {
-        &mut self.backend
-    }
-
     /// Check that the cluster is still valid and online.
-    pub async fn cluster_check(
+    pub(crate) async fn cluster_check(
         &mut self,
         context: &mut QueryEngineContext<'_>,
+        client_request: &ClientRequest,
     ) -> Result<ClusterCheck, Error> {
         // Admin doesn't have a cluster.
         let res = match self.backend.cluster() {
@@ -40,6 +39,7 @@ impl QueryEngine {
                     } else {
                         self.error_response(
                             context,
+                            client_request,
                             ErrorResponse::connection(&identifier.user, &identifier.database),
                         )
                         .await?;
@@ -71,12 +71,17 @@ impl QueryEngine {
     pub(super) async fn route_query(
         &mut self,
         context: &mut QueryEngineContext<'_>,
+        client_request: &mut ClientRequest,
+        rewrite_result: Option<&RewriteResult>,
     ) -> Result<bool, Error> {
         // Check that we can route this transaction at all.
-        if self.backend.pooler_mode() == PoolerMode::Statement && context.client_request.is_begin()
-        {
-            self.error_response(context, ErrorResponse::transaction_statement_mode())
-                .await?;
+        if self.backend.pooler_mode() == PoolerMode::Statement && client_request.is_begin() {
+            self.error_response(
+                context,
+                client_request,
+                ErrorResponse::transaction_statement_mode(),
+            )
+            .await?;
             return Ok(false);
         }
 
@@ -87,10 +92,15 @@ impl QueryEngine {
             }
         };
 
+        if self.router.skip(cluster, client_request, &context.sticky) {
+            client_request.route = Some(self.router.command().route().clone());
+            return Ok(true);
+        }
+
         let router_context = RouterContext::new(
-            context.client_request,
+            client_request,
             cluster,
-            context.params,
+            &*context.params,
             context.transaction,
             context.sticky,
         )?;
@@ -109,9 +119,9 @@ impl QueryEngine {
                 match lookup::resolve(cluster, pending).await {
                     Ok(resolved) => {
                         let router_context = RouterContext::new(
-                            context.client_request,
+                            client_request,
                             cluster,
-                            context.params,
+                            &*context.params,
                             context.transaction,
                             context.sticky,
                         )?
@@ -125,6 +135,7 @@ impl QueryEngine {
                         {
                             self.error_response(
                                 context,
+                                client_request,
                                 ErrorResponse::sharding_key_lookup(
                                     "lookups did not resolve routing",
                                 ),
@@ -135,7 +146,8 @@ impl QueryEngine {
                     }
 
                     Err(response) => {
-                        self.error_response(context, response).await?;
+                        self.error_response(context, client_request, *response)
+                            .await?;
                         return Ok(false);
                     }
                 }
@@ -145,44 +157,100 @@ impl QueryEngine {
         match result {
             Ok(()) => {
                 let command = self.router.command();
-                context.client_request.route = Some(command.route().clone());
-                trace!(
-                    "routing {:#?} to {:#?}",
-                    context.client_request.messages, command,
-                );
-
-                // Apply post-parser rewrites, e.g. offset/limit.
-                if let Some(rewrite_result) = &context.rewrite_result {
-                    rewrite_result.apply_after_parser(context.client_request)?;
+                client_request.route = Some(command.route().clone());
+                trace!("routing {:#?} to {:#?}", client_request.messages, command,);
+                match projection::finalize_after_route(
+                    client_request,
+                    &cluster.schema(),
+                    cluster.sharded_tables(),
+                    rewrite_result.and_then(RewriteResult::offset_plan),
+                ) {
+                    Ok(()) => {}
+                    Err(
+                        err @ (RewriteError::UnsupportedHaving(_)
+                        | RewriteError::UnsupportedGroupBy(_)
+                        | RewriteError::UnsupportedLimit(_)
+                        | RewriteError::UnsupportedDistinctOn(_)
+                        | RewriteError::OrderByExpressionUnsupported),
+                    ) => {
+                        if let Some(transaction) = context.transaction.as_mut() {
+                            transaction.set_error();
+                        }
+                        self.error_response(
+                            context,
+                            client_request,
+                            ErrorResponse::unsupported(&err),
+                        )
+                        .await?;
+                        return Ok(false);
+                    }
+                    Err(rewrite_error) => return Err(rewrite_error.into()),
                 }
 
-                // Only validate shard placement for requests that actually execute
-                // a query. Bare protocol-control batches (e.g. a lone Sync or Flush)
-                // route to a default/cross-shard target but must still be forwarded
-                // to the already-connected backend to finish the exchange.
-                if context.client_request.is_executable() {
-                    if Self::is_omnishard_unsafe(&self.backend, command, cluster) {
-                        self.error_response(context, ErrorResponse::omni_in_direct_to_shard())
-                            .await?;
-                        return Ok(false);
-                    }
-
-                    if Self::is_shard_switch(command, &self.backend) {
-                        self.error_response(context, ErrorResponse::direct_shard_mismatch())
-                            .await?;
-                        return Ok(false);
-                    }
+                if let Some(rewrite_result) = rewrite_result {
+                    rewrite_result.apply_after_route(client_request)?;
                 }
             }
+
             Err(RouterError::Parser(ParserError::OmniWriteWithDirective)) => {
-                self.error_response(context, ErrorResponse::omni_write_with_directive())
+                self.error_response(
+                    context,
+                    client_request,
+                    ErrorResponse::omni_write_with_directive(),
+                )
+                .await?;
+
+                return Ok(false);
+            }
+            Err(RouterError::Parser(err @ ParserError::InsertSelectWithoutShardingKey)) => {
+                if let Some(transaction) = context.transaction.as_mut() {
+                    transaction.set_error();
+                }
+                self.error_response(context, client_request, ErrorResponse::unsupported(&err))
                     .await?;
 
                 return Ok(false);
             }
-            Err(err) => {
-                self.error_response(context, ErrorResponse::syntax(err.to_string().as_str()))
+            Err(RouterError::Parser(ParserError::UnmappedShardKey(shard_key))) => {
+                self.error_response(
+                    context,
+                    client_request,
+                    ErrorResponse::unmapped_sharding_key_in_cross_shard_disabled(
+                        shard_key.as_str(),
+                    ),
+                )
+                .await?;
+
+                return Ok(false);
+            }
+            Err(RouterError::Parser(ParserError::Rewrite(
+                err @ (RewriteError::UnsupportedHaving(_) | RewriteError::UnsupportedGroupBy(_)),
+            ))) => {
+                if let Some(transaction) = context.transaction.as_mut() {
+                    transaction.set_error();
+                }
+                self.error_response(context, client_request, ErrorResponse::unsupported(&err))
                     .await?;
+
+                return Ok(false);
+            }
+            Err(RouterError::Backend(BackendError::DirectShardMismatch)) => {
+                self.error_response(
+                    context,
+                    client_request,
+                    ErrorResponse::direct_shard_mismatch(),
+                )
+                .await?;
+
+                return Ok(false);
+            }
+            Err(err) => {
+                self.error_response(
+                    context,
+                    client_request,
+                    ErrorResponse::syntax(err.to_string().as_str()),
+                )
+                .await?;
 
                 return Ok(false);
             }
@@ -190,51 +258,18 @@ impl QueryEngine {
 
         Ok(true)
     }
+}
 
-    // Make sure we don't send an omni write to a direct-to-shard route.
-    // This will cause omni data inconsistency.
-    fn is_omnishard_unsafe(backend: &Connection, command: &Command, cluster: &Cluster) -> bool {
-        command.route().is_omnisharded()
-            && command.route().is_write()
-            && backend.connected() // FIXME(lev): I wish there was a way to say >0 and <n in one shot.
-            && backend.connected_servers() < cluster.shards().len()
-            // Schema-based sharding intentionally routes an omnisharded table to the
-            // single shard selected by search_path; only accidental partial routing is unsafe.
-            // FIXME(lev): Encode the required execution scope in Route instead of inferring it here.
-            && !command.route().is_search_path_driven()
-    }
+#[cfg(test)]
+mod test {
+    use crate::backend::pool::Connection;
 
-    // Caller switched shards mid-transaction and the transaction is pinned
-    // to one shard only.
-    fn is_shard_switch(command: &Command, backend: &Connection) -> bool {
-        if let Shard::Direct(shard) = command.route().shard() {
-            // Round robin doesn't matter, any shard
-            // can answer that query.
-            if command
-                .route()
-                .shard_with_priority()
-                .source()
-                .is_round_robin()
-            {
-                return false;
-            }
-            // Session mode shouldn't trigger any checks,
-            // you're on your own here.
-            if backend.session_mode() {
-                return false;
-            }
-            if let Some(connected_shard) = backend.direct_shard_number()
-                && *shard != connected_shard
-            {
-                return true;
-            }
-        } else if let Command::Query(route) = command {
-            // Tried to run a cross-shard query while connected to one shard only.
-            if route.is_cross_shard() && backend.direct_shard_number().is_some() {
-                return true;
-            }
+    use super::QueryEngine;
+
+    impl QueryEngine {
+        /// Get mutable reference to the backend connection.
+        pub(crate) fn backend(&mut self) -> &mut Connection {
+            &mut self.backend
         }
-
-        false
     }
 }

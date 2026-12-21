@@ -6,22 +6,23 @@ use std::time::Duration;
 
 use futures::future::try_join_all;
 use once_cell::sync::{Lazy, OnceCell};
-use parking_lot::RwLock;
-use parking_lot::{Mutex, RawMutex, lock_api::MutexGuard};
-use tokio::sync::Notify;
+use parking_lot::{Mutex, RawMutex, RwLock, lock_api::MutexGuard};
+use pgdog_config::Role;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tracing::{debug, error};
 
-use crate::backend::pool::LsnStats;
-use crate::backend::{ConnectReason, DisconnectReason, Server, ServerOptions};
+use crate::backend::{ConnectReason, DisconnectReason, Server, ServerOptions, pool::LsnStats};
 use crate::config::PoolerMode;
-use crate::net::messages::{BackendPid, FrontendPid};
-use crate::net::{Parameter, Parameters};
+use crate::net::{
+    Liveness, Parameter, Parameters,
+    messages::{BackendPid, FrontendPid},
+};
 
 use super::inner::CheckInResult;
 use super::{
-    Address, Comms, Config, Error, Guard, Healtcheck, Inner, Monitor, Oids, PoolConfig, Request,
-    State, Waiting,
+    Address, CancelGuard, Comms, Config, Error, Guard, Healtcheck, Inner, Monitor, Oids,
+    PoolConfig, Request, State, Stats, Waiting,
     lb::TargetHealth,
     lsn_monitor::{LsnMonitor, ReplicaLag},
 };
@@ -34,7 +35,7 @@ fn next_pool_id() -> u64 {
 
 /// Connection pool.
 #[derive(Clone)]
-pub struct Pool {
+pub(crate) struct Pool {
     inner: Arc<InnerSync>,
 }
 
@@ -45,8 +46,12 @@ pub(crate) struct InnerSync {
     pub(super) id: u64,
     pub(super) config: Config,
     pub(super) health: TargetHealth,
-    pub(super) params: OnceCell<Parameters>,
+    pub(super) params: OnceCell<Arc<Parameters>>,
     pub(super) lsn_stats: RwLock<LsnStats>,
+    /// Last known LSN only stats, that allow to subscribe only to lsn change.
+    pub(super) lsn: watch::Sender<u64>,
+    /// Triggers fast paced lsn rechecks instead of usual lsn_monitor.
+    pub(super) lsn_wait: Notify,
     pub(super) lsn_role_change: Notify,
     pub(super) oids: Arc<Oids>,
 }
@@ -75,9 +80,11 @@ impl Pool {
                 inner: Mutex::new(Inner::new(config.config, id)),
                 id,
                 config: config.config,
-                health: TargetHealth::new(id),
+                health: TargetHealth::new(),
                 params: OnceCell::new(),
                 lsn_stats: RwLock::new(LsnStats::default()),
+                lsn: watch::Sender::new(0),
+                lsn_wait: Notify::new(),
                 lsn_role_change: Notify::new(),
                 oids,
             }),
@@ -86,7 +93,7 @@ impl Pool {
 
     /// Test pool, no connections.
     #[cfg(test)]
-    pub fn new_test() -> Self {
+    pub(crate) fn new_test() -> Self {
         let config = PoolConfig {
             address: Address::new_test(),
             config: Config::default(),
@@ -99,25 +106,32 @@ impl Pool {
         &self.inner
     }
 
-    pub fn healthy(&self) -> bool {
+    pub(crate) fn healthy(&self) -> bool {
         self.inner.health.healthy()
     }
 
     /// Launch the maintenance loop, bringing the pool online.
-    pub fn launch(&self) {
+    #[cfg(test)]
+    pub(crate) fn launch(&self) {
+        self.launch_with_lsn_wait(pgdog_config::MAX_DURATION);
+    }
+
+    /// Launch the maintenance loop with the specific lsn waiter.
+    pub(crate) fn launch_with_lsn_wait(&self, lsn_wait_interval: Duration) {
         let mut guard = self.lock();
         if !guard.online {
             guard.online = true;
             Monitor::run(self);
-            LsnMonitor::run(self);
+            LsnMonitor::run(self, lsn_wait_interval);
         }
     }
 
-    pub async fn get(&self, request: &Request) -> Result<Guard, Error> {
+    pub(crate) async fn get(&self, request: &Request) -> Result<Guard, Error> {
         match safe_timeout(self.config().checkout_timeout, self.get_internal(request)).await {
             Ok(Ok(conn)) => Ok(conn),
             Err(_) => {
                 self.inner.health.toggle(false);
+                self.lock().stats.counts.checkout_timeouts += 1;
                 Err(Error::CheckoutTimeout)
             }
             Ok(Err(err)) => {
@@ -174,10 +188,7 @@ impl Pool {
 
             server
                 .prepared_statements_mut()
-                .set_capacity(self.inner.config.prepared_statements_limit);
-            server
-                .prepared_statements_mut()
-                .set_prepared_statements_level(self.inner.config.prepared_statements_level);
+                .configure(self.inner.config.prepared_statements);
             server.set_pooler_mode(self.inner.config.pooler_mode);
 
             match self
@@ -192,20 +203,29 @@ impl Pool {
                 Ok(conn) => return Ok(conn),
                 // Try another connection.
                 Err(Error::HealthcheckError) => continue,
+                Err(Error::ServerClosed) => continue,
                 Err(err) => return Err(err),
             }
         }
     }
 
+    /// Server parameters
+    pub(crate) fn cached_params(&self) -> Option<&Parameters> {
+        self.inner.params.get().map(Arc::as_ref)
+    }
+
+    /// Record the server parameters of a newly created connection
+    pub(super) fn cache_params(&self, params: &Arc<Parameters>) {
+        self.inner.params.get_or_init(|| Arc::clone(params));
+    }
+
     /// Get server parameters, fetch them if necessary.
-    pub async fn params(&self, request: &Request) -> Result<&Parameters, Error> {
+    pub(crate) async fn params(&self, request: &Request) -> Result<&Arc<Parameters>, Error> {
         if let Some(params) = self.inner.params.get() {
-            Ok(params)
-        } else {
-            let conn = self.get(request).await?;
-            let params = conn.params().clone();
-            Ok(self.inner.params.get_or_init(|| params))
+            return Ok(params);
         }
+        let conn = self.get(request).await?;
+        Ok(self.inner.params.get_or_init(|| Arc::clone(conn.params())))
     }
 
     /// Perform a health check on the connection if one is needed.
@@ -216,6 +236,12 @@ impl Pool {
         healthcheck_interval: Duration,
         now: Instant,
     ) -> Result<Guard, Error> {
+        if conn.liveness() != Liveness::Clean {
+            conn.stats_mut().state(crate::state::State::ForceClose);
+            conn.disconnect_reason(DisconnectReason::ServerClosed);
+            return Err(Error::ServerClosed);
+        }
+
         let mut healthcheck = Healtcheck::conditional(
             &mut conn,
             self,
@@ -279,23 +305,18 @@ impl Pool {
     }
 
     /// Send a cancellation request if the client is connected to a server.
-    pub async fn cancel(&self, id: FrontendPid) -> Result<(), super::super::Error> {
+    pub(crate) async fn cancel(&self, id: FrontendPid) -> Result<(), super::super::Error> {
         // Must NOT hold the lock while doing async I/O.
         let key = self.lock().cancel_key(id).cloned();
         if let Some(key) = key {
-            Server::cancel(self.addr(), key).await?;
+            let _guard = CancelGuard::new(self, key.pid());
+            Server::cancel(self.addr(), key, self.config().cancel_timeout).await?;
         }
+
         Ok(())
     }
 
-    /// Pool is available to serve connections.
-    pub fn available(&self) -> bool {
-        let guard = self.lock();
-        !guard.paused && guard.online
-    }
-
     /// Connection pool unique identifier.
-    #[inline]
     pub(crate) fn id(&self) -> u64 {
         self.inner.id
     }
@@ -314,14 +335,19 @@ impl Pool {
             let mut to_guard = destination.lock();
 
             // Propagate pause state so a paused database stays paused after reload.
-            if from_guard.paused {
-                to_guard.paused = true;
-            }
+            to_guard.paused = from_guard.paused;
 
+            // Preserve cumulative pool metrics reported by SHOW STATS and SHOW POOLS.
+            to_guard.stats = from_guard.stats;
+            to_guard.errors = from_guard.errors;
+            to_guard.out_of_sync = from_guard.out_of_sync;
+            to_guard.re_synced = from_guard.re_synced;
+            to_guard.force_close = from_guard.force_close;
             from_guard.online = false;
+
             let (idle, taken) = from_guard.move_conns_to(destination);
             for server in idle {
-                to_guard.put(server, now)?;
+                to_guard.put(server, now);
             }
             to_guard.set_taken(taken);
         }
@@ -331,28 +357,45 @@ impl Pool {
         Ok(())
     }
 
+    /// Reset cumulative statistics for this pool.
+    pub(crate) fn reset_stats(&self) {
+        let mut guard = self.lock();
+        guard.stats = Stats::default();
+        guard.errors = 0;
+        guard.out_of_sync = 0;
+        guard.re_synced = 0;
+        guard.force_close = 0;
+    }
+
     /// The two pools refer to the same database.
-    pub(crate) fn can_move_conns_to(&self, destination: &Pool) -> bool {
-        self.addr().compatible(destination.addr())
+    pub(crate) fn has_compatible_address_with(&self, other: &Pool) -> bool {
+        self.addr().compatible(other.addr())
+    }
+
+    /// Disconnect idle servers and stop replenishing the pool to its minimum size.
+    pub(crate) fn drain(&self) -> usize {
+        let mut guard = self.lock();
+        guard.draining = true;
+        guard.dump_idle()
     }
 
     /// Pause pool, closing all open connections.
-    pub fn pause(&self) {
+    pub(crate) fn pause(&self) {
         let mut guard = self.lock();
-
-        guard.paused = true;
         guard.dump_idle();
+        guard.paused = true;
     }
 
     /// Send a cancellation request for all running queries.
-    pub async fn cancel_all(&self) -> Result<(), Error> {
+    pub(crate) async fn cancel_all(&self) -> Result<(), Error> {
         let addr = self.addr().clone();
         // Collect into a Vec to drop the pool lock before awaiting
         let futures: Vec<_> = self
             .lock()
             .cancel_keys()
-            .map(|key| Server::cancel(&addr, key.clone()))
+            .map(|key| Server::cancel(&addr, key.clone(), self.config().cancel_timeout))
             .collect();
+
         try_join_all(futures)
             .await
             .map_err(|_| Error::FastShutdown)?;
@@ -360,7 +403,7 @@ impl Pool {
     }
 
     /// Resume the pool.
-    pub fn resume(&self) {
+    pub(crate) fn resume(&self) {
         {
             let mut guard = self.lock();
             guard.paused = false;
@@ -370,8 +413,26 @@ impl Pool {
     }
 
     /// Create a connection to the pool, untracked by the logic here.
-    pub async fn standalone(&self, reason: ConnectReason) -> Result<Server, Error> {
-        Monitor::create_connection(self, reason).await
+    pub(crate) async fn standalone(&self, reason: ConnectReason) -> Result<Server, Error> {
+        let args = super::ConnectionArgs::from_pool(self, reason);
+        super::connection_creation::create(args).await
+    }
+
+    /// Validate client token by attempting a connection to Postgres with the given token.
+    pub(crate) async fn validate_token(&self, token: &str) -> Result<bool, Error> {
+        let addr = self.addr().clone().into_client_token(token);
+        let args =
+            super::ConnectionArgs::from_pool(self, ConnectReason::ValidateToken).with_addr(&addr);
+        let result = super::connection_creation::create(args).await;
+
+        match result {
+            Ok(mut server) => {
+                server.disconnect_reason(DisconnectReason::CredentialsCheck);
+                Ok(true)
+            }
+            Err(Error::ServerAuth) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Mark this pool offline and evict idle connections.
@@ -380,7 +441,7 @@ impl Pool {
     /// is swapped in immediately after) and process shutdown. The operation is the
     /// same in both cases: set `online = false`, dump idle connections, and notify
     /// any waiters so they return `Error::Offline` rather than blocking forever.
-    pub fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         debug!(
             host = %self.addr().host,
             port = self.addr().port,
@@ -396,8 +457,19 @@ impl Pool {
         self.comms().ready.notify_waiters();
     }
 
+    /// Sets the `Pool` offline (to refuse more connections)
+    /// Does not dump idle connections or shutdown.
+    pub(crate) fn set_offline(self) {
+        let mut guard = self.lock();
+        guard.online = false;
+    }
+
+    /// Check if the pool is online.
+    pub(super) fn offline(&self) -> bool {
+        !self.lock().online
+    }
+
     /// Pool exclusive lock.
-    #[inline]
     pub(super) fn lock(&self) -> MutexGuard<'_, RawMutex, Inner> {
         self.inner.inner.lock()
     }
@@ -408,96 +480,106 @@ impl Pool {
     /// advisory lock / manual pin, so `sv_locked` reflects reality per-pool.
     /// On checkin the `Taken` entry is removed entirely, so no explicit
     /// cleanup is needed on drop.
-    #[inline]
     pub(crate) fn set_locked(&self, backend: BackendPid, locked: bool) {
         self.lock().set_locked(backend, locked);
     }
 
     /// Internal notifications.
-    #[inline]
     pub(super) fn comms(&self) -> &Comms {
         &self.inner.comms
     }
 
     /// Pool address.
-    #[inline]
-    pub fn addr(&self) -> &Address {
+    pub(crate) fn addr(&self) -> &Address {
         &self.inner.addr
     }
 
     /// Get pool configuration.
-    #[inline]
-    pub fn config(&self) -> &Config {
+    pub(crate) fn config(&self) -> &Config {
         &self.inner.config
+    }
+
+    pub(crate) fn oids(&self) -> &Arc<Oids> {
+        &self.inner.oids
     }
 
     /// Get startup parameters for new server connections.
     pub(super) fn server_options(&self) -> ServerOptions {
-        let mut params = vec![
-            Parameter {
-                name: "application_name".into(),
-                value: "PgDog".into(),
-            },
-            Parameter {
-                name: "client_encoding".into(),
-                value: "utf-8".into(),
-            },
-        ];
+        let mut options = ServerOptions::default();
 
         let config = self.inner.config;
 
         if let Some(statement_timeout) = config.statement_timeout {
-            params.push(Parameter {
+            options.add(Parameter {
                 name: "statement_timeout".into(),
                 value: statement_timeout.as_millis().to_string().into(),
             });
         }
 
         if let Some(lock_timeout) = config.lock_timeout {
-            params.push(Parameter {
+            options.add(Parameter {
                 name: "lock_timeout".into(),
                 value: lock_timeout.as_millis().to_string().into(),
             });
         }
 
         if config.replication_mode {
-            params.push(Parameter {
+            options.add(Parameter {
                 name: "replication".into(),
                 value: "database".into(),
             });
         }
 
         if config.read_only {
-            params.push(Parameter {
+            options.add(Parameter {
                 name: "default_transaction_read_only".into(),
                 value: "on".into(),
             });
         }
 
-        ServerOptions {
-            params,
-            pool_id: self.id(),
-        }
+        options
     }
 
     /// Pool state.
-    pub fn state(&self) -> State {
+    pub(crate) fn state(&self) -> State {
         State::get(self)
     }
 
     /// Get replica lag real quick.
-    pub fn replica_lag(&self) -> ReplicaLag {
+    pub(crate) fn replica_lag(&self) -> ReplicaLag {
         self.lock().replica_lag
     }
 
     /// LSN stats
-    pub fn lsn_stats(&self) -> LsnStats {
+    pub(crate) fn lsn_stats(&self) -> LsnStats {
         *self.inner().lsn_stats.read()
     }
 
-    /// Update pool configuration used in internals.
+    /// Put new LSN stats to watcher and return the previous ones.
+    pub(crate) fn set_lsn_stats(&self, stats: LsnStats) -> LsnStats {
+        let previous = std::mem::replace(&mut *self.inner().lsn_stats.write(), stats);
+        self.inner().lsn.send_if_modified(|lsn| {
+            let changed = *lsn != stats.lsn.lsn;
+            *lsn = stats.lsn.lsn;
+            changed
+        });
+        previous
+    }
+
+    /// Receive LSN changes and make the LSN monitor check the LSN in fast pace.
+    pub(crate) fn subscribe_lsn(&self) -> watch::Receiver<u64> {
+        let receiver = self.inner().lsn.subscribe();
+        self.inner().lsn_wait.notify_one();
+        receiver
+    }
+
+    /// Set pool role returning true if the role changed.
+    pub(crate) fn set_role(&self, role: Role) -> bool {
+        self.lock().set_role(role)
+    }
+
     #[cfg(test)]
-    pub(crate) fn update_config(&self, config: Config) {
-        self.lock().config = config;
+    pub(crate) async fn get_test(&self) -> Result<Guard, Error> {
+        self.get(&Request::default()).await
     }
 }

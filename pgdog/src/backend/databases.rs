@@ -1,8 +1,6 @@
 //! Databases behind pgDog.
 
-use std::collections::HashMap;
-use std::ops::Deref;
-use std::sync::Arc;
+pub(crate) mod to_user;
 
 use arc_swap::ArcSwap;
 use futures::future::try_join_all;
@@ -10,14 +8,19 @@ use indexmap::IndexMap;
 use once_cell::sync::Lazy;
 use parking_lot::lock_api::MutexGuard;
 use parking_lot::{Mutex, RawMutex};
-use pgdog_config::users::PasswordKind;
+use pgdog_config::pool::ShardNodes;
+use pgdog_config::util::normalize_identifier;
 use pgdog_config::{
-    QueryParser, ShardedMappingConfig, ShardedMappingKey, ShardedMappingKeyRef,
-    ShardedMappingKindDeprecated, ShardedMappingList, ShardedMappingRange, ShardedTableConfig,
+    AuthType, EnumeratedDatabase, QueryParser, ShardedMappingConfig, ShardedMappingKey,
+    ShardedMappingKeyRef, ShardedMappingKindDeprecated, ShardedMappingList, ShardedMappingRange,
+    ShardedTableConfig,
 };
-use tracing::{debug, error, info, warn};
+use pgdog_util::SharedStr;
+use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::Arc;
+use tracing::{error, info, warn};
 
-use crate::auth::AuthResult;
 use crate::backend::replication::ShardedSchemas;
 use crate::backend::schema::SchemaCache;
 use crate::config::PoolerMode;
@@ -27,37 +30,37 @@ use crate::frontend::router::parser::Cache;
 use crate::frontend::router::sharding::{Mapping, ShardedTable};
 use crate::{
     backend::pool::PoolConfig,
-    config::{
-        ConfigAndUsers, Role, ShardedMappingDeprecated, User as ConfigUser, config, load, set,
-    },
+    config::{ConfigAndUsers, ShardedMappingDeprecated, config, load},
     net::{messages::FrontendPid, tls},
 };
+pub(crate) use pgdog_stats::User;
 
 use super::{
     Cluster, ClusterShardConfig, Error, ShardedTables,
-    pool::{Address, ClusterConfig, Config},
+    pool::{Address, ClusterConfig},
     reload_notify,
-    replication::ReplicationConfig,
 };
+
+use to_user::ToUser;
 
 static DATABASES: Lazy<ArcSwap<Databases>> =
     Lazy::new(|| ArcSwap::from_pointee(Databases::default()));
 static LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 /// Sync databases during modification.
-pub fn lock() -> MutexGuard<'static, RawMutex, ()> {
+pub(crate) fn lock() -> MutexGuard<'static, RawMutex, ()> {
     LOCK.lock()
 }
 
 /// Get databases handle.
 ///
 /// This allows to access any database proxied by pgDog.
-pub fn databases() -> Arc<Databases> {
+pub(crate) fn databases() -> Arc<Databases> {
     DATABASES.load().clone()
 }
 
 /// Replace databases pooler-wide.
-pub fn replace_databases(new_databases: Databases, reload: bool) -> Result<(), Error> {
+pub(crate) fn replace_databases(new_databases: Databases, reload: bool) -> Result<(), Error> {
     // Order of operations is important
     // to ensure zero downtime for clients.
     //
@@ -78,11 +81,14 @@ pub fn replace_databases(new_databases: Databases, reload: bool) -> Result<(), E
     // 4. Shutdown all databases.
     old_databases.shutdown();
 
+    super::reload_signal::notify();
+
     Ok(())
 }
 
 /// Re-create all connections.
-pub fn reconnect() -> Result<(), Error> {
+pub(crate) fn reconnect() -> Result<(), Error> {
+    let _guard = lock();
     let config = config();
     let databases = from_config(&config);
     replace_databases(databases, false)?;
@@ -91,16 +97,24 @@ pub fn reconnect() -> Result<(), Error> {
 
 /// Re-create databases from existing config,
 /// preserving connections.
-pub fn reload_from_existing() -> Result<(), Error> {
+pub(crate) fn reload_from_existing() -> Result<(), Error> {
     let _lock = lock();
     let config = config();
     let databases = from_config(&config);
+    replace_databases(databases, true)?;
+    super::passthrough_auth::check_db::reset();
+
+    Ok(())
+}
+
+pub(crate) fn reload_from_config(config: &ConfigAndUsers) -> Result<(), Error> {
+    let databases = from_config(config);
     replace_databases(databases, true)?;
     Ok(())
 }
 
 /// Initialize the databases for the first time.
-pub fn init() -> Result<(), Error> {
+pub(crate) fn init() -> Result<(), Error> {
     let config = config();
     replace_databases(from_config(&config), false)?;
 
@@ -120,12 +134,23 @@ pub fn init() -> Result<(), Error> {
 }
 
 /// Shutdown all databases.
-pub fn shutdown() {
+pub(crate) fn shutdown() {
     databases().shutdown();
 }
 
+/// Reset cumulative statistics for all connection pools.
+pub(crate) fn reset_stats() {
+    for cluster in databases().all().values() {
+        for shard in cluster.shards() {
+            for pool in shard.pool_iter() {
+                pool.reset_stats();
+            }
+        }
+    }
+}
+
 /// Cancel all queries running on a database.
-pub async fn cancel_all(database: &str) -> Result<(), Error> {
+pub(crate) async fn cancel_all(database: &str) -> Result<(), Error> {
     let clusters: Vec<_> = databases()
         .all()
         .iter()
@@ -138,14 +163,33 @@ pub async fn cancel_all(database: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Terminates all active connections on all `Pool`s.
+pub(crate) fn terminate_active_connections() {
+    databases()
+        .all()
+        .values()
+        .for_each(Cluster::terminate_active_connections);
+}
+
 /// Re-create pools from config.
-pub fn reload() -> Result<(), Error> {
-    info!("reloading configuration");
+pub(crate) fn reload(force: bool) -> Result<(), Error> {
+    let _guard = lock();
+
+    if force {
+        info!("force reloading configuration");
+    } else {
+        info!("reloading configuration");
+    }
 
     // Load config from disk.
     let old_config = config();
     let new_config = load(&old_config.config_path, &old_config.users_path)?;
     let databases = from_config(&new_config);
+
+    // Terminate after checking config for validity.
+    if force {
+        terminate_active_connections();
+    }
 
     // Replace databases.
     replace_databases(databases, true)?;
@@ -163,72 +207,18 @@ pub fn reload() -> Result<(), Error> {
     // Resize query cache.
     Cache::resize(new_config.config.general.query_cache_limit);
 
+    // Reset passthrough throttles, so all passthrough
+    // clients are forced to re-check their credentials.
+    super::passthrough_auth::check_db::reset();
+
     Ok(())
-}
-
-/// Add new user to pool via passthrough authentication.
-///
-/// Return true if user can login, false otherwise.
-///
-pub(crate) fn add(user: ConfigUser) -> Result<AuthResult, Error> {
-    fn add_user(user: ConfigUser) -> Result<(), Error> {
-        debug!(
-            r#"adding user "{}" to database "{}" via passthrough auth"#,
-            user.name, user.database
-        );
-
-        let _lock = lock();
-        let mut config = (*config()).clone();
-        config.users.add_or_replace(user);
-        set(config)?;
-
-        Ok(())
-    }
-
-    let config = config();
-    let existing = config.users.find(&user);
-
-    // User already exists in users.toml.
-    if let Some(mut existing) = existing {
-        // Password hasn't been set yet.
-        if existing.password.is_none() {
-            existing.password = user.password.clone();
-            add_user(existing)?;
-            reload_from_existing()?;
-            Ok(AuthResult::Ok)
-        } else if existing
-            .password
-            .as_deref()
-            .zip(user.password.as_deref())
-            .is_some_and(|(stored, provided)| {
-                crate::util::constant_time_eq(stored.as_bytes(), provided.as_bytes())
-            })
-        {
-            // Passwords match.
-            Ok(AuthResult::Ok)
-        } else if config.config.general.passthrough_auth.allows_change() {
-            // Passwords don't match but we can change it.
-            existing.password = user.password.clone();
-            add_user(user)?;
-            reload_from_existing()?;
-            Ok(AuthResult::Ok)
-        } else {
-            Ok(AuthResult::NoPassthroughPasswordChange)
-        }
-    } else {
-        add_user(user)?;
-        reload_from_existing()?;
-        Ok(AuthResult::Ok)
-    }
 }
 
 /// Swap database configs between source and destination.
 /// Both databases keep their names, but their configs (host, port, etc.) are exchanged.
 /// User database references are also swapped.
 /// Persists changes to disk (best effort).
-pub async fn cutover(source: &str, destination: &str) -> Result<(), Error> {
-    use tokio::fs::{copy, write};
-
+pub(crate) async fn cutover(source: &str, destination: &str) -> Result<ConfigAndUsers, Error> {
     let config = {
         let _lock = lock();
 
@@ -237,6 +227,7 @@ pub async fn cutover(source: &str, destination: &str) -> Result<(), Error> {
         config.config.cutover(source, destination);
         config.users.cutover(source, destination);
 
+        let config = crate::config::set(config)?;
         let databases = from_config(&config);
 
         replace_databases(databases, true)?;
@@ -246,105 +237,27 @@ pub async fn cutover(source: &str, destination: &str) -> Result<(), Error> {
 
     info!(r#"databases swapped: "{}" <-> "{}""#, source, destination);
 
-    if config.config.general.cutover_save_config {
-        if let Err(err) = copy(
-            &config.config_path,
-            config.config_path.clone().with_extension("bak.toml"),
-        )
-        .await
-        {
-            warn!(
-                "{} is read-only, skipping config persistence (err: {})",
-                config
-                    .config_path
-                    .parent()
-                    .map(|path| path.to_owned())
-                    .unwrap_or_default()
-                    .display(),
-                err
-            );
-            return Ok(());
-        }
-
-        copy(
-            &config.users_path,
-            &config.users_path.clone().with_extension("bak.toml"),
-        )
-        .await?;
-
-        write(
-            &config.config_path,
-            toml::to_string_pretty(&config.config)?.as_bytes(),
-        )
-        .await?;
-
-        write(
-            &config.users_path,
-            toml::to_string_pretty(&config.users)?.as_bytes(),
-        )
-        .await?;
-    }
-
-    Ok(())
-}
-
-pub use pgdog_stats::User;
-
-/// Convert to a database/user pair.
-pub trait ToUser {
-    /// Perform the conversion.
-    fn to_user(&self) -> User;
-}
-
-impl ToUser for (&str, &str) {
-    fn to_user(&self) -> User {
-        User {
-            user: self.0.to_string(),
-            database: self.1.to_string(),
-        }
-    }
-}
-
-impl ToUser for (&str, Option<&str>) {
-    fn to_user(&self) -> User {
-        User {
-            user: self.0.to_string(),
-            database: self.1.map_or(self.0.to_string(), |d| d.to_string()),
-        }
-    }
+    Ok(config)
 }
 
 /// Databases.
 #[derive(Default, Clone)]
-pub struct Databases {
+pub(crate) struct Databases {
     databases: HashMap<User, Cluster>,
     mirrors: HashMap<User, Vec<Cluster>>,
     mirror_configs: HashMap<(String, String), crate::config::MirrorConfig>,
 }
 
 impl Databases {
-    /// Get the database user password, if one is configured.
-    pub fn passwords(&self, user: impl ToUser) -> Option<&[PasswordKind]> {
-        if let Some(cluster) = self.databases.get(&user.to_user()) {
-            if cluster.passwords().is_empty() {
-                None
-            } else {
-                Some(cluster.passwords())
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Get the user TLS identity.
-    pub fn identity(&self, user: impl ToUser) -> Option<&str> {
+    /// Get a configured auth type for this user, if the user exists.
+    pub(crate) fn auth_type(&self, user: impl ToUser) -> Option<AuthType> {
         self.databases
             .get(&user.to_user())
-            .and_then(|cluster| cluster.identity())
+            .map(|cluster| *cluster.auth_type())
     }
 
     /// Get a cluster for the user/database pair if it's configured.
-    pub fn cluster(&self, user: impl ToUser) -> Result<Cluster, Error> {
+    pub(crate) fn cluster(&self, user: impl ToUser) -> Result<Cluster, Error> {
         let user = user.to_user();
         if let Some(cluster) = self.databases.get(&user) {
             Ok(cluster.clone())
@@ -353,8 +266,18 @@ impl Databases {
         }
     }
 
+    /// Check if the cluster is configured and ready to be used.
+    pub(crate) fn passthrough_cluster_ready(&self, user: impl ToUser) -> bool {
+        let user = user.to_user();
+        if let Some(cluster) = self.databases.get(&user) {
+            !cluster.passwords().is_empty()
+        } else {
+            false
+        }
+    }
+
     /// Get the schema owner for this database.
-    pub fn schema_owner(&self, database: &str) -> Result<Cluster, Error> {
+    pub(crate) fn schema_owner(&self, database: &str) -> Result<Cluster, Error> {
         for (user, cluster) in &self.databases {
             if cluster.schema_admin() && user.database == database {
                 return Ok(cluster.clone());
@@ -369,7 +292,7 @@ impl Databases {
     ///
     /// N.B.: Subsequent entry will override previous entry.
     ///
-    pub fn schema_owners(&self) -> Vec<Cluster> {
+    pub(crate) fn schema_owners(&self) -> Vec<Cluster> {
         let mut schema_owners = HashMap::new();
 
         for cluster in self.databases.values() {
@@ -381,7 +304,7 @@ impl Databases {
         schema_owners.into_values().collect()
     }
 
-    pub fn mirrors(&self, user: impl ToUser) -> Result<Option<&[Cluster]>, Error> {
+    pub(crate) fn mirrors(&self, user: impl ToUser) -> Result<Option<&[Cluster]>, Error> {
         let user = user.to_user();
         if self.databases.contains_key(&user) {
             Ok(self.mirrors.get(&user).map(|m| m.as_slice()))
@@ -391,7 +314,7 @@ impl Databases {
     }
 
     /// Get precomputed mirror configuration.
-    pub fn mirror_config(
+    pub(crate) fn mirror_config(
         &self,
         source_db: &str,
         destination_db: &str,
@@ -400,27 +323,13 @@ impl Databases {
             .get(&(source_db.to_string(), destination_db.to_string()))
     }
 
-    /// Get replication configuration for the database.
-    pub fn replication(&self, database: &str) -> Option<ReplicationConfig> {
-        for (user, cluster) in &self.databases {
-            if user.database == database {
-                return Some(ReplicationConfig {
-                    shards: cluster.shards().len(),
-                    sharded_tables: cluster.sharded_tables().into(),
-                });
-            }
-        }
-
-        None
-    }
-
     /// Get all clusters and databases.
-    pub fn all(&self) -> &HashMap<User, Cluster> {
+    pub(crate) fn all(&self) -> &HashMap<User, Cluster> {
         &self.databases
     }
 
     /// Cancel a query running on one of the databases proxied by the pooler.
-    pub async fn cancel(&self, id: FrontendPid) -> Result<(), Error> {
+    pub(crate) async fn cancel(&self, id: FrontendPid) -> Result<(), Error> {
         for cluster in self.databases.values() {
             cluster.cancel(id).await?;
         }
@@ -437,8 +346,8 @@ impl Databases {
 
             if let Some(dest) = dest
                 && cluster.can_move_conns_to(dest)
+                && cluster.move_conns_to(dest)?
             {
-                cluster.move_conns_to(dest)?;
                 moved += 1;
             }
         }
@@ -470,7 +379,10 @@ impl Databases {
 
         // Launch all clusters
         for cluster in self.all().values() {
-            if cluster.passwords().is_empty() && cluster.identity().is_none() {
+            if cluster.passwords().is_empty()
+                && cluster.identity().is_none()
+                && !cluster.auth_type().external_token()
+            {
                 warn!(
                     r#"disabling pool for user "{}" and database "{}", password not set"#,
                     cluster.user(),
@@ -515,9 +427,10 @@ fn resolve_sharded_table(
 
     ShardedTable {
         database: config.database.clone(),
-        name: config.name.clone(),
-        schema: config.schema.clone(),
-        column: config.column.clone(),
+        name: config.name.as_deref().map(normalize_identifier),
+        prefix: config.prefix,
+        schema: config.schema.as_deref().map(normalize_identifier),
+        column: normalize_identifier(&config.column),
         primary: config.primary,
         centroids: config.centroids.clone(),
         data_type: config.data_type,
@@ -573,7 +486,7 @@ fn resolve_table_mapping_deprecated(
 // - `schema_cache`: A cache of database tables, shared between all clusters. This is passed here
 //                   to ensure all clusters share the same schema cache, and to make sure a new one
 //                   is created on each config reload.
-fn new_pool(
+pub(super) fn new_pool(
     user: &crate::config::User,
     config: &crate::config::Config,
     schema_cache: SchemaCache,
@@ -584,29 +497,28 @@ fn new_pool(
     let general = &config.general;
     let databases = config.databases();
 
-    let shards = databases.get(&user.database).cloned()?;
+    let shards = databases.get(&user.database)?;
 
-    let mut shard_configs = vec![];
-    for user_databases in shards {
-        let has_single_replica = user_databases.len() == 1;
-        let primary = user_databases
-            .iter()
-            .find(|d| d.role == Role::Primary)
-            .map(|primary| PoolConfig {
-                address: Address::new(primary, user, primary.number),
-                config: Config::new(general, primary, user, has_single_replica),
-            });
-        let replicas = user_databases
-            .iter()
-            .filter(|d| matches!(d.role, Role::Replica | Role::Auto)) // Auto role is assumed read-only until proven otherwise.
-            .map(|replica| PoolConfig {
-                address: Address::new(replica, user, replica.number),
-                config: Config::new(general, replica, user, has_single_replica),
-            })
-            .collect::<Vec<_>>();
+    let shard_configs: Vec<ClusterShardConfig> = shards
+        .iter()
+        .map(|entries| {
+            let shard = ShardNodes::new(entries);
+            let pool = |database: &EnumeratedDatabase| PoolConfig {
+                address: Address::new(database, user, database.number),
+                config: pgdog_config::pool::PoolConfig::resolve(
+                    general,
+                    &shard,
+                    &database.database,
+                    user,
+                ),
+            };
 
-        shard_configs.push(ClusterShardConfig { primary, replicas });
-    }
+            ClusterShardConfig {
+                primary: shard.primary().map(&pool),
+                replicas: shard.replicas().map(&pool).collect(),
+            }
+        })
+        .collect();
 
     let sharded_tables: Vec<_> = config
         .sharded_tables
@@ -653,53 +565,27 @@ fn new_pool(
 
     Some((
         User {
-            user: user.name.clone(),
-            database: user.database.clone(),
+            user: user.name.as_str().into(),
+            database: user.database.as_str().into(),
         },
         Cluster::new(cluster_config),
     ))
 }
 
 /// Load databases from config.
-pub fn from_config(config: &ConfigAndUsers) -> Databases {
+pub(crate) fn from_config(config: &ConfigAndUsers) -> Databases {
     let mut databases = HashMap::new();
     // The schema cache is shared between all databases.
     let schema_cache = SchemaCache::default();
 
     for user in &config.users.users {
-        let users = if user.databases.is_empty() && !user.all_databases {
-            vec![user.clone()]
-        } else if user.all_databases {
+        for database in config.config.user_databases(user) {
             let mut user = user.clone();
-            user.databases.clear(); // all_databases takes priority
-
-            config
-                .config
-                .databases()
-                .into_keys()
-                .map(|database| {
-                    let mut user = user.clone();
-                    user.database = database;
-                    user
-                })
-                .collect()
-        } else {
-            let mut user = user.clone();
-            let databases = user.databases.clone();
+            // FIXME: this is a hacky way to specify a single database entry
+            // through the user, since user can have different configs
             user.databases.clear();
+            user.database = database;
 
-            // User is mapped to multiple databases.
-            databases
-                .into_iter()
-                .map(|database| {
-                    let mut user = user.clone();
-                    user.database = database;
-                    user
-                })
-                .collect::<Vec<_>>()
-        };
-
-        for user in users {
             if let Some((user, cluster)) = new_pool(&user, &config.config, schema_cache.clone()) {
                 databases.insert(user, cluster);
             }
@@ -707,7 +593,7 @@ pub fn from_config(config: &ConfigAndUsers) -> Databases {
     }
 
     // Duplicate schema owner check.
-    let mut dupl_schema_owners = HashMap::<String, usize>::new();
+    let mut dupl_schema_owners = HashMap::<SharedStr, usize>::new();
     for (user, cluster) in &mut databases {
         if cluster.schema_admin() {
             let entry = dupl_schema_owners.entry(user.database.clone()).or_insert(0);
@@ -726,7 +612,7 @@ pub fn from_config(config: &ConfigAndUsers) -> Databases {
     let mut mirrors = HashMap::new();
 
     // Helper function to get users for a database
-    let get_database_users = |db_name: &str| -> std::collections::HashSet<&String> {
+    let get_database_users = |db_name: &str| -> std::collections::HashSet<&SharedStr> {
         databases
             .iter()
             .filter(|(_, cluster)| cluster.name() == db_name)
@@ -809,154 +695,38 @@ pub fn from_config(config: &ConfigAndUsers) -> Databases {
 
 #[cfg(test)]
 mod tests {
-    use pgdog_config::General;
+    use pgdog_config::Mirroring;
 
     use super::*;
     use crate::config::{Config, ConfigAndUsers, Database, Role};
 
-    fn setup_config(passthrough_auth: crate::config::PassthroughAuth, users: Vec<ConfigUser>) {
-        let _lock = lock();
-        let config = Config {
-            databases: vec![Database {
-                name: "db1".to_string(),
-                host: "localhost".to_string(),
-                port: 5432,
-                role: Role::Primary,
-                ..Default::default()
-            }],
-            general: General {
-                passthrough_auth,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let users = crate::config::Users {
-            users,
-            ..Default::default()
-        };
-
-        let cu = ConfigAndUsers {
-            config,
-            users,
-            config_path: std::path::PathBuf::new(),
-            users_path: std::path::PathBuf::new(),
-            ..Default::default()
-        };
-
-        crate::config::set(cu).expect("set config");
-        let databases = from_config(&crate::config::config());
-        replace_databases(databases, false).expect("replace databases");
-    }
-
-    fn make_user(name: &str, password: Option<&str>) -> ConfigUser {
-        ConfigUser {
-            name: name.to_string(),
-            database: "db1".to_string(),
-            password: password.map(|p| p.to_string()),
-            ..Default::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn test_add_new_user() {
-        setup_config(crate::config::PassthroughAuth::EnabledPlain, vec![]);
-
-        let result = add(make_user("new_user", Some("secret")));
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_ok());
-
-        let config = crate::config::config();
-        let found = config.users.find(&make_user("new_user", None));
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().password, Some("secret".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_add_existing_user_matching_password() {
-        setup_config(
-            crate::config::PassthroughAuth::EnabledPlain,
-            vec![make_user("alice", Some("pass123"))],
-        );
-
-        let result = add(make_user("alice", Some("pass123")));
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_add_existing_user_no_password_set() {
-        setup_config(
-            crate::config::PassthroughAuth::EnabledPlain,
-            vec![make_user("bob", None)],
-        );
-
-        let result = add(make_user("bob", Some("new_pass")));
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_ok());
-
-        let config = crate::config::config();
-        let found = config.users.find(&make_user("bob", None));
-        assert_eq!(found.unwrap().password, Some("new_pass".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_add_existing_user_wrong_password_no_change_allowed() {
-        setup_config(
-            crate::config::PassthroughAuth::EnabledPlain,
-            vec![make_user("charlie", Some("old_pass"))],
-        );
-
-        let result = add(make_user("charlie", Some("wrong_pass")));
-        assert!(result.is_ok());
-        assert!(!result.unwrap().is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_add_existing_user_wrong_password_change_allowed() {
-        setup_config(
-            crate::config::PassthroughAuth::EnabledPlainAllowChange,
-            vec![make_user("dave", Some("old_pass"))],
-        );
-
-        let result = add(make_user("dave", Some("new_pass")));
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_ok());
-
-        let config = crate::config::config();
-        let found = config.users.find(&make_user("dave", None));
-        assert_eq!(found.unwrap().password, Some("new_pass".to_string()));
-    }
-
     #[test]
     fn test_mirror_user_isolation() {
         // Test that each user gets their own mirror cluster
-        let mut config = Config::default();
-
-        // Source database and one mirror destination
-        config.databases = vec![
-            Database {
-                name: "db1".to_string(),
-                host: "localhost".to_string(),
-                port: 5432,
-                role: Role::Primary,
+        let config = Config {
+            databases: vec![
+                Database {
+                    name: "db1".to_string(),
+                    host: "localhost".to_string(),
+                    port: 5432,
+                    role: Role::Primary,
+                    ..Default::default()
+                },
+                Database {
+                    name: "db1_mirror".to_string(),
+                    host: "localhost".to_string(),
+                    port: 5433,
+                    role: Role::Primary,
+                    ..Default::default()
+                },
+            ],
+            mirroring: vec![Mirroring {
+                source_db: "db1".to_string(),
+                destination_db: "db1_mirror".to_string(),
                 ..Default::default()
-            },
-            Database {
-                name: "db1_mirror".to_string(),
-                host: "localhost".to_string(),
-                port: 5433,
-                role: Role::Primary,
-                ..Default::default()
-            },
-        ];
-
-        // Set up mirroring configuration - one mirror for all users
-        config.mirroring = vec![crate::config::Mirroring {
-            source_db: "db1".to_string(),
-            destination_db: "db1_mirror".to_string(),
+            }],
             ..Default::default()
-        }];
+        };
 
         let users = crate::config::Users {
             users: vec![
@@ -1012,31 +782,30 @@ mod tests {
     #[test]
     fn test_mirror_user_mismatch_handling() {
         // Test that mirroring is disabled gracefully when users don't match
-        let mut config = Config::default();
-
-        // Source database with two users, destination with only one
-        config.databases = vec![
-            Database {
-                name: "source_db".to_string(),
-                host: "localhost".to_string(),
-                port: 5432,
-                role: Role::Primary,
+        let config = Config {
+            databases: vec![
+                Database {
+                    name: "source_db".to_string(),
+                    host: "localhost".to_string(),
+                    port: 5432,
+                    role: Role::Primary,
+                    ..Default::default()
+                },
+                Database {
+                    name: "dest_db".to_string(),
+                    host: "localhost".to_string(),
+                    port: 5433,
+                    role: Role::Primary,
+                    ..Default::default()
+                },
+            ],
+            mirroring: vec![Mirroring {
+                source_db: "source_db".to_string(),
+                destination_db: "dest_db".to_string(),
                 ..Default::default()
-            },
-            Database {
-                name: "dest_db".to_string(),
-                host: "localhost".to_string(),
-                port: 5433,
-                role: Role::Primary,
-                ..Default::default()
-            },
-        ];
-
-        config.mirroring = vec![crate::config::Mirroring {
-            source_db: "source_db".to_string(),
-            destination_db: "dest_db".to_string(),
+            }],
             ..Default::default()
-        }];
+        };
 
         let users = crate::config::Users {
             users: vec![
@@ -1109,7 +878,7 @@ mod tests {
             },
         ];
 
-        config.mirroring = vec![crate::config::Mirroring {
+        config.mirroring = vec![Mirroring {
             source_db: "source_db".to_string(),
             destination_db: "dest_db".to_string(),
             queue_length: Some(256),
@@ -1189,7 +958,7 @@ mod tests {
         ];
 
         // Mirror config without custom values - should use defaults
-        config.mirroring = vec![crate::config::Mirroring {
+        config.mirroring = vec![Mirroring {
             source_db: "db1".to_string(),
             destination_db: "db2".to_string(),
             ..Default::default()
@@ -1269,13 +1038,13 @@ mod tests {
         ];
 
         config.mirroring = vec![
-            crate::config::Mirroring {
+            Mirroring {
                 source_db: "primary".to_string(),
                 destination_db: "mirror1".to_string(),
                 queue_length: Some(200), // Override queue only
                 ..Default::default()
             },
-            crate::config::Mirroring {
+            Mirroring {
                 source_db: "primary".to_string(),
                 destination_db: "mirror2".to_string(),
                 exposure: Some(0.25), // Override exposure only
@@ -1341,32 +1110,32 @@ mod tests {
     #[test]
     fn test_invalid_mirror_not_precomputed() {
         // Test that invalid mirror configs (user mismatch) are not precomputed
-        let mut config = Config::default();
-
-        config.databases = vec![
-            Database {
-                name: "source".to_string(),
-                host: "localhost".to_string(),
-                port: 5432,
-                role: Role::Primary,
+        let config = Config {
+            databases: vec![
+                Database {
+                    name: "source".to_string(),
+                    host: "localhost".to_string(),
+                    port: 5432,
+                    role: Role::Primary,
+                    ..Default::default()
+                },
+                Database {
+                    name: "dest".to_string(),
+                    host: "localhost".to_string(),
+                    port: 5433,
+                    role: Role::Primary,
+                    ..Default::default()
+                },
+            ],
+            mirroring: vec![Mirroring {
+                source_db: "source".to_string(),
+                destination_db: "dest".to_string(),
+                queue_length: Some(256),
+                exposure: Some(0.5),
                 ..Default::default()
-            },
-            Database {
-                name: "dest".to_string(),
-                host: "localhost".to_string(),
-                port: 5433,
-                role: Role::Primary,
-                ..Default::default()
-            },
-        ];
-
-        config.mirroring = vec![crate::config::Mirroring {
-            source_db: "source".to_string(),
-            destination_db: "dest".to_string(),
-            queue_length: Some(256),
-            exposure: Some(0.5),
+            }],
             ..Default::default()
-        }];
+        };
 
         // Create user mismatch - user1 for source, user2 for dest
         let users = crate::config::Users {
@@ -1428,7 +1197,7 @@ mod tests {
         ];
 
         // Configure mirroring
-        config.mirroring = vec![crate::config::Mirroring {
+        config.mirroring = vec![Mirroring {
             source_db: "source_db".to_string(),
             destination_db: "dest_db".to_string(),
             queue_length: Some(256),
@@ -1901,98 +1670,83 @@ mod tests {
         assert_eq!(databases.all().len(), 1);
     }
 
+    /// PostgreSQL folds unquoted identifiers to lower case, so the parser
+    /// hands the router `orders` for `FROM Orders`. Identifiers configured
+    /// in `pgdog.toml` must be folded the same way, otherwise they never
+    /// match and the table silently isn't sharded.
+    #[test]
+    fn test_unquoted_config_identifiers_are_folded() {
+        let config = ShardedTableConfig {
+            database: "pgdog".into(),
+            name: Some("Orders".into()),
+            schema: Some("Public".into()),
+            column: "Tenant_Id".into(),
+            ..Default::default()
+        };
+
+        let resolved = resolve_sharded_table(&config, &IndexMap::new(), 2);
+
+        assert_eq!(resolved.name.as_deref(), Some("orders"));
+        assert_eq!(resolved.schema.as_deref(), Some("public"));
+        assert_eq!(resolved.column, "tenant_id");
+    }
+
+    /// Quoted identifiers keep their case, and the surrounding quotes are
+    /// not part of the identifier itself.
+    #[test]
+    fn test_quoted_config_identifiers_preserve_case() {
+        let config = ShardedTableConfig {
+            database: "pgdog".into(),
+            name: Some(r#""Orders""#.into()),
+            schema: Some(r#""Public""#.into()),
+            column: r#""Tenant_Id""#.into(),
+            ..Default::default()
+        };
+
+        let resolved = resolve_sharded_table(&config, &IndexMap::new(), 2);
+
+        assert_eq!(resolved.name.as_deref(), Some("Orders"));
+        assert_eq!(resolved.schema.as_deref(), Some("Public"));
+        assert_eq!(resolved.column, "Tenant_Id");
+    }
+
     #[tokio::test]
-    async fn test_cutover_persists_to_disk() {
-        use tempfile::TempDir;
-        use tokio::fs;
+    async fn test_cutover_swaps_back_on_the_second_call() {
+        use pgdog_config::User as ConfigUser;
 
-        let temp_dir = TempDir::new().unwrap();
-        let config_path = temp_dir.path().join("pgdog.toml");
-        let users_path = temp_dir.path().join("users.toml");
-
-        let original_config = r#"
-[[databases]]
-name = "source_db"
-host = "127.0.0.1"
-port = 5432
-role = "primary"
-
-[[databases]]
-name = "destination_db"
-host = "127.0.0.2"
-port = 5433
-role = "primary"
-"#;
-
-        let original_users = r#"
-[[users]]
-name = "testuser"
-database = "source_db"
-password = "testpass"
-"#;
-
-        fs::write(&config_path, original_config).await.unwrap();
-        fs::write(&users_path, original_users).await.unwrap();
-
-        // Load config from temp files and set in global state
-        let mut config = crate::config::ConfigAndUsers::load(&config_path, &users_path).unwrap();
-        config.config.general.cutover_save_config = true;
+        let mut config = ConfigAndUsers::default();
+        config.config.databases.push(Database {
+            name: "single".into(),
+            host: "127.0.0.1".into(),
+            port: 5432,
+            ..Default::default()
+        });
+        for shard in 0..2 {
+            config.config.databases.push(Database {
+                name: "sharded".into(),
+                host: "127.0.0.1".into(),
+                port: 5432,
+                database_name: Some(format!("shard_{shard}")),
+                shard,
+                ..Default::default()
+            });
+        }
+        for database in ["single", "sharded"] {
+            let mut user = ConfigUser::new("pgdog", "pgdog", database);
+            user.schema_admin = true;
+            config.users.users.push(user);
+        }
         crate::config::set(config).unwrap();
+        init().unwrap();
 
-        // Call the actual cutover function
-        cutover("source_db", "destination_db").await.unwrap();
+        let shards = |database: &str| databases().schema_owner(database).unwrap().shards().len();
 
-        // Verify backup files contain original content
-        let backup_config = fs::read_to_string(config_path.with_extension("bak.toml"))
-            .await
-            .unwrap();
-        let backup_config: crate::config::Config = toml::from_str(&backup_config).unwrap();
-        let backup_source = backup_config
-            .databases
-            .iter()
-            .find(|d| d.name == "source_db")
-            .unwrap();
-        assert_eq!(backup_source.host, "127.0.0.1");
-        assert_eq!(backup_source.port, 5432);
-        let backup_dest = backup_config
-            .databases
-            .iter()
-            .find(|d| d.name == "destination_db")
-            .unwrap();
-        assert_eq!(backup_dest.host, "127.0.0.2");
-        assert_eq!(backup_dest.port, 5433);
+        assert_eq!((shards("single"), shards("sharded")), (1, 2));
 
-        let backup_users = fs::read_to_string(users_path.with_extension("bak.toml"))
-            .await
-            .unwrap();
-        let backup_users: crate::config::Users = toml::from_str(&backup_users).unwrap();
-        assert_eq!(backup_users.users.len(), 1);
-        assert_eq!(backup_users.users[0].name, "testuser");
-        assert_eq!(backup_users.users[0].database, "source_db");
+        cutover("single", "sharded").await.unwrap();
+        assert_eq!((shards("single"), shards("sharded")), (2, 1));
 
-        // Verify new config files have swapped values
-        let new_config = fs::read_to_string(&config_path).await.unwrap();
-        let new_config: crate::config::Config = toml::from_str(&new_config).unwrap();
-        let new_source = new_config
-            .databases
-            .iter()
-            .find(|d| d.name == "source_db")
-            .unwrap();
-        assert_eq!(new_source.host, "127.0.0.2");
-        assert_eq!(new_source.port, 5433);
-        let new_dest = new_config
-            .databases
-            .iter()
-            .find(|d| d.name == "destination_db")
-            .unwrap();
-        assert_eq!(new_dest.host, "127.0.0.1");
-        assert_eq!(new_dest.port, 5432);
-
-        // Verify users were swapped
-        let new_users = fs::read_to_string(&users_path).await.unwrap();
-        let new_users: crate::config::Users = toml::from_str(&new_users).unwrap();
-        assert_eq!(new_users.users.len(), 1);
-        assert_eq!(new_users.users[0].name, "testuser");
-        assert_eq!(new_users.users[0].database, "destination_db");
+        cutover("single", "sharded").await.unwrap();
+        assert_eq!((shards("single"), shards("sharded")), (1, 2));
     }
 }
