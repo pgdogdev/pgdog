@@ -12,11 +12,9 @@ pub const MAX_BUCKETS: usize = 20;
 /// Process-wide bucket bounds, set once at startup.
 static BOUNDS: OnceLock<Bounds> = OnceLock::new();
 
-/// Set the process-wide bounds, or return the ones already set.
-pub fn set_bounds(bounds: Bounds) -> Result<(), &'static Bounds> {
-    BOUNDS
-        .set(bounds)
-        .map_err(|_| BOUNDS.get().expect("a failed set means BOUNDS is full"))
+/// Set the process-wide bounds. Only the first call has any effect.
+pub fn set_bounds(bounds: Bounds) {
+    let _ = BOUNDS.set(bounds);
 }
 
 /// Process-wide bucket bounds, defaulting to [`General::DEFAULT_QUERY_TIME_BUCKETS`].

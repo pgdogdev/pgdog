@@ -130,6 +130,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     config::overrides(overrides);
 
+    // Restart-only: a reload keeps the buckets latched here.
+    pgdog_stats::histogram::set_bounds(config::query_time_bounds(&config)?);
+
     plugin::load_from_config();
 
     let runtime = build_runtime(&config.config.general, &config.config.memory)?;

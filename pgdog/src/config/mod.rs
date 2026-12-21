@@ -48,8 +48,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use once_cell::sync::Lazy;
-use pgdog_stats::histogram::{self, Bounds};
-use tracing::warn;
+use pgdog_stats::histogram::Bounds;
 
 static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> = Lazy::new(|| {
     #[cfg(not(test))]
@@ -85,24 +84,16 @@ pub(crate) fn set(mut config: ConfigAndUsers) -> Result<ConfigAndUsers, Error> {
         // And also moved outside the configuration to the place of
         table.load_centroids()?;
     }
-    set_histogram_bounds(&config)?;
+    query_time_bounds(&config)?;
     CONFIG.store(Arc::new(config.clone()));
     changed::notify(CONFIG.load_full());
     Ok(config)
 }
 
-/// Validate and set the query latency histogram buckets; changes need a restart.
-fn set_histogram_bounds(config: &ConfigAndUsers) -> Result<(), Error> {
-    let configured = Bounds::try_from_millis(&config.config.general.query_time_buckets)
-        .map_err(|err| Error::ParseError(format!("\"query_time_buckets\" {err}")))?;
-
-    if let Err(current) = histogram::set_bounds(configured)
-        && *current != configured
-    {
-        warn!("\"query_time_buckets\" cannot be changed at runtime, restart PgDog to apply");
-    }
-
-    Ok(())
+/// Histogram bounds from `query_time_buckets`; they are latched once at startup.
+pub(crate) fn query_time_bounds(config: &ConfigAndUsers) -> Result<Bounds, Error> {
+    Bounds::try_from_millis(&config.config.general.query_time_buckets)
+        .map_err(|err| Error::ParseError(format!("\"query_time_buckets\" {err}")))
 }
 
 /// Validate sharding key lookup queries with the SQL parser:
@@ -670,10 +661,9 @@ mod histogram_bounds_tests {
         }
     }
 
-    /// Rejected before `histogram::set_bounds`, so the global bounds stay untouched.
     fn rejection(buckets: &str) -> String {
         let config = config_from(&format!("[general]\nquery_time_buckets = {buckets}\n"));
-        set_histogram_bounds(&config)
+        query_time_bounds(&config)
             .expect_err("should have been rejected")
             .to_string()
     }
