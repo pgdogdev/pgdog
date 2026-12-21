@@ -166,7 +166,7 @@ impl TestClient {
         let mut config = config().deref().clone();
         config.config.general.cross_shard_disabled = true;
         set(config).unwrap();
-        reload_from_existing().unwrap();
+        reload_from_existing();
 
         Self::new(params).await
     }
@@ -178,7 +178,7 @@ impl TestClient {
         let mut config = config().deref().clone();
         config.config.general.two_phase_commit = true;
         set(config).unwrap();
-        reload_from_existing().unwrap();
+        reload_from_existing();
 
         Self::new(params).await
     }
@@ -190,7 +190,7 @@ impl TestClient {
         let mut config = config().deref().clone();
         config.config.general.cross_shard_disabled = true;
         set(config).unwrap();
-        reload_from_existing().unwrap();
+        reload_from_existing();
 
         Self::new(params).await
     }
@@ -205,7 +205,7 @@ impl TestClient {
         config.config.rewrite.split_inserts = RewriteMode::Rewrite;
 
         set(config).unwrap();
-        reload_from_existing().unwrap();
+        reload_from_existing();
 
         Self::new(params).await
     }
@@ -214,7 +214,7 @@ impl TestClient {
         let mut config = config().deref().clone();
         config.config.general.prepared_statements = pgdog_config::PreparedStatementsLevel::Full;
         set(config).unwrap();
-        reload_from_existing().unwrap();
+        reload_from_existing();
         self
     }
 

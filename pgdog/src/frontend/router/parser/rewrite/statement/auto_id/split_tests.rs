@@ -183,7 +183,7 @@ async fn test_nextval_auto_id_extended_splits_keep_generated_parameters() {
                         panic!("expected insert splits");
                     };
                     for (split, (name, id)) in splits.iter().zip([(b"a", 201), (b"b", 202)]) {
-                        let query = split.query().expect("query lookup").expect("query");
+                        let query = split.query().expect("query");
                         assert_eq!(
                             query.query(),
                             "INSERT INTO users (name, id) VALUES ($1, $2::bigint) RETURNING id"
@@ -198,7 +198,7 @@ async fn test_nextval_auto_id_extended_splits_keep_generated_parameters() {
                             .expect("bind");
                         assert_eq!(bind.params_raw().len(), 2);
                         assert_eq!(bind.params_raw()[0].data.as_ref(), name);
-                        let generated = bind.parameter(1).expect("format").expect("ID");
+                        let generated = bind.parameter(1).expect("ID");
                         assert_eq!(generated.bigint(), Some(id));
                         assert_eq!(generated.format(), format);
                         assert_eq!(bind.anonymous(), !prepared);

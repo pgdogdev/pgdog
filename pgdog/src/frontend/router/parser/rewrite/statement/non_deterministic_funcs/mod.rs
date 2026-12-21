@@ -54,10 +54,10 @@ impl NDFunction {
     ) -> Result<(String, Vec<u8>), Error> {
         let formatted_string = match self.nd_function_type {
             NDFunctionType::TimeFunction(tf) => {
-                tf.formatted_time(&self.column_type, timestamps, timezone_param)
+                tf.formatted_time(&self.column_type, timestamps, timezone_param)?
             }
             NDFunctionType::UUIDFunction(uuid) => uuid.format(),
-        }?;
+        };
 
         let binary = formatted_string.as_bytes().to_vec();
         Ok((formatted_string, binary))

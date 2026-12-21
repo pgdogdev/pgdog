@@ -159,40 +159,40 @@ impl ClientRequest {
     }
 
     /// If this buffer contains a query, retrieve it.
-    pub(crate) fn query(&self) -> Result<Option<BufferedQuery>, Error> {
+    pub(crate) fn query(&self) -> Option<BufferedQuery> {
         for message in &self.messages {
             match message {
                 ProtocolMessage::Query(query) => {
-                    return Ok(Some(BufferedQuery::Query(query.clone())));
+                    return Some(BufferedQuery::Query(query.clone()));
                 }
                 ProtocolMessage::Parse(parse) => {
-                    return Ok(Some(BufferedQuery::Prepared(parse.clone())));
+                    return Some(BufferedQuery::Prepared(parse.clone()));
                 }
                 ProtocolMessage::Bind(bind) => {
                     if !bind.anonymous() {
-                        return Ok(PreparedStatements::global()
+                        return PreparedStatements::global()
                             .read()
                             .parse(bind.statement())
-                            .map(BufferedQuery::Prepared));
+                            .map(BufferedQuery::Prepared);
                     } else if let Some(ref parse) = self.last_parse {
-                        return Ok(Some(BufferedQuery::Prepared(parse.clone())));
+                        return Some(BufferedQuery::Prepared(parse.clone()));
                     }
                 }
                 ProtocolMessage::Describe(describe) => {
                     if !describe.anonymous() {
-                        return Ok(PreparedStatements::global()
+                        return PreparedStatements::global()
                             .read()
                             .parse(describe.statement())
-                            .map(BufferedQuery::Prepared));
+                            .map(BufferedQuery::Prepared);
                     } else if let Some(ref parse) = self.last_parse {
-                        return Ok(Some(BufferedQuery::Prepared(parse.clone())));
+                        return Some(BufferedQuery::Prepared(parse.clone()));
                     }
                 }
                 _ => (),
             }
         }
 
-        Ok(None)
+        None
     }
 
     /// Quick and cheap way to find out if this
@@ -227,18 +227,18 @@ impl ClientRequest {
     }
 
     /// If this buffer contains bound parameters, retrieve them.
-    pub(crate) fn parameters(&self) -> Result<Option<&Bind>, Error> {
+    pub(crate) fn parameters(&self) -> Option<&Bind> {
         for message in &self.messages {
             if let ProtocolMessage::Bind(bind) = message {
-                return Ok(Some(bind));
+                return Some(bind);
             }
         }
 
-        Ok(None)
+        None
     }
 
     /// Get all CopyData messages.
-    pub(crate) fn copy_data(&self) -> Result<Vec<CopyData>, Error> {
+    pub(crate) fn copy_data(&self) -> Vec<CopyData> {
         let mut rows = vec![];
         for message in &self.messages {
             if let ProtocolMessage::CopyData(copy_data) = message {
@@ -246,7 +246,7 @@ impl ClientRequest {
             }
         }
 
-        Ok(rows)
+        rows
     }
 
     /// Remove all CopyData messages and return the rest.

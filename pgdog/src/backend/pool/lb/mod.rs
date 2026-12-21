@@ -371,7 +371,7 @@ impl LoadBalancer {
     /// with no match in the new config have their connections dropped.
     ///
     /// Returns the amount of `Pools` that moved from one replica to the other.
-    pub(crate) fn move_conns_to(&self, destination: &LoadBalancer) -> Result<usize, Error> {
+    pub(crate) fn move_conns_to(&self, destination: &LoadBalancer) -> usize {
         let mut moved: usize = 0;
 
         for from in &self.targets {
@@ -380,7 +380,7 @@ impl LoadBalancer {
                 .iter()
                 .find(|to| from.pool.has_compatible_address_with(&to.pool))
             {
-                from.pool.move_conns_to(&to.pool)?;
+                from.pool.move_conns_to(&to.pool);
                 moved += 1;
 
                 // Carry over detected roles and LSN stats so the new load balancer
@@ -396,7 +396,7 @@ impl LoadBalancer {
         }
         destination.require_healthcheck_for_new_targets(&self.targets);
 
-        Ok(moved)
+        moved
     }
 
     /// True if the LB has any target that can serve replica reads.

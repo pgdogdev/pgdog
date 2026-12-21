@@ -702,7 +702,7 @@ impl ReplicationSlotStream {
         self.slot.advance_lsn(lsn);
 
         self.server()
-            .send_one(&status_update.wrapped()?.into())
+            .send_one(&status_update.wrapped().into())
             .await?;
         self.server().flush().await?;
 

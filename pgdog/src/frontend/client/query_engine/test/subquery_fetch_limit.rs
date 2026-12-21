@@ -34,7 +34,7 @@ async fn test_subquery_fetch_size_limit() {
     config.config.rewrite.subqueries = RewriteMode::Rewrite;
     let size_limit = config.config.cross_shard_fetch.size_limit;
     set(config).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
 
     let mut client = TestClient::new(Parameters::default()).await;
 

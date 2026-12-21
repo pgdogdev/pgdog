@@ -145,10 +145,14 @@ impl MultiShard {
         message: Message,
     ) -> Result<Option<Message>, Error> {
         Ok(match message.code() {
-            'Z' => self.handle_ready_for_query(message)?,
+            'Z' => self.handle_ready_for_query(message),
             'C' => self.handle_command_complete(message)?,
             'T' => self.handle_row_description(message)?,
-            'I' => self.handle_empty_query_response(message)?,
+            'I' => Self::handle_passthrough(
+                message,
+                &mut self.request_state.empty_query_response,
+                self.shards,
+            ),
             'D' => self.handle_data_row(message)?,
             'G' => Self::handle_passthrough(message, &mut self.request_state.copy_in, self.shards),
             'n' => self.handle_no_data(message),
@@ -172,7 +176,7 @@ impl MultiShard {
                 self.shards,
             ),
             '2' => self.handle_bind(message),
-            'd' => self.handle_copy_data(message),
+            'd' => Some(self.handle_copy_data(message)),
             _ => Some(message),
         })
     }
@@ -211,30 +215,28 @@ impl MultiShard {
         self.describes = describes;
     }
 
-    fn handle_ready_for_query(&mut self, message: Message) -> Result<Option<Message>, Error> {
+    fn handle_ready_for_query(&mut self, message: Message) -> Option<Message> {
         self.request_state.ready_for_query += 1;
 
         if message.transaction_error() {
             self.request_state.transaction_error = true;
         }
 
-        Ok(
-            if self
-                .request_state
-                .ready_for_query
-                .is_multiple_of(self.shards)
-            {
-                self.bound_statements.clear();
+        if self
+            .request_state
+            .ready_for_query
+            .is_multiple_of(self.shards)
+        {
+            self.bound_statements.clear();
 
-                if self.request_state.transaction_error {
-                    Some(ReadyForQuery::error().message())
-                } else {
-                    Some(message)
-                }
+            if self.request_state.transaction_error {
+                Some(ReadyForQuery::error().message())
             } else {
-                None
-            },
-        )
+                Some(message)
+            }
+        } else {
+            None
+        }
     }
 
     // Count [`CommandComplete`] messages.
@@ -380,22 +382,6 @@ impl MultiShard {
         self.describes.pop_front() != Some(DescribedBy::PgDog)
     }
 
-    fn handle_empty_query_response(&mut self, message: Message) -> Result<Option<Message>, Error> {
-        self.request_state.empty_query_response += 1;
-
-        Ok(
-            if self
-                .request_state
-                .empty_query_response
-                .is_multiple_of(self.shards)
-            {
-                Some(message)
-            } else {
-                None
-            },
-        )
-    }
-
     fn handle_data_row(&mut self, message: Message) -> Result<Option<Message>, Error> {
         let mut forward = None;
 
@@ -457,9 +443,9 @@ impl MultiShard {
         forward
     }
 
-    fn handle_copy_data(&mut self, message: Message) -> Option<Message> {
+    fn handle_copy_data(&mut self, message: Message) -> Message {
         self.request_state.copy_data += 1;
-        Some(message)
+        message
     }
 
     /// Return true if we need to buffer [`DataRow`] messages

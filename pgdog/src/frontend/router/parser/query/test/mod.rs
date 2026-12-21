@@ -62,8 +62,7 @@ fn parse_query(query: &str) -> Command {
     client_request.cached = ast.cached;
     client_request.routing_comment = Some(ast.comment);
 
-    let context =
-        RouterContext::new(&client_request, &cluster, &params, None, Sticky::new_test()).unwrap();
+    let context = RouterContext::new(&client_request, &cluster, &params, None, Sticky::new_test());
 
     query_parser.parse(context).unwrap().clone()
 }
@@ -132,8 +131,7 @@ macro_rules! command {
             &params,
             transaction,
             Sticky::new(),
-        )
-        .unwrap();
+        );
         let command = query_parser.parse(context).unwrap().clone();
 
         (command, query_parser)
@@ -160,10 +158,7 @@ macro_rules! query_parser {
         let cluster = $cluster;
         let mut client_request: ClientRequest = vec![$query.into()].into();
 
-        let buffered_query = client_request
-            .query()
-            .expect("parsing query")
-            .expect("no query in client request");
+        let buffered_query = client_request.query().expect("no query in client request");
 
         let mut prep_stmts = PreparedStatements::default();
         let params = ParameterStore::default();
@@ -192,8 +187,7 @@ macro_rules! query_parser {
             &params,
             maybe_transaction,
             Sticky::new(),
-        )
-        .unwrap();
+        );
 
         $qp.parse(router_context).unwrap()
     }};
@@ -239,16 +233,13 @@ macro_rules! parse {
         client_request.cached = ast.cached;
         client_request.routing_comment = Some(ast.comment);
         let route = QueryParser::default()
-            .parse(
-                RouterContext::new(
-                    &client_request,
-                    &cluster,
-                    &client_params,
-                    None,
-                    Sticky::new(),
-                )
-                .unwrap(),
-            )
+            .parse(RouterContext::new(
+                &client_request,
+                &cluster,
+                &client_params,
+                None,
+                Sticky::new(),
+            ))
             .unwrap()
             .clone();
 
@@ -526,8 +517,7 @@ fn test_set() {
     buffer.cached = ast.cached;
     buffer.routing_comment = Some(ast.comment);
     let transaction = Some(Transaction::new(TransactionType::ReadWrite));
-    let router_context =
-        RouterContext::new(&buffer, &cluster, &params, transaction, Sticky::new()).unwrap();
+    let router_context = RouterContext::new(&buffer, &cluster, &params, transaction, Sticky::new());
     let mut context = QueryParserContext::new(router_context).unwrap();
 
     for read_only in [true, false] {
@@ -669,8 +659,7 @@ WHERE t2.account = (
     buffer.cached = ast.cached;
     buffer.routing_comment = Some(ast.comment);
     let transaction = Some(Transaction::new(TransactionType::ReadWrite));
-    let router_context =
-        RouterContext::new(&buffer, &cluster, &params, transaction, Sticky::new()).unwrap();
+    let router_context = RouterContext::new(&buffer, &cluster, &params, transaction, Sticky::new());
     let mut context = QueryParserContext::new(router_context).unwrap();
     let route = qp.query(&mut context).unwrap();
     match route {
@@ -703,7 +692,7 @@ fn test_close_direct_one_shard() {
     let transaction = None;
     let params = ParameterStore::default();
 
-    let context = RouterContext::new(&buf, &cluster, &params, transaction, Sticky::new()).unwrap();
+    let context = RouterContext::new(&buf, &cluster, &params, transaction, Sticky::new());
 
     let cmd = qp.parse(context).unwrap();
 

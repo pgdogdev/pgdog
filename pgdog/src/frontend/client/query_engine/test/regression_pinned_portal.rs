@@ -75,7 +75,7 @@ async fn portal_messages_follow_set_sharding_key_pin() {
         .sharded_tables
         .retain(|t| t.name.as_deref() == Some("sharded"));
     set(cfg).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
 
     let mut client = TestClient::new(Parameters::default()).await;
 

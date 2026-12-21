@@ -456,7 +456,7 @@ mod tests {
             assert_eq!(&bind.params_raw()[..2], &original_params);
             assert_eq!(bind.params_raw().len(), 7);
             for (index, value) in [(2, -1), (4, 0), (6, 1)] {
-                let param = bind.parameter(index).expect("format").expect("parameter");
+                let param = bind.parameter(index).expect("parameter");
                 assert_eq!(param.bigint(), Some(value));
                 assert_eq!(
                     param.format(),
@@ -469,13 +469,11 @@ mod tests {
             }
             let first_id = bind
                 .parameter(3)
-                .expect("format")
                 .expect("parameter")
                 .bigint()
                 .expect("bigint");
             let second_id = bind
                 .parameter(5)
-                .expect("format")
                 .expect("parameter")
                 .bigint()
                 .expect("bigint");
@@ -519,10 +517,7 @@ mod tests {
             .await
             .expect("values");
             assert_eq!(
-                bind.parameter(1)
-                    .expect("format")
-                    .expect("parameter")
-                    .bigint(),
+                bind.parameter(1).expect("parameter").bigint(),
                 Some(expected)
             );
         }
@@ -717,10 +712,7 @@ mod tests {
                     assert_eq!(bind.params_raw().len(), 6);
                     for (index, value) in [first, first, -42, -42, 42, 43].into_iter().enumerate() {
                         assert_eq!(
-                            bind.parameter(index)
-                                .expect("format")
-                                .expect("parameter")
-                                .bigint(),
+                            bind.parameter(index).expect("parameter").bigint(),
                             Some(value)
                         );
                     }

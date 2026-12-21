@@ -176,7 +176,7 @@ impl PreparedStatements {
         match request {
             ProtocolMessage::Bind(bind) => {
                 if !bind.anonymous() {
-                    let message = self.check_prepared(bind.statement())?;
+                    let message = self.check_prepared(bind.statement());
                     match message {
                         Some(mut message) => {
                             if message.close.is_some() {
@@ -218,7 +218,7 @@ impl PreparedStatements {
                 }
 
                 if !describe.anonymous() {
-                    let message = self.check_prepared(describe.statement())?;
+                    let message = self.check_prepared(describe.statement());
 
                     match message {
                         Some(mut message) => {
@@ -482,10 +482,10 @@ impl PreparedStatements {
 
     /// Check the prepared state to identify if we need
     /// to run something before actual client's requests
-    fn check_prepared(&mut self, name: &str) -> Result<Option<Prepare>, Error> {
+    fn check_prepared(&mut self, name: &str) -> Option<Prepare> {
         // Ignore if we already have a Parse in progress.
         if self.parses.iter().any(|s| s == name) {
-            return Ok(None);
+            return None;
         }
 
         let entry = self.local_cache.get(name);
@@ -493,15 +493,13 @@ impl PreparedStatements {
             self.config.ttl.is_some() && entry.is_some_and(|entry| entry.expired(Instant::now()));
 
         if entry.is_some() && !expired {
-            return Ok(None);
+            return None;
         }
 
         // Nothing to prepare it from, so leave whatever is there alone.
-        let Some(parse) = self.parse(name) else {
-            return Ok(None);
-        };
+        let parse = self.parse(name)?;
 
-        Ok(Some(Prepare {
+        Some(Prepare {
             // Postgres still has the expired statement under this name, so
             // we need to close it first to reprepare.
             //
@@ -511,7 +509,7 @@ impl PreparedStatements {
             // it still holds.
             close: expired.then(|| ProtocolMessage::Close(Close::named(name))),
             parse: ProtocolMessage::Parse(parse),
-        }))
+        })
     }
 
     /// The server has prepared this statement already.

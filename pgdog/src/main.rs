@@ -3,6 +3,7 @@
 #![deny(clippy::print_stdout)]
 #![allow(clippy::enum_variant_names)]
 #![warn(clippy::large_futures)]
+#![warn(clippy::unnecessary_wraps)]
 
 //! pgDog, modern PostgreSQL proxy, pooler and query router.
 
@@ -128,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     config::overrides(overrides);
 
-    plugin::load_from_config()?;
+    plugin::load_from_config();
 
     let runtime = build_runtime(&config.config.general, &config.config.memory)?;
 
@@ -159,7 +160,7 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
     net::tls::load()?;
 
     // Load databases and connect if needed.
-    databases::init()?;
+    databases::init();
 
     let general = &config().config.general;
 
