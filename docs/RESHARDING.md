@@ -40,8 +40,7 @@ Do not start another replication task while this task runs.
 The task still synchronizes tables before forward replication.
 The operator can then run `schema-sync --phase post` while replication runs.
 This manual post-data run ignores statement errors by default, as does admin `SCHEMA_SYNC post`.
-Do not run it again after a post-data restore while destination writes are active.
-A second run drops and rebuilds the existing indexes.
+A second run keeps every valid index and builds again only the INVALID ones.
 
 ---
 
@@ -316,10 +315,8 @@ The effect of a validation failure depends on `[resharding] post_data_validation
 The pre-data and cutover stages use `ignore_errors = true`.
 `ReshardTask` runs post-data schema sync after a copy with `ignore_errors = false`.
 A required index failure therefore stops the migration before table synchronization.
-Two kinds of post-data statement do not stop it. They record a failure in the shard status:
+One kind of post-data statement does not stop it. It records a failure in the shard status:
 
-- `DROP INDEX IF EXISTS` before each index. It fails when a foreign key depends on an existing index.
-  The next `CREATE INDEX IF NOT EXISTS` then keeps the existing index.
 - A foreign key on a partitioned table, when the destination runs PostgreSQL 17 or older.
   These versions do not accept `NOT VALID` for it, so the key is validated at once.
   Table copies use different snapshots, so the check can fail before synchronization repairs the rows.
