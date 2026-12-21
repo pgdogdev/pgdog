@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub use pgdog_config::pool::{PoolConfig, RoleSpecificConfig};
 
-use crate::{Histogram, LsnStats, ReplicaLag, server::Counts as ServerCounts};
+use crate::{Histogram, LsnStats, ReplicaLag, server::CheckIn};
 
 /// Pool statistics.
 ///
@@ -236,19 +236,15 @@ pub struct Stats {
     last_counts: Counts,
     // Average counts.
     pub averages: Counts,
-    /// Distribution of individual query durations, cumulative for the lifetime
-    /// of the pool. Unlike [`Stats::averages`], this is never recalculated.
+    /// Query duration histogram for the pool's lifetime. Never reset.
     pub query_time_histogram: Histogram,
 }
 
 impl Stats {
-    /// Fold a checked-in server's counts and latency samples into the totals.
-    ///
-    /// Counts add; the histogram merges element-wise. Both are cumulative, so
-    /// the caller is responsible for handing over each sample exactly once.
-    pub fn check_in(&mut self, counts: ServerCounts, histogram: Histogram) {
-        self.counts = self.counts + counts;
-        self.query_time_histogram += histogram;
+    /// Fold a checked-in server's stats into the pool totals.
+    pub fn check_in(&mut self, stats: CheckIn) {
+        self.counts = self.counts + stats.counts;
+        self.query_time_histogram += stats.query_time_histogram;
     }
 
     /// Calculate averages.
@@ -342,6 +338,7 @@ pub struct State {
 mod tests {
     use super::*;
     use crate::histogram::Bounds;
+    use crate::server::Counts as ServerCounts;
 
     fn statement_counts(value: usize) -> Counts {
         Counts {
@@ -400,11 +397,21 @@ mod tests {
         }
     }
 
+    fn checked_in(counts: ServerCounts, query_time_histogram: Histogram) -> CheckIn {
+        CheckIn {
+            counts,
+            query_time_histogram,
+        }
+    }
+
     #[test]
     fn check_in_adds_counts_and_merges_samples() {
         let mut stats = Stats::default();
 
-        stats.check_in(queries(2, Duration::from_millis(7)), samples(&[5, 2]));
+        stats.check_in(checked_in(
+            queries(2, Duration::from_millis(7)),
+            samples(&[5, 2]),
+        ));
 
         assert_eq!(stats.counts.query_count, 2);
         assert_eq!(stats.counts.query_time, Duration::from_millis(7));
@@ -416,11 +423,14 @@ mod tests {
     fn check_in_accumulates_across_servers() {
         let mut stats = Stats::default();
 
-        stats.check_in(queries(1, Duration::from_millis(5)), samples(&[5]));
-        stats.check_in(
+        stats.check_in(checked_in(
+            queries(1, Duration::from_millis(5)),
+            samples(&[5]),
+        ));
+        stats.check_in(checked_in(
             queries(3, Duration::from_millis(60)),
             samples(&[20, 20, 20]),
-        );
+        ));
 
         assert_eq!(stats.counts.query_count, 4);
         assert_eq!(stats.query_time_histogram.count(), 4);
@@ -432,13 +442,15 @@ mod tests {
         let mut stats = Stats::default();
 
         // Distinct counts per bucket, so a merge that mixed up slots is caught.
-        stats.check_in(ServerCounts::default(), samples(&[1]));
-        stats.check_in(ServerCounts::default(), samples(&[5, 5]));
-        stats.check_in(ServerCounts::default(), samples(&[50, 50, 50]));
-        stats.check_in(ServerCounts::default(), samples(&[500, 500, 500, 500]));
+        stats.check_in(checked_in(ServerCounts::default(), samples(&[1])));
+        stats.check_in(checked_in(ServerCounts::default(), samples(&[5, 5])));
+        stats.check_in(checked_in(ServerCounts::default(), samples(&[50, 50, 50])));
+        stats.check_in(checked_in(
+            ServerCounts::default(),
+            samples(&[500, 500, 500, 500]),
+        ));
 
-        // Per-bucket, not cumulative: <=1ms, <=10ms, <=100ms, +Inf. The
-        // cumulative `le` form is derived at export time.
+        // Per-bucket: <=1ms, <=10ms, <=100ms, +Inf.
         assert_eq!(
             stats.query_time_histogram.buckets(&bounds()),
             vec![1, 2, 3, 4]
@@ -449,10 +461,13 @@ mod tests {
     #[test]
     fn check_in_without_samples_leaves_the_histogram_alone() {
         let mut stats = Stats::default();
-        stats.check_in(queries(1, Duration::from_millis(5)), samples(&[5]));
+        stats.check_in(checked_in(
+            queries(1, Duration::from_millis(5)),
+            samples(&[5]),
+        ));
 
         // A server can be checked in without having run a query.
-        stats.check_in(ServerCounts::default(), Histogram::default());
+        stats.check_in(CheckIn::default());
 
         assert_eq!(stats.query_time_histogram.count(), 1);
         assert_eq!(stats.query_time_histogram.sum(), Duration::from_millis(5));
@@ -461,12 +476,14 @@ mod tests {
     #[test]
     fn calc_averages_does_not_disturb_the_histogram() {
         let mut stats = Stats::default();
-        stats.check_in(queries(2, Duration::from_millis(10)), samples(&[5, 5]));
+        stats.check_in(checked_in(
+            queries(2, Duration::from_millis(10)),
+            samples(&[5, 5]),
+        ));
 
         stats.calc_averages(Duration::from_secs(1));
 
-        // The histogram is exported as a cumulative counter, so unlike
-        // `averages` it is never rescaled or reset.
+        // Unlike `averages`, the histogram is never reset.
         assert_eq!(stats.query_time_histogram.count(), 2);
         assert_eq!(stats.query_time_histogram.sum(), Duration::from_millis(10));
         assert_eq!(stats.averages.query_count, 2);

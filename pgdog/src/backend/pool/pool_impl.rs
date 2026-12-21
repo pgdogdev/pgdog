@@ -272,12 +272,12 @@ impl Pool {
             server.stats().last_used()
         };
 
-        let (counts, histogram) = {
+        let counts = {
             let stats = server.stats_mut();
             stats.clear_client_id();
-            let drained = stats.reset_last_checkout();
+            let counts = stats.reset_last_checkout();
             stats.update();
-            drained
+            counts
         };
 
         // Check everything and maybe check the connection
@@ -285,10 +285,7 @@ impl Pool {
         let CheckInResult {
             server_error,
             replenish,
-        } = {
-            self.lock()
-                .maybe_check_in(server, now, counts, histogram, false)?
-        };
+        } = { self.lock().maybe_check_in(server, now, counts, false)? };
 
         if server_error {
             error!(

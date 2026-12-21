@@ -6,12 +6,12 @@ use std::fmt::Display;
 use std::time::Duration;
 
 use crate::backend::{ConnectReason, DisconnectReason};
-use crate::backend::{Server, stats::Counts as BackendCounts};
+use crate::backend::{Server, stats::CheckIn};
 use crate::net::messages::{BackendKeyData, BackendPid, FrontendPid};
 
 use fnv::FnvHashSet;
 use pgdog_config::Role;
-use pgdog_stats::{Histogram, RoleSpecificConfig};
+use pgdog_stats::RoleSpecificConfig;
 use tokio::time::Instant;
 
 use super::{Config, Error, Pool, Request, Stats, Taken, Waiter, lsn_monitor::ReplicaLag};
@@ -405,8 +405,7 @@ impl Inner {
         &mut self,
         mut server: Box<Server>,
         now: Instant,
-        stats: BackendCounts,
-        histogram: Histogram,
+        stats: CheckIn,
         moving: bool,
     ) -> Result<CheckInResult, Error> {
         let mut result = CheckInResult {
@@ -421,9 +420,7 @@ impl Inner {
                 server.stats_mut().set_pool_id(moved.id());
                 server.stats_mut().update();
                 server.replace_oids(&moved.inner().oids);
-                moved
-                    .lock()
-                    .maybe_check_in(server, now, stats, histogram, true)?;
+                moved.lock().maybe_check_in(server, now, stats, true)?;
                 return Ok(result);
             }
         }
@@ -431,7 +428,7 @@ impl Inner {
         self.taken.check_in(server.id())?;
 
         // Update stats.
-        self.stats.check_in(stats, histogram);
+        self.stats.check_in(stats);
 
         // Ban the pool from serving more clients.
         if server.error() {
@@ -598,9 +595,7 @@ mod test {
         assert!(!inner.paused);
     }
 
-    /// `maybe_check_in` is glue; the merge itself is covered exhaustively by
-    /// `pgdog_stats::pool::Stats::check_in`. This only proves the wire is
-    /// connected, so a drained server histogram can't silently go nowhere.
+    /// The merge is tested in `pgdog_stats::pool`; this checks the wiring.
     #[test]
     fn test_check_in_hands_the_server_histogram_to_the_pool() {
         let mut inner = Inner {
@@ -613,17 +608,11 @@ mod test {
             .taken
             .take(FrontendPid::new(), server.id(), server.key().clone());
 
-        let mut histogram = Histogram::default();
-        histogram.observe(Duration::from_millis(5));
+        let mut stats = CheckIn::default();
+        stats.query_time_histogram.observe(Duration::from_millis(5));
 
         inner
-            .maybe_check_in(
-                server,
-                Instant::now(),
-                BackendCounts::default(),
-                histogram,
-                false,
-            )
+            .maybe_check_in(server, Instant::now(), stats, false)
             .unwrap();
 
         assert_eq!(inner.stats.query_time_histogram.count(), 1);
@@ -644,13 +633,7 @@ mod test {
             .take(FrontendPid::new(), server.id(), server.key().clone());
 
         let result = inner
-            .maybe_check_in(
-                server,
-                Instant::now(),
-                BackendCounts::default(),
-                Histogram::default(),
-                false,
-            )
+            .maybe_check_in(server, Instant::now(), CheckIn::default(), false)
             .unwrap();
 
         assert!(!result.server_error);
@@ -673,13 +656,7 @@ mod test {
             .take(FrontendPid::new(), server.id(), server.key().clone());
 
         inner
-            .maybe_check_in(
-                server,
-                Instant::now(),
-                BackendCounts::default(),
-                Histogram::default(),
-                false,
-            )
+            .maybe_check_in(server, Instant::now(), CheckIn::default(), false)
             .unwrap();
 
         assert_eq!(inner.total(), 0); // pool paused, connection not added
@@ -721,13 +698,7 @@ mod test {
             .take(FrontendPid::new(), server.id(), server.key().clone());
 
         let result = inner
-            .maybe_check_in(
-                server,
-                Instant::now(),
-                BackendCounts::default(),
-                Histogram::default(),
-                false,
-            )
+            .maybe_check_in(server, Instant::now(), CheckIn::default(), false)
             .unwrap();
 
         assert!(!result.server_error);
@@ -751,13 +722,7 @@ mod test {
         assert_eq!(inner.checked_out(), 1);
 
         let result = inner
-            .maybe_check_in(
-                server,
-                Instant::now(),
-                BackendCounts::default(),
-                Histogram::default(),
-                false,
-            )
+            .maybe_check_in(server, Instant::now(), CheckIn::default(), false)
             .unwrap();
         assert!(result.server_error);
 
@@ -924,13 +889,7 @@ mod test {
             .take(FrontendPid::new(), server.id(), server.key().clone());
 
         inner
-            .maybe_check_in(
-                server,
-                Instant::now(),
-                BackendCounts::default(),
-                Histogram::default(),
-                false,
-            )
+            .maybe_check_in(server, Instant::now(), CheckIn::default(), false)
             .unwrap();
         assert_eq!(inner.idle(), 1);
 
@@ -982,8 +941,7 @@ mod test {
             .maybe_check_in(
                 server,
                 Instant::now() + Duration::from_secs(61), // Exceeds max age
-                BackendCounts::default(),
-                Histogram::default(),
+                CheckIn::default(),
                 false,
             )
             .unwrap();
@@ -1363,26 +1321,14 @@ mod test {
         // Check in both connections
         let now = Instant::now();
         inner
-            .maybe_check_in(
-                conn1,
-                now,
-                BackendCounts::default(),
-                Histogram::default(),
-                false,
-            )
+            .maybe_check_in(conn1, now, CheckIn::default(), false)
             .unwrap();
         assert_eq!(inner.idle(), 1);
         assert_eq!(inner.checked_out(), 1);
         assert_eq!(inner.total(), 2);
 
         inner
-            .maybe_check_in(
-                conn2,
-                now,
-                BackendCounts::default(),
-                Histogram::default(),
-                false,
-            )
+            .maybe_check_in(conn2, now, CheckIn::default(), false)
             .unwrap();
         assert_eq!(inner.idle(), 2);
         assert_eq!(inner.checked_out(), 0);

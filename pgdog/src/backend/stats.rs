@@ -1,5 +1,6 @@
 //! Keep track of server stats.
 
+use std::mem;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -8,7 +9,7 @@ use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
 use pgdog_stats::Histogram;
 use pgdog_stats::memory::MemoryStats as StatsMemoryStats;
-pub(crate) use pgdog_stats::server::Counts;
+pub(crate) use pgdog_stats::server::{CheckIn, Counts};
 use tokio::time::Instant;
 
 use crate::{
@@ -87,8 +88,7 @@ mod local {
         shared: SharedServerStats,
         dirty: bool,
         pub(super) last_checkout: Counts,
-        // Query latency samples since the last check-in. Kept here, not in
-        // SharedServerStats, so the per-message shared copy doesn't grow.
+        // Latency samples since last check-in. Local so SharedServerStats stays small.
         pub(super) query_time_histogram: Histogram,
         pub(super) query_timer: Option<Instant>,
         pub(super) transaction_timer: Option<Instant>,
@@ -435,12 +435,11 @@ impl Stats {
     }
 
     /// Reset last_checkout counts and hand off the query latency samples.
-    pub(crate) fn reset_last_checkout(&mut self) -> (Counts, Histogram) {
-        let counts = self.local.last_checkout;
-        let histogram = self.local.query_time_histogram;
-        self.local.last_checkout = Counts::default();
-        self.local.query_time_histogram = Histogram::default();
-        (counts, histogram)
+    pub(crate) fn reset_last_checkout(&mut self) -> CheckIn {
+        CheckIn {
+            counts: mem::take(&mut self.local.last_checkout),
+            query_time_histogram: mem::take(&mut self.local.query_time_histogram),
+        }
     }
 
     // Fast accessor methods - read from local, no locking.
@@ -565,7 +564,6 @@ mod tests {
         let histogram = stats.query_time_histogram();
         assert_eq!(histogram.count(), 1);
         assert_eq!(histogram.sum(), Duration::from_millis(5));
-        // One observation feeds both the scalar total and the histogram.
         assert_eq!(stats.last_checkout().query_time, Duration::from_millis(5));
     }
 
@@ -597,12 +595,12 @@ mod tests {
         stats.set_timers(start);
         stats.query(start + Duration::from_millis(5), false);
 
-        // Check-in drains the samples alongside the ordinary counts...
-        let (counts, histogram) = stats.reset_last_checkout();
-        assert_eq!(counts.queries, 1);
-        assert_eq!(histogram.count(), 1);
+        // Check-in drains the samples.
+        let check_in = stats.reset_last_checkout();
+        assert_eq!(check_in.counts.queries, 1);
+        assert_eq!(check_in.query_time_histogram.count(), 1);
 
-        // ...and leaves nothing behind, so the next checkout can't re-report them.
+        // Nothing left to re-report.
         assert_eq!(stats.query_time_histogram().count(), 0);
         assert_eq!(stats.query_time_histogram().sum(), Duration::ZERO);
     }
