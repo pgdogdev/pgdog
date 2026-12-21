@@ -42,6 +42,7 @@ pub(crate) enum AggregateFunction {
     BoolOr,
     BitAnd,
     BitOr,
+    BitXor,
     Unrecognized(String),
 }
 
@@ -61,6 +62,7 @@ impl AggregateFunction {
             "bool_or" => Self::BoolOr,
             "bit_and" => Self::BitAnd,
             "bit_or" => Self::BitOr,
+            "bit_xor" => Self::BitXor,
             _ => return None,
         })
     }
@@ -82,6 +84,7 @@ impl fmt::Display for AggregateFunction {
             AggregateFunction::BoolOr => write!(f, "bool_or"),
             AggregateFunction::BitAnd => write!(f, "bit_and"),
             AggregateFunction::BitOr => write!(f, "bit_or"),
+            AggregateFunction::BitXor => write!(f, "bit_xor"),
             AggregateFunction::Unrecognized(s) => f.write_str(s),
         }
     }
@@ -488,7 +491,7 @@ mod test {
     #[test]
     fn test_parse_bool_and_bit_aggregates() {
         let aggr = parse(
-            "SELECT BOOL_AND(open), EVERY(open), BOOL_OR(open), BIT_AND(flags), BIT_OR(flags) FROM menu",
+            "SELECT BOOL_AND(open), EVERY(open), BOOL_OR(open), BIT_AND(flags), BIT_OR(flags), BIT_XOR(flags) FROM menu",
         );
         let functions = aggr
             .targets()
@@ -503,6 +506,7 @@ mod test {
                 AggregateFunction::BoolOr,
                 AggregateFunction::BitAnd,
                 AggregateFunction::BitOr,
+                AggregateFunction::BitXor,
             ]
         );
     }

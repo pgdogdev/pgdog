@@ -1,10 +1,10 @@
-//! `count`, `sum` and `avg` over `DISTINCT x`, where more than one shard can
-//! have the same `x`.
+//! `count`, `sum`, `avg` and `bit_xor` over `DISTINCT x`, where more than one
+//! shard can have the same `x`.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use super::{Error, TypeError, avg, checked_add_assign, von::cast_count};
+use super::{Error, TypeError, avg, bit::Bit, checked_add_assign, von::cast_count};
 use crate::net::messages::Datum;
 use crate::util::RowHasher;
 use pgdog_postgres_types::{DataType, Numeric};
@@ -15,6 +15,7 @@ enum Function {
     Count,
     Sum,
     Avg,
+    BitXor,
 }
 
 /// Each shard returns its distinct values in a hidden `array_agg(DISTINCT x)`
@@ -40,6 +41,10 @@ impl DistinctValues {
 
     pub(super) fn avg(column: usize, values_column: usize) -> Self {
         Self::new(Function::Avg, column, values_column)
+    }
+
+    pub(super) fn bit_xor(column: usize, values_column: usize) -> Self {
+        Self::new(Function::BitXor, column, values_column)
     }
 
     fn new(function: Function, column: usize, values_column: usize) -> Self {
@@ -87,6 +92,14 @@ impl DistinctValues {
             Function::Count => Ok(cast_count(count, self.data_type)?),
             Function::Sum => Ok(sum(self.values, self.data_type)?),
             Function::Avg => avg::divide(sum(self.values, self.data_type)?, count),
+            // Each distinct value once, in any order: XOR is commutative.
+            Function::BitXor => {
+                let mut xor = Bit::xor(self.column);
+                self.values
+                    .into_iter()
+                    .try_for_each(|value| xor.accumulate(value))?;
+                Ok(xor.finalize())
+            }
         }
     }
 
@@ -95,6 +108,7 @@ impl DistinctValues {
             Function::Count => "count",
             Function::Sum => "sum",
             Function::Avg => "avg",
+            Function::BitXor => "bit_xor",
         };
         Error::UnsupportedAggregation {
             function: String::from(function),
@@ -224,6 +238,27 @@ mod tests {
             .unwrap();
 
         assert_eq!(state.finalize().unwrap(), Datum::from(1e16 + 2.0));
+    }
+
+    #[test]
+    fn bit_xor_uses_each_value_once() {
+        // Both shards have 5. XORing their results, 5 ^ 3 and 5 ^ 12, would
+        // cancel it out and give 15. Postgres gives 3 ^ 5 ^ 12 = 10.
+        let mut state = DistinctValues::bit_xor(0, 1);
+        state
+            .accumulate(Datum::Integer(5 ^ 3), integers(&[Some(5), Some(3)]))
+            .unwrap();
+        state
+            .accumulate(Datum::Integer(5 ^ 12), integers(&[Some(12), Some(5), None]))
+            .unwrap();
+        state.accumulate(Datum::Null, Datum::Null).unwrap();
+        assert_eq!(state.finalize().unwrap(), Datum::Integer(10));
+
+        // Only NULLs, or no rows: NULL.
+        let mut state = DistinctValues::bit_xor(0, 1);
+        state.accumulate(Datum::Null, integers(&[None])).unwrap();
+        state.accumulate(Datum::Null, Datum::Null).unwrap();
+        assert_eq!(state.finalize().unwrap(), Datum::Null);
     }
 
     #[test]

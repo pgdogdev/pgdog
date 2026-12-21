@@ -5,6 +5,7 @@ use crate::net::messages::Datum;
 enum Operator {
     And,
     Or,
+    Xor,
 }
 
 impl Operator {
@@ -12,12 +13,14 @@ impl Operator {
         match self {
             Self::And => "bit_and",
             Self::Or => "bit_or",
+            Self::Xor => "bit_xor",
         }
     }
 }
 
-/// `bit_and` and `bit_or`: both are associative, so the result
-/// of each shard is combined with the same operator.
+/// `bit_and`, `bit_or` and `bit_xor`: all are associative and commutative,
+/// so the result of each shard is combined with the same operator, as
+/// Postgres' combine functions do (`aggcombinefn` in pg_aggregate.dat).
 #[derive(Debug)]
 pub(super) struct Bit {
     pub(super) column: usize,
@@ -32,6 +35,10 @@ impl Bit {
 
     pub(super) fn or(column: usize) -> Self {
         Self::new(column, Operator::Or)
+    }
+
+    pub(super) fn xor(column: usize) -> Self {
+        Self::new(column, Operator::Xor)
     }
 
     fn new(column: usize, operator: Operator) -> Self {
@@ -50,6 +57,7 @@ impl Bit {
                 match self.operator {
                     Operator::And => *$a &= $b,
                     Operator::Or => *$a |= $b,
+                    Operator::Xor => *$a ^= $b,
                 }
             };
         }
@@ -102,6 +110,21 @@ mod tests {
         state.accumulate(Datum::Null).unwrap();
         state.accumulate(0b0001i64.into()).unwrap();
         assert_eq!(state.finalize(), Datum::from(0b1001i64));
+    }
+
+    #[test]
+    fn bit_xor_merges_shards() {
+        // 0b1100 ^ 0b1010 ^ 0b0110 = 0, and NULLs are skipped.
+        let mut state = Bit::xor(0);
+        state.accumulate(Datum::Bigint(0b1100)).unwrap();
+        state.accumulate(Datum::Null).unwrap();
+        state.accumulate(Datum::Bigint(0b1010)).unwrap();
+        assert_eq!(state.finalize(), Datum::Bigint(0b0110));
+
+        let mut state = Bit::xor(0);
+        state.accumulate(Datum::SmallInt(0b0101)).unwrap();
+        state.accumulate(Datum::SmallInt(0b0101)).unwrap();
+        assert_eq!(state.finalize(), Datum::SmallInt(0));
     }
 
     #[test]
