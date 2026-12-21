@@ -22,3 +22,9 @@ FROM sql_regression_samples WHERE id < 0;
 
 SELECT grp, jsonb_agg(jsonb_build_object('n', name, 'v', num))
 FROM sql_regression_samples GROUP BY grp ORDER BY grp;
+
+SELECT grp, count(*) FROM sql_regression_samples
+GROUP BY grp HAVING string_agg(name, ',') LIKE 'ant%' ORDER BY grp;
+
+SELECT grp FROM sql_regression_samples
+GROUP BY grp HAVING string_agg(name, ', ') IS NULL ORDER BY grp;
