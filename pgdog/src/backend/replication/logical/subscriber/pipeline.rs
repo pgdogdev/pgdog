@@ -117,7 +117,7 @@ impl PipelinedConnection {
         let listener = Listener {
             rx,
             server,
-            shared: shared.clone(),
+            shared: Arc::clone(&shared),
             queue: VecDeque::new(),
             flushed: 0,
         };
@@ -127,7 +127,7 @@ impl PipelinedConnection {
         let progress = Progress {
             origin,
             address: address.clone(),
-            shared: shared.clone(),
+            shared: Arc::clone(&shared),
             check,
         };
 
@@ -820,7 +820,7 @@ mod test {
         let progress = Progress {
             origin,
             address,
-            shared: shared.clone(),
+            shared: Arc::clone(&shared),
             check,
         };
         (shared, spawn(progress.run()))

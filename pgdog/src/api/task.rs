@@ -111,7 +111,7 @@ impl TasksMap {
     fn child(&self) -> Self {
         Self {
             map: DashMap::new(),
-            counter: self.counter.clone(),
+            counter: Arc::clone(&self.counter),
         }
     }
 
@@ -209,7 +209,7 @@ impl TaskEntry {
         let state = self.state.read();
 
         TaskState {
-            definition: self.definition.clone(),
+            definition: Arc::clone(&self.definition),
             progress: state.progress.clone(),
             status: state.status.clone(),
             started_at: self.started_at,
@@ -281,7 +281,7 @@ pub(crate) struct TaskContext<T: Task> {
 impl<T: Task> Clone for TaskContext<T> {
     fn clone(&self) -> Self {
         Self {
-            task: self.task.clone(),
+            task: Arc::clone(&self.task),
             _task: PhantomData,
         }
     }
@@ -407,9 +407,9 @@ impl<T: Task> TaskContext<T> {
             state: RwLock::new(TaskEntryState::new()),
             tracing_span: span.clone(),
         });
-        tasks.insert(id, entry.clone());
+        tasks.insert(id, Arc::clone(&entry));
 
-        let terminal = TerminalOnDrop(entry.clone());
+        let terminal = TerminalOnDrop(Arc::clone(&entry));
 
         let ctx = TaskContext::<T1> {
             task: entry,
@@ -489,10 +489,10 @@ impl TaskStorage {
         };
 
         let entry = Arc::new(entry);
-        tasks.insert(id, entry.clone());
+        tasks.insert(id, Arc::clone(&entry));
 
         let ctx = TaskContext {
-            task: entry.clone(),
+            task: Arc::clone(&entry),
             _task: PhantomData,
         };
 
@@ -694,7 +694,7 @@ mod tests {
         tasks
             .map
             .iter()
-            .map(|entry| entry.value().clone())
+            .map(|entry| Arc::clone(entry.value()))
             .collect()
     }
 
@@ -705,7 +705,10 @@ mod tests {
 
         /// Root task under `id`. Roots only, so a subtask id reports absent.
         fn task(&self, id: TaskId) -> Option<Arc<TaskEntry>> {
-            self.tasks.map.get(&id).map(|entry| entry.value().clone())
+            self.tasks
+                .map
+                .get(&id)
+                .map(|entry| Arc::clone(entry.value()))
         }
     }
 
@@ -1095,8 +1098,8 @@ mod tests {
         let state_a = Arc::new(Mutex::new("initial"));
         let state_c = Arc::new(Mutex::new("initial"));
         let c = Inner {
-            state: state_c.clone(),
-            notify: notify.clone(),
+            state: Arc::clone(&state_c),
+            notify: Arc::clone(&notify),
             child: mock_successful!(state_a, child_notify),
         };
 
@@ -1156,8 +1159,8 @@ mod tests {
         let notify = Arc::new(Notify::new());
         let state = Arc::new(Mutex::new("initial"));
         let a = Cancellable {
-            state: state.clone(),
-            notify: notify.clone(),
+            state: Arc::clone(&state),
+            notify: Arc::clone(&notify),
             wind_down: Duration::from_secs(1),
         };
 
@@ -1223,7 +1226,7 @@ mod tests {
         let notify = Arc::new(Notify::new());
         let state = Arc::new(Mutex::new("initial"));
         let a = Cancellable {
-            state: state.clone(),
+            state: Arc::clone(&state),
             notify,
             wind_down: Duration::from_secs(5),
         };
@@ -1256,8 +1259,8 @@ mod tests {
         let state_a = Arc::new(Mutex::new("initial"));
         let state_c = Arc::new(Mutex::new("initial"));
         let c = Inner {
-            state: state_c.clone(),
-            notify: notify.clone(),
+            state: Arc::clone(&state_c),
+            notify: Arc::clone(&notify),
             child: mock_successful!(state_a, notify),
         };
 
@@ -1315,8 +1318,8 @@ mod tests {
         let state_a = Arc::new(Mutex::new("initial"));
         let state_c = Arc::new(Mutex::new("initial"));
         let c = Inner {
-            state: state_c.clone(),
-            notify: notify.clone(),
+            state: Arc::clone(&state_c),
+            notify: Arc::clone(&notify),
             child: mock_failing!(state_a, notify),
         };
 
@@ -1371,8 +1374,8 @@ mod tests {
         let state_a = Arc::new(Mutex::new("initial"));
         let state_c = Arc::new(Mutex::new("initial"));
         let c = Inner {
-            state: state_c.clone(),
-            notify: notify.clone(),
+            state: Arc::clone(&state_c),
+            notify: Arc::clone(&notify),
             child: mock_panicking!(state_a, notify),
         };
 
@@ -1407,11 +1410,11 @@ mod tests {
         let storage = TaskStorage::default();
 
         let other = storage.run(Gate {
-            gate: parent_gate.clone(),
+            gate: Arc::clone(&parent_gate),
         });
         let task = storage.run(TraverseRoot {
-            sub_gate: sub_gate.clone(),
-            parent_gate: parent_gate.clone(),
+            sub_gate: Arc::clone(&sub_gate),
+            parent_gate: Arc::clone(&parent_gate),
         });
 
         let id = task.id();
@@ -1488,8 +1491,8 @@ mod tests {
 
         let storage = TaskStorage::default();
         let task = storage.run(TraverseRoot {
-            sub_gate: sub_gate.clone(),
-            parent_gate: parent_gate.clone(),
+            sub_gate: Arc::clone(&sub_gate),
+            parent_gate: Arc::clone(&parent_gate),
         });
 
         settle().await;
@@ -1531,8 +1534,8 @@ mod tests {
         let id_a = task_a.id();
 
         let root = storage.run(TraverseRoot {
-            sub_gate: sub_gate.clone(),
-            parent_gate: parent_gate.clone(),
+            sub_gate: Arc::clone(&sub_gate),
+            parent_gate: Arc::clone(&parent_gate),
         });
         let root_id = root.id();
 
@@ -1582,7 +1585,7 @@ mod tests {
 
         let task = storage.run(Cancellable {
             state: Arc::new(Mutex::new("initial")),
-            notify: notify.clone(),
+            notify: Arc::clone(&notify),
             wind_down: Duration::from_secs(60),
         });
 
@@ -1608,7 +1611,7 @@ mod tests {
 
         // `Gate` never takes the cancellation token: no grace period.
         let task = storage.run(Gate {
-            gate: notify.clone(),
+            gate: Arc::clone(&notify),
         });
 
         settle().await;
@@ -1695,7 +1698,7 @@ mod tests {
         let hang_gate = Arc::new(Notify::new());
 
         let task = storage.run(Siblings {
-            fail_gate: fail_gate.clone(),
+            fail_gate: Arc::clone(&fail_gate),
             hang_gate,
         });
         let id = task.id();
@@ -1914,8 +1917,8 @@ mod tests {
 
         let storage = TaskStorage::default();
         let task = storage.run(TraverseRoot {
-            sub_gate: sub_gate.clone(),
-            parent_gate: parent_gate.clone(),
+            sub_gate: Arc::clone(&sub_gate),
+            parent_gate: Arc::clone(&parent_gate),
         });
 
         settle().await;

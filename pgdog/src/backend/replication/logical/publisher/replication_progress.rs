@@ -74,7 +74,7 @@ impl ReplicationProgress {
         );
 
         ReplicationProgressShardUpdater {
-            shards: self.shards.clone(),
+            shards: Arc::clone(&self.shards),
             shard,
         }
     }

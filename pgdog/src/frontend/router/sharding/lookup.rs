@@ -363,7 +363,7 @@ impl LookupCache {
     /// The least recently used translations are evicted when full.
     pub(crate) fn new(max_bytes: u64) -> Self {
         let stats = Arc::new(LookupStats::default());
-        let evictions = stats.clone();
+        let evictions = Arc::clone(&stats);
         Self {
             cache: Cache::builder()
                 .weigher(|key: &CacheKey, translated: &SharedStr| {
@@ -685,12 +685,7 @@ mod stats_test {
     fn test_cluster_metrics_share_lookup_stats() {
         let cluster = Cluster::new_test(&crate::config::config());
         let stats = cluster.stats();
-        let cache_stats = cluster
-            .sharding_schema()
-            .tables
-            .lookup_cache()
-            .stats()
-            .clone();
+        let cache_stats = Arc::clone(cluster.sharding_schema().tables.lookup_cache().stats());
         assert!(Arc::ptr_eq(&stats.lock().lookup, &cache_stats));
     }
 }

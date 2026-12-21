@@ -19,7 +19,7 @@ async fn checkpointer_recycles_wal_segments(wal_segment_size: usize) {
     let mut handles = Vec::with_capacity(CLIENTS);
 
     for _ in 0..CLIENTS {
-        let client = client.clone();
+        let client = Arc::clone(&client);
         handles.push(tokio::spawn(async move {
             for _ in 0..TRANSACTIONS_PER_CLIENT {
                 client.execute().await;

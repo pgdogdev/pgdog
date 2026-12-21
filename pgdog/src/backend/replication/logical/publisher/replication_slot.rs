@@ -198,9 +198,7 @@ impl ReplicationSlot<Permanent> {
     }
 
     fn acquire(&self) -> Result<OwnedSemaphorePermit, Error> {
-        self.inner
-            .available
-            .clone()
+        Arc::clone(&self.inner.available)
             .try_acquire_owned()
             .map_err(|_| Error::SlotInUse(self.name.clone()))
     }
@@ -361,7 +359,7 @@ impl<K> ReplicationSlot<K> {
 
     fn stream(&self, server: Server) -> ReplicationSlotStream {
         ReplicationSlotStream {
-            slot: self.inner.clone(),
+            slot: Arc::clone(&self.inner),
             stopped: false,
             server,
             meta_server: None,

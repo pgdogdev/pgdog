@@ -4,6 +4,7 @@
 #![allow(clippy::enum_variant_names)]
 #![warn(clippy::large_futures)]
 #![warn(clippy::unnecessary_wraps)]
+#![warn(clippy::clone_on_ref_ptr)]
 
 //! pgDog, modern PostgreSQL proxy, pooler and query router.
 
@@ -165,10 +166,6 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
     let general = &config().config.general;
 
     install_log_throttle(general);
-
-    if let Some(broadcast_addr) = general.broadcast_address {
-        net::discovery::Listener::get().run(broadcast_addr, general.broadcast_port);
-    }
 
     if let Some(openmetrics_port) = general.openmetrics_port {
         let openmetrics_host = general.openmetrics_host.clone();

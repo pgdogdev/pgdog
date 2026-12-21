@@ -72,7 +72,7 @@
           "const": "plain"
         },
         {
-          "description": "RDS IAM or Azure Workload identity.",
+          "description": "RDS IAM, Azure Workload Identity or GCP IAM.",
           "type": "string",
           "const": "external_token"
         }
@@ -246,6 +246,11 @@
           "description": "Generate an Azure Workload Identity auth token per connection attempt.",
           "type": "string",
           "const": "azure_workload_identity"
+        },
+        {
+          "description": "Use a Google Cloud SQL IAM auth token per connection attempt.",
+          "type": "string",
+          "const": "gcp_iam"
         },
         {
           "description": "Fetch dynamic credentials from HashiCorp Vault (database secrets engine).\nVault generates a new username and password on each lease.",

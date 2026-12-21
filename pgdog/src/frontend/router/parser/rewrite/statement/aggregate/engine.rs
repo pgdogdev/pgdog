@@ -115,7 +115,10 @@ impl AggregatesRewrite {
         match function {
             // Each shard returns its distinct values, and PgDog computes the
             // aggregate over their union.
-            AggregateFunction::Count | AggregateFunction::Sum | AggregateFunction::Avg
+            AggregateFunction::Count
+            | AggregateFunction::Sum
+            | AggregateFunction::Avg
+            | AggregateFunction::BitXor
                 if shared_distinct =>
             {
                 vec![HelperSpec {
@@ -163,7 +166,8 @@ impl AggregatesRewrite {
             | AggregateFunction::BoolAnd
             | AggregateFunction::BoolOr
             | AggregateFunction::BitAnd
-            | AggregateFunction::BitOr => Vec::new(),
+            | AggregateFunction::BitOr
+            | AggregateFunction::BitXor => Vec::new(),
             // We'll error later
             AggregateFunction::Unrecognized(_) => Vec::new(),
         }
@@ -212,6 +216,46 @@ mod tests {
             stmt
         });
         (select, plan.unwrap())
+    }
+
+    #[test]
+    fn rewrite_engine_projects_distinct_values_for_bit_xor() {
+        let sql = "SELECT bit_xor(flags), bit_xor(DISTINCT flags), bit_xor(DISTINCT id), \
+                   bit_or(DISTINCT flags) FROM menu";
+        let ast = pg_raw_parse::parse(sql).unwrap();
+        let Node::SelectStmt(stmt) = ast.stmts().next().unwrap() else {
+            unreachable!("not a select");
+        };
+
+        // `id` is the sharding key; repeating a value doesn't change bit_or.
+        let mut plan = None;
+        let select = make::owned(|mem| {
+            let mut stmt = mem.make_unique(stmt);
+            let aggregate = Aggregate::parse(&stmt, &Default::default());
+            plan = Some(AggregatesRewrite::rewrite_select(
+                &mut stmt.as_mut(),
+                mem,
+                &aggregate,
+                Positions::from_iter([2]),
+            ));
+            stmt
+        });
+
+        assert_eq!(
+            pg_raw_parse::deparse(&*select).unwrap().as_str(),
+            "SELECT bit_xor(flags), bit_xor(DISTINCT flags), bit_xor(DISTINCT id), \
+             bit_or(DISTINCT flags), \
+             array_agg(DISTINCT flags) AS __pgdog_distinct_col1 FROM menu"
+        );
+        assert_eq!(
+            plan.unwrap().aggregate_helpers,
+            [AggregateHelper {
+                target_column: 1,
+                distinct: true,
+                kind: HelperKind::DistinctValues,
+                alias: "__pgdog_distinct_col1".into(),
+            }]
+        );
     }
 
     #[test]

@@ -359,7 +359,7 @@ impl Cluster {
         let canonical_oids = canonicalize_oids.then(|| schema_cache.canonical_oids(name));
 
         let stats = Arc::new(Mutex::new(ClusterMetrics {
-            lookup: sharded_tables.lookup_cache().stats().clone(),
+            lookup: Arc::clone(sharded_tables.lookup_cache().stats()),
             ..Default::default()
         }));
 
@@ -374,7 +374,7 @@ impl Cluster {
                     lb_strategy,
                     rw_split,
                     load_balancer,
-                    identifier: identifier.clone(),
+                    identifier: Arc::clone(&identifier),
                     lsn_check_interval,
                     pub_sub_enabled,
                     schema_cache: schema_cache.clone(),
@@ -385,7 +385,7 @@ impl Cluster {
         let failover_signal = ClusterFailoverSignalWatcher::new(&shard_pools);
 
         Self {
-            identifier: identifier.clone(),
+            identifier: Arc::clone(&identifier),
             shards: shard_pools,
             passwords,
             pooler_mode,
@@ -554,7 +554,7 @@ impl Cluster {
 
     /// Get unique cluster identifier.
     pub(crate) fn identifier(&self) -> Arc<DatabaseUser> {
-        self.identifier.clone()
+        Arc::clone(&self.identifier)
     }
 
     /// Get pooler mode.
@@ -630,7 +630,7 @@ impl Cluster {
     }
 
     pub(crate) fn stats(&self) -> Arc<Mutex<ClusterMetrics>> {
-        self.stats.clone()
+        Arc::clone(&self.stats)
     }
 
     /// We'll need the query router to figure out
@@ -857,7 +857,7 @@ mod test {
                         number,
                         primary,
                         replicas,
-                        identifier: identifier.clone(),
+                        identifier: Arc::clone(&identifier),
                         lsn_check_interval: Duration::MAX,
                         ..Default::default()
                     })
@@ -916,7 +916,7 @@ mod test {
                 config.config.general.system_catalogs,
             );
             let stats = Arc::new(Mutex::new(ClusterMetrics {
-                lookup: sharded_tables.lookup_cache().stats().clone(),
+                lookup: Arc::clone(sharded_tables.lookup_cache().stats()),
                 ..Default::default()
             }));
 
@@ -992,7 +992,7 @@ mod test {
                         address: Address::new_test(),
                         config: Config::default(),
                     }),
-                    identifier: identifier.clone(),
+                    identifier: Arc::clone(&identifier),
                     ..Default::default()
                 })],
                 prepared_statements: config.config.general.prepared_statements,
@@ -1019,7 +1019,7 @@ mod test {
 
         pub(crate) fn new_test_single_replica(config: &ConfigAndUsers) -> Cluster {
             let mut cluster = Self::new_test_single_shard(config);
-            let identifier = cluster.identifier.clone();
+            let identifier = Arc::clone(&cluster.identifier);
             cluster.shards[0] = Shard::new(ShardConfig {
                 replicas: &[PoolConfig {
                     address: Address {
@@ -1040,7 +1040,7 @@ mod test {
         }
 
         pub(crate) fn set_sharded_tables(&mut self, sharded_tables: ShardedTables) {
-            self.stats.lock().lookup = sharded_tables.lookup_cache().stats().clone();
+            self.stats.lock().lookup = Arc::clone(sharded_tables.lookup_cache().stats());
             self.sharding_schema.tables = sharded_tables;
         }
 

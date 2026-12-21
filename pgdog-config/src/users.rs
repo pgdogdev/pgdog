@@ -236,6 +236,8 @@ pub enum ServerAuth {
     RdsIam,
     /// Generate an Azure Workload Identity auth token per connection attempt.
     AzureWorkloadIdentity,
+    /// Use a Google Cloud SQL IAM auth token per connection attempt.
+    GcpIam,
     /// Fetch dynamic credentials from HashiCorp Vault (database secrets engine).
     /// Vault generates a new username and password on each lease.
     VaultDynamic,
@@ -250,6 +252,7 @@ impl Display for ServerAuth {
             Self::Password => "password",
             Self::RdsIam => "rds_iam",
             Self::AzureWorkloadIdentity => "azure_workload_identity",
+            Self::GcpIam => "gcp_iam",
             Self::VaultDynamic => "vault_dynamic",
             Self::VaultStatic => "vault_static",
         };
@@ -261,7 +264,11 @@ impl ServerAuth {
     pub fn is_external_identity(&self) -> bool {
         matches!(
             self,
-            Self::RdsIam | Self::AzureWorkloadIdentity | Self::VaultDynamic | Self::VaultStatic
+            Self::RdsIam
+                | Self::AzureWorkloadIdentity
+                | Self::GcpIam
+                | Self::VaultDynamic
+                | Self::VaultStatic
         )
     }
 }
@@ -844,6 +851,21 @@ server_auth = "azure_workload_identity"
         let users: Users = toml::from_str(source).unwrap();
         let user = users.users.first().unwrap();
         assert_eq!(user.server_auth, ServerAuth::AzureWorkloadIdentity);
+    }
+
+    #[test]
+    fn test_user_server_auth_gcp_iam() {
+        let source = r#"
+[[users]]
+name = "my-sa@my-project.iam"
+database = "db"
+password = "secret"
+server_auth = "gcp_iam"
+"#;
+
+        let users: Users = toml::from_str(source).unwrap();
+        let user = users.users.first().unwrap();
+        assert_eq!(user.server_auth, ServerAuth::GcpIam);
     }
 
     #[test]

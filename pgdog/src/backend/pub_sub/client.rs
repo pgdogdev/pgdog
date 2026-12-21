@@ -44,7 +44,8 @@ impl PubSubClient {
         let tx = self.tx.clone();
 
         let unlisten = Arc::new(Notify::new());
-        self.unlisten.insert(channel.to_string(), unlisten.clone());
+        self.unlisten
+            .insert(channel.to_string(), Arc::clone(&unlisten));
 
         spawn(async move {
             loop {

@@ -649,7 +649,7 @@ fn connector_with_verify_mode(
     }
 
     let client_config = build_connector(&config_key)?;
-    let connector = TlsConnector::from(client_config.clone());
+    let connector = TlsConnector::from(Arc::clone(&client_config));
     CONNECTORS.write().insert(config_key, client_config);
 
     Ok(connector)
