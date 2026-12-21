@@ -13,7 +13,25 @@ pub(crate) struct AggregateTarget {
     distinct: bool,
     /// Why the shards' results of this call can't be merged the way
     /// Postgres computes it, if they can't.
-    unsupported: Option<&'static str>,
+    unsupported: Option<Unsupported>,
+}
+
+/// Why the shards' results of an aggregate call can't be merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unsupported {
+    Distinct,
+    OrderBy,
+    Delimiter,
+}
+
+impl fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Distinct => "DISTINCT is not yet supported",
+            Self::OrderBy => "ORDER BY inside the call is not yet supported",
+            Self::Delimiter => "the delimiter must be a constant or a parameter",
+        })
+    }
 }
 
 impl AggregateTarget {
@@ -29,7 +47,7 @@ impl AggregateTarget {
         self.distinct
     }
 
-    pub(crate) fn unsupported(&self) -> Option<&'static str> {
+    pub(crate) fn unsupported(&self) -> Option<Unsupported> {
         self.unsupported
     }
 }
@@ -364,19 +382,19 @@ impl AggregateFunction {
     /// `array_agg`, `jsonb_agg` and `string_agg` join the shards' results,
     /// like Postgres' combine functions for them do (`aggcombinefn` in
     /// pg_aggregate.dat). That keeps no order across shards.
-    fn unsupported(&self, call: &nodes::FuncCall) -> Option<&'static str> {
+    fn unsupported(&self, call: &nodes::FuncCall) -> Option<Unsupported> {
         if !matches!(self, Self::ArrayAgg | Self::JsonbAgg | Self::StringAgg) {
             return None;
         }
         if call.agg_distinct {
             // Postgres sorts the values of a DISTINCT aggregate.
-            Some("DISTINCT is not yet supported")
+            Some(Unsupported::Distinct)
         } else if !call.agg_order().is_empty() {
-            Some("ORDER BY inside the call is not yet supported")
+            Some(Unsupported::OrderBy)
         } else if *self == Self::StringAgg && !call.args().iter().nth(1).is_some_and(is_constant) {
             // Each value comes after its own row's delimiter, so the delimiter
             // between two shards' results is only known when all are the same.
-            Some("the delimiter must be a constant or a parameter")
+            Some(Unsupported::Delimiter)
         } else {
             None
         }
@@ -569,26 +587,21 @@ mod test {
         let found = aggr
             .targets()
             .iter()
-            .map(|target| {
-                (
-                    target.function().to_string(),
-                    target.unsupported().is_some(),
-                )
-            })
+            .map(|target| (target.function().to_string(), target.unsupported()))
             .collect::<Vec<_>>();
         assert_eq!(
             found,
             [
-                ("array_agg", false),
-                ("jsonb_agg", false),
-                ("string_agg", false),
-                ("string_agg", false),
-                ("array_agg", true),
-                ("jsonb_agg", true),
+                ("array_agg", None),
+                ("jsonb_agg", None),
+                ("string_agg", None),
+                ("string_agg", None),
+                ("array_agg", Some(Unsupported::Distinct)),
+                ("jsonb_agg", Some(Unsupported::OrderBy)),
                 // A delimiter that can change from row to row.
-                ("string_agg", true),
+                ("string_agg", Some(Unsupported::Delimiter)),
                 // Order doesn't change a count.
-                ("count", false),
+                ("count", None),
             ]
             .map(|(function, unsupported)| (function.to_owned(), unsupported))
         );

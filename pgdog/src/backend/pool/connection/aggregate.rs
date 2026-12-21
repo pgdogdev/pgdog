@@ -138,7 +138,7 @@ impl State {
         if let Some(reason) = target.unsupported() {
             return Err(Error::UnsupportedAggregation {
                 function: target.function().to_string(),
-                reason: reason.to_owned(),
+                reason: reason.to_string(),
             });
         }
         match (
@@ -154,7 +154,11 @@ impl State {
                         ),
                     });
                 };
-                Ok(Self::Avg(avg::Avg::new(target.column(), count, sum)))
+                Ok(Self::Avg(avg::Avg::new(
+                    target.column(),
+                    count.into(),
+                    sum.into(),
+                )))
             }
             (AggregateFunction::Count, false) => Ok(Self::Count(von::Count::new(target.column()))),
             (
@@ -164,6 +168,7 @@ impl State {
                 true,
             ) if let Some(values_column) = helper.distinct_values => {
                 let column = target.column();
+                let values_column = values_column.into();
                 Ok(Self::Distinct(match function {
                     AggregateFunction::Count => {
                         distinct::DistinctValues::count(column, values_column)
@@ -220,7 +225,11 @@ impl State {
                     AggregateFunction::StddevPop | AggregateFunction::StddevSamp
                 );
                 Ok(Self::Variance(variance::Variance::new(
-                    sumsq_col, sum_col, count_col, sample, sqrt,
+                    sumsq_col.into(),
+                    sum_col.into(),
+                    count_col.into(),
+                    sample,
+                    sqrt,
                 )))
             }
             (
@@ -252,7 +261,7 @@ impl State {
                     })?;
                 Ok(Self::Concat(concat::Concat::string_agg(
                     target.column(),
-                    delimiter,
+                    delimiter.into(),
                 )))
             }
             (AggregateFunction::Unrecognized(f), _) => Err(Error::UnsupportedAggregation {
@@ -334,12 +343,20 @@ impl State {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
+/// Positions of a target's helper columns. Postgres sends at most 1664
+/// columns (`MaxTupleAttributeNumber`), so a `u16` holds any of them, and this
+/// stays small: one is built per aggregate on every request.
 struct HelperColumns {
-    count: Option<usize>,
-    sum: Option<usize>,
-    sumsq: Option<usize>,
-    distinct_values: Option<usize>,
-    delimiter: Option<usize>,
+    count: Option<u16>,
+    sum: Option<u16>,
+    sumsq: Option<u16>,
+    distinct_values: Option<u16>,
+    delimiter: Option<u16>,
+}
+
+/// A column position as stored in `HelperColumns`.
+fn helper_column(index: usize) -> Option<u16> {
+    u16::try_from(index).ok()
 }
 
 // Provides everything needed (plus Grouping struct) to re-build a singular output row.
@@ -383,10 +400,10 @@ impl<'a> Aggregates<'a> {
             let key = target.column();
             match target.function() {
                 AggregateFunction::Count => {
-                    helper_columns.entry(key).or_default().count = Some(target.column());
+                    helper_columns.entry(key).or_default().count = helper_column(key);
                 }
                 AggregateFunction::Sum => {
-                    helper_columns.entry(key).or_default().sum = Some(target.column());
+                    helper_columns.entry(key).or_default().sum = helper_column(key);
                 }
                 _ => {}
             }
@@ -399,12 +416,13 @@ impl<'a> Aggregates<'a> {
                 };
 
                 let entry = helper_columns.entry(helper.target_column).or_default();
+                let index = helper_column(index);
                 match helper.kind {
-                    HelperKind::Count => entry.count = Some(index),
-                    HelperKind::Sum => entry.sum = Some(index),
-                    HelperKind::SumSquares => entry.sumsq = Some(index),
-                    HelperKind::DistinctValues => entry.distinct_values = Some(index),
-                    HelperKind::Delimiter => entry.delimiter = Some(index),
+                    HelperKind::Count => entry.count = index,
+                    HelperKind::Sum => entry.sum = index,
+                    HelperKind::SumSquares => entry.sumsq = index,
+                    HelperKind::DistinctValues => entry.distinct_values = index,
+                    HelperKind::Delimiter => entry.delimiter = index,
                 }
             }
         }
