@@ -41,6 +41,7 @@ The task still synchronizes tables before forward replication.
 The operator can then run `schema-sync --phase post` while replication runs.
 This manual post-data run ignores statement errors by default, as does admin `SCHEMA_SYNC post`.
 A second run keeps every valid index and builds again only the INVALID ones.
+If a build of the same index from an earlier run still runs on the destination, the second run cancels it, then builds the index again.
 
 ---
 

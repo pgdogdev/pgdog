@@ -33,9 +33,9 @@ fn schema_name(relation: &nodes::RangeVar) -> &str {
 /// Drop the index only if an interrupted concurrent build left it INVALID.
 fn drop_invalid_index(schema: &str, name: &str) -> Statement {
     let index = table_pattern(schema, name);
+    let literal = crate::util::sql::quote_literal(&index);
     Statement::new(format!(
-        "DO $pgdog$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass({}) AND NOT indisvalid) THEN DROP INDEX {index}; END IF; END $pgdog$",
-        crate::util::sql::quote_literal(&index),
+        "DO $pgdog$ BEGIN PERFORM pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_progress_create_index WHERE index_relid = to_regclass({literal}); IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass({literal}) AND NOT indisvalid) THEN DROP INDEX {index}; END IF; END $pgdog$",
     ))
 }
 
@@ -1363,7 +1363,7 @@ COMMENT ON EVENT TRIGGER et IS 'probe';"#,
         assert_eq!(
             sql,
             [
-                r#"DO $pgdog$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass('"public"."t_id_idx"') AND NOT indisvalid) THEN DROP INDEX "public"."t_id_idx"; END IF; END $pgdog$"#,
+                r#"DO $pgdog$ BEGIN PERFORM pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_progress_create_index WHERE index_relid = to_regclass('"public"."t_id_idx"'); IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass('"public"."t_id_idx"') AND NOT indisvalid) THEN DROP INDEX "public"."t_id_idx"; END IF; END $pgdog$"#,
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS t_id_idx ON public.t USING btree (id)",
                 "CREATE EVENT TRIGGER et ON ddl_command_end\n   EXECUTE FUNCTION public.evt()",
                 "ALTER EVENT TRIGGER et DISABLE",
@@ -1415,10 +1415,10 @@ COMMENT ON CONSTRAINT orders_fk ON zz.orders IS 'fk';"#,
         assert_eq!(
             post_data,
             [
-                r#"DO $pgdog$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass('"zz"."orders_expr_idx"') AND NOT indisvalid) THEN DROP INDEX "zz"."orders_expr_idx"; END IF; END $pgdog$"#,
+                r#"DO $pgdog$ BEGIN PERFORM pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_progress_create_index WHERE index_relid = to_regclass('"zz"."orders_expr_idx"'); IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass('"zz"."orders_expr_idx"') AND NOT indisvalid) THEN DROP INDEX "zz"."orders_expr_idx"; END IF; END $pgdog$"#,
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_expr_idx ON zz.orders USING btree ((n + 1))",
                 "ALTER INDEX zz.orders_expr_idx ALTER COLUMN 1 SET STATISTICS 500",
-                r#"DO $pgdog$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass('"zz"."orders_n_idx"') AND NOT indisvalid) THEN DROP INDEX "zz"."orders_n_idx"; END IF; END $pgdog$"#,
+                r#"DO $pgdog$ BEGIN PERFORM pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_progress_create_index WHERE index_relid = to_regclass('"zz"."orders_n_idx"'); IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass('"zz"."orders_n_idx"') AND NOT indisvalid) THEN DROP INDEX "zz"."orders_n_idx"; END IF; END $pgdog$"#,
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_n_idx ON zz.orders USING btree (n)",
                 "ALTER TABLE zz.orders CLUSTER ON orders_n_idx",
                 "COMMENT ON INDEX zz.orders_n_idx IS 'by n'",

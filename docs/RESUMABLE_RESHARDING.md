@@ -1,6 +1,6 @@
 # Resumable resharding — design
 
-This document describes the design for stoppable and resumable resharding. Stages 1 to 3 are implemented. The later stages are planned. For the current pipeline see [RESHARDING.md](./RESHARDING.md).
+This document describes the design for stoppable and resumable resharding. Stages 1 to 4 are implemented. The later stages are planned. For the current pipeline see [RESHARDING.md](./RESHARDING.md).
 
 The Overview gives a short picture of the design. Part 1 gives the plan. Part 2 gives the design that all stages share. Part 3 gives one section per implementation stage. Each stage describes the approach and the result, not the code changes.
 
@@ -11,14 +11,14 @@ The Overview gives a short picture of the design. Part 1 gives the plan. Part 2 
 |1. State foundation and pause|Implemented.|
 |2. Replication resume|Implemented.|
 |3. Copy and table sync resume|Implemented.|
-|4. Schema phase resume|Planned.|
+|4. Schema phase resume|Implemented.|
 |5. Cutover recovery|Planned.|
 |6. Reverse replication resume|Planned. Open issues.|
 |7. Operations|Planned.|
 
 # Overview
 
-This section gives a short picture of the design: the parts, how they connect, the run states, and the main tradeoffs. Stages 1 to 3 are implemented. Part 2 and Part 3 give the details. The table copy is described in Stage 3.
+This section gives a short picture of the design: the parts, how they connect, the run states, and the main tradeoffs. Stages 1 to 4 are implemented. Part 2 and Part 3 give the details. The table copy is described in Stage 3.
 
 ## How it works
 
@@ -154,7 +154,7 @@ flowchart LR
 
 |Phase|S1|S2|S3|S4|S5|S6|
 |---|---|---|---|---|---|---|
-|Pre-data schema|no|no|no|yes|yes|yes|
+|Pre-data schema|no|no|yes|yes|yes|yes|
 |Slot creation|no|yes|yes|yes|yes|yes|
 |Copy|no|no|yes|yes|yes|yes|
 |Post-data schema|no|no|partly|yes|yes|yes|
@@ -347,7 +347,7 @@ flowchart LR
 |---|---|
 |Take the lock, check the key, insert the row|The first step of the reshard or replication task takes the lock and refuses a key with a row. Then it inserts the row with stage `initializing`. The start command replies with the task id first, so a duplicate key fails the task with `ReshardingExists`, visible in `SHOW TASKS`. The task puts the resumable state into the shared run state.|
 |Hold the lock and the state connection|The shared run state. The lock lives until the run ends or pauses, not until the last copy of the state is dropped.|
-|Skip finished phases|A resume does not skip phases by the stored stage. It runs every phase again, and each phase skips its finished work: the copy skips done parts (Stage 3). Stage 4 adds stage values for the schema phases.|
+|Skip finished phases|A resume runs every phase again. Each phase skips its finished work: schema sync skips existing objects (Stage 4), the copy skips done parts (Stage 3). The stage never skips a phase.|
 |Adopt slots, keep origins|Before it takes the row, the resume loads the stored slots and their origins into the shared run state. Replication then finds them and creates nothing.|
 |Stop, error or lock loss → pause|The existing cleanup paths check the resumable state (Stage 1).|
 |Validation|The command checks the row, the command kind, the slot and the lock before it registers the task, so errors return at once. The task then validates again under the lock: the full command, the slot, the config snapshot, the stage, every slot and every origin.|
@@ -396,7 +396,7 @@ Abort and resume search shard 0 of the destination. A cutover deletes the row, s
 
 - Sharding changes during a pause are detected through the config snapshot. DDL changes are not detected.
 - A run with the default `cleanup_on_cancel true` that crashed keeps its row, slots and origins, and it can resume. A run with `cleanup_on_cancel true` that stopped normally deleted its row and cannot resume.
-- A stop in post-data schema sync can leave an INVALID index after a crashed concurrent index build. A resume runs post-data again: it drops and builds again only the INVALID indexes of normal tables and partitions, and keeps every valid index. The index of a partitioned parent is never dropped. The rerun attaches its missing children, and the index then becomes valid.
+- A stop in post-data schema sync can leave an INVALID index after a crashed concurrent index build. Postgres does not stop such a build when pgdog stops: the build continues until it ends. A resume runs post-data again. For each index, it first cancels a build of that index that `pg_stat_progress_create_index` shows, with `pg_cancel_backend`. The pgdog role must own that build or have `pg_signal_backend`. Then the resume drops and builds again only the INVALID indexes of normal tables and partitions, and keeps every valid index. The index of a partitioned parent is never dropped. The rerun attaches its missing children, and the index then becomes valid.
 - If the state connection loses the lock while pgdog still runs, and another instance takes the lock, both can act on the same copy transactions.
 - A prepared copy transaction holds its locks on the destination until the next retry of its part, the resume, the abort or the run end. While pgdog runs, no background task finishes it.
 - Slot creation on a source can wait for a prepared copy transaction when the source and the destination are on one Postgres server.
@@ -666,7 +666,7 @@ The copy runs these steps in order. Every check that can refuse the run comes be
 2. Create `pgdog.resharding_copy` on every destination shard. Check that `max_prepared_transactions` on every destination shard is at least the number of parallel copies.
 3. Run the resolver for all parts of the run. It runs before slot creation, because a new logical slot waits for running transactions, and a prepared transaction counts as running when the source and the destination are on one server.
 4. Read the markers and give each part its status. Refuse lost parts.
-5. Warn about each copied part that is no longer in the publication. Its rows stay on the destination, and replication no longer sends its changes. A table that is in the publication and has no done part is copied now, also at stage `replication`: for example a table added during a pause gets its own copy LSN as its watermark. Replication checks the copy too: when it starts in a run that copies data, it fails with `ReplicationWithoutCopy` if a table has no copy LSN. Such a table joined the publication after the copy listed its tables, and logical decoding does not send its earlier rows. No stream wrote to the table, so a resume copies it. With `cleanup_on_cancel` true, the failure removes the run, as every other failure does. The table must exist on the destination, because DDL is not replicated.
+5. Warn about each copied part that is no longer in the publication. Its rows stay on the destination, and replication no longer sends its changes. A table that is in the publication and has no done part is copied now, also at stage `replication`: for example a table added during a pause gets its own copy LSN as its watermark. Replication checks the copy too: when it starts in a run that copies data, it fails with `ReplicationWithoutCopy` if a table has no copy LSN. Such a table joined the publication after the copy listed its tables, and logical decoding does not send its earlier rows. No stream wrote to the table, so a resume copies it. With `cleanup_on_cancel` true, the failure removes the run, as every other failure does. DDL is not replicated: the pre-data rerun creates the table, or with `skip_schema_sync` the operator does.
 6. Refuse if a destination table has rows and no done part from any source shard. pgdog never truncates. This check also runs on fresh runs.
 7. Create the forward slots only if the run has none. A resumed run already has its slots.
 8. Write the stage `copy_tables`. Copy only the parts that are not done.
@@ -701,7 +701,7 @@ The copy and the run end:
 |14|pgdog stops after shard 0 commits, before shard 1. Resume.|Shard 1 committed. Part not copied again. Covered by `run::copy::test::resolve_commits_after_one_shard_committed`.|
 |15|Kill a destination Postgres right after a part commits. Restart it. Resume.|The part is still there. Not covered by an automatic test.|
 |16|The link to one destination shard breaks during `PREPARE TRANSACTION` or `COMMIT PREPARED`, while pgdog runs.|The prepared shards roll back and the part retries, or the failed shards commit on new connections. Each shard holds its rows once, and no prepared transaction stays. Covered by `integration/copy_data/commit_sync`.|
-|17|One COPY_DATA run is stopped and resumed in the copy and in the replication, with SIGKILL and STOP_TASK, while pgbench writes. Then cutover.|Every resume continues the run. A resume is refused before the run, while it runs and after the cutover. All data is on the destination. Covered by `integration/resharding/resume.sh`.|
+|17|One COPY_DATA run is stopped and resumed at `initializing`, in the copy and in the replication, with SIGKILL and STOP_TASK, while pgbench writes. Then cutover.|Every resume continues the run. A resume is refused before the run, while it runs and after the cutover. All data is on the destination. Covered by `integration/resharding/resume.sh`.|
 
 Rust tests on a real Postgres also cover: a lost part; a prepared transaction with the run prefix that pgdog did not create; a PREPARE failure that rolls back the prepared shards; a retry that finds the commit of an earlier attempt; a copy that skips done parts; a fresh copy into a non-empty table; a copied part that left the publication; the release of markers and prepared transactions by abort, cleanup and run end; and a resume at `copy_tables` with slots and without origins.
 
@@ -713,11 +713,15 @@ Goal: RESHARD with schema sync resumes in every forward phase.
 
 ### Approach
 
-Most schema statements already skip objects that exist. Foreign keys come only in post-data. The one gap: a crash during a concurrent index build leaves an INVALID index, and a rerun skips it.
+A resume runs pre-data, post-data and post-data validation again. The stage never skips them: it records only the run objects (slots, origins).
 
-- Add stage values for the schema phases, and skip pre-data and post-data when the stored stage is past them.
-- Pre-data and validation: run again.
-- Post-data: drop INVALID indexes on publication tables on all destination shards. Then run again.
+- A statement whose object exists fails with `42P07`, `42710`, `42723`, `42809` or `42P16` and is skipped. Views, functions, aggregates and plain triggers use `CREATE OR REPLACE`.
+- Pre-data ignores errors. Post-data fails on other errors, except in replicate-only runs.
+- Post-data adds a foreign key on a normal table as `NOT VALID`. A foreign key on a partitioned table is added in full, and its errors are ignored.
+- Each index of a normal table or partition: cancel its running build, drop it if INVALID, build it with `CREATE INDEX CONCURRENTLY IF NOT EXISTS`. The `ON ONLY` index of a partitioned parent is never dropped.
+- Schema sync connections set `client_connection_check_interval` to `10s`, so Postgres stops an orphan build soon after pgdog stops.
+- Validation runs `VALIDATE CONSTRAINT` again at its `[resharding] post_data_validation` stage. At `after_cutover` it is not resumable.
+- A table that joined the publication during a pause gets created, copied and indexed by the rerun. A skip by stage would lose it.
 
 ### Interface changes
 
@@ -727,7 +731,7 @@ None. A start command with `WITH (resume)` accepts runs stopped in schema phases
 
 |#|Scenario|Expected result|
 |---|---|---|
-|9|SIGKILL during a concurrent index build. Resume.|No INVALID index stays.|
+|9|SIGKILL during a concurrent index build. Resume.|No INVALID index stays. All index definitions match the source. Covered by `integration/schema_sync/resume.sh` and the Rust test `tests::schema_sync::post_data_rerun_rebuilds_only_invalid_indexes`.|
 
 Result: every forward phase of RESHARD is resumable.
 
