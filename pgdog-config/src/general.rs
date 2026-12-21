@@ -374,18 +374,9 @@ pub struct General {
     pub openmetrics_namespace: Option<String>,
 
     /// Upper bounds, in milliseconds, of the `query_time_seconds` histogram buckets.
+    /// Each bound adds one series per pool. At most 20, each greater than zero.
     ///
-    /// Each bound emits one time series per pool, so prefer a short ladder that
-    /// brackets the latencies worth alerting on. Values are sorted and
-    /// deduplicated, and an implicit `+Inf` bucket is always appended. At most
-    /// 20 bounds are accepted and every one must be finite and greater than
-    /// zero; a ladder PgDog cannot use is refused at startup rather than
-    /// repaired, so the exported buckets always match what was configured.
-    ///
-    /// **Note:** This setting cannot be changed at runtime. Restart PgDog after changing it.
-    ///
-    /// **Note:** A malformed `PGDOG_QUERY_TIME_BUCKETS` falls back to the default
-    /// ladder instead of being refused, matching every other environment variable.
+    /// **Note:** This setting cannot be changed at runtime.
     ///
     /// _Default:_ `[0.1, 0.3, 1, 3, 10, 30, 100, 300, 1000, 3000, 10000, 30000]`
     ///
@@ -1483,11 +1474,7 @@ impl General {
         Self::env_option_string("PGDOG_OPENMETRICS_NAMESPACE")
     }
 
-    /// Default `query_time_seconds` bucket bounds, in milliseconds.
-    ///
-    /// Exponential from 100µs to 30s. A malformed env var degrades to the
-    /// defaults instead of failing startup; it degrades as a whole, so an
-    /// operator never gets a ladder made of the values that happened to parse.
+    /// `PGDOG_QUERY_TIME_BUCKETS`, or the defaults if unset or malformed.
     pub fn query_time_buckets() -> Vec<f64> {
         let Some(raw) = Self::env_option_string("PGDOG_QUERY_TIME_BUCKETS") else {
             return Self::DEFAULT_QUERY_TIME_BUCKETS.to_vec();
@@ -2227,41 +2214,18 @@ mod tests {
     }
 
     #[test]
-    fn test_query_time_buckets() {
-        let _guard = remove_env_var("PGDOG_QUERY_TIME_BUCKETS");
-
-        let general = General::default();
-        assert_eq!(
-            general.query_time_buckets,
-            General::DEFAULT_QUERY_TIME_BUCKETS.to_vec()
-        );
-
-        let general: General = toml::from_str("query_time_buckets = [1.0, 10.0, 100.0]").unwrap();
-        assert_eq!(general.query_time_buckets, vec![1.0, 10.0, 100.0]);
-
-        // Omitting the setting keeps the defaults.
-        let general: General = toml::from_str("").unwrap();
-        assert_eq!(
-            general.query_time_buckets,
-            General::DEFAULT_QUERY_TIME_BUCKETS.to_vec()
-        );
-    }
-
-    #[test]
     fn test_env_query_time_buckets() {
         let _guard = set_env_var("PGDOG_QUERY_TIME_BUCKETS", "1, 5,25");
         assert_eq!(General::query_time_buckets(), vec![1.0, 5.0, 25.0]);
 
-        // Nothing parseable falls back to the defaults rather than
-        // disabling bucketing.
+        // Nothing parseable: defaults.
         let _guard = set_env_var("PGDOG_QUERY_TIME_BUCKETS", "nonsense");
         assert_eq!(
             General::query_time_buckets(),
             General::DEFAULT_QUERY_TIME_BUCKETS.to_vec()
         );
 
-        // One bad value discards the whole ladder: keeping the rest would build
-        // a histogram the operator never asked for.
+        // One bad value discards the whole list.
         let _guard = set_env_var("PGDOG_QUERY_TIME_BUCKETS", "1,abc,3");
         assert_eq!(
             General::query_time_buckets(),

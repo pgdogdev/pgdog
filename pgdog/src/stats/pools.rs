@@ -123,8 +123,7 @@ impl Pools {
         let mut query_time_histogram = Vec::with_capacity(pool_count);
 
         let histogram_bounds = histogram::bounds();
-        // Bounds are process-constant, so convert to seconds once per scrape
-        // and share the allocation across every pool's measurement.
+        // Convert once per scrape; shared by every pool.
         let histogram_bounds_seconds: Arc<[f64]> = histogram_bounds.seconds().into();
 
         let general = &crate::config::config().config.general;
@@ -1060,7 +1059,7 @@ impl Pools {
         metrics.push(Metric::new(PoolMetric {
             name: "query_time_seconds",
             measurements: query_time_histogram,
-            help: "Distribution of query execution times.",
+            help: "Query execution time distribution, in seconds.",
             unit: Some(MetricUnit::Seconds),
             metric_type: MetricType::Histogram,
         }));

@@ -39,10 +39,7 @@ static PREV_COUNTERS: Lazy<Mutex<HashMap<CounterKey, f64>>> =
 static PREV_HISTOGRAMS: Lazy<Mutex<HashMap<CounterKey, HistogramState>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// Bucket counts, sum and observation count for one histogram data point:
-/// either a cumulative snapshot or a per-export delta. Bucket counts are
-/// per-bucket, as OTLP expects, not the cumulative `le` counts the
-/// OpenMetrics endpoint renders.
+/// One histogram data point (cumulative or delta). Buckets are per-bucket, as OTLP expects.
 #[derive(Clone, Debug, PartialEq)]
 struct HistogramState {
     buckets: Vec<u64>,
@@ -176,8 +173,7 @@ pub(crate) struct HistogramDataPoint {
     /// Per-bucket counts; one longer than `explicit_bounds`.
     #[serde(serialize_with = "u64s_to_strings")]
     pub(crate) bucket_counts: Vec<u64>,
-    /// Upper bounds, excluding the implicit `+Inf` bucket. Shared with the
-    /// source measurement rather than copied per data point.
+    /// Upper bounds, excluding `+Inf`.
     pub(crate) explicit_bounds: Arc<[f64]>,
     pub(crate) attributes: Vec<KeyValue>,
 }
@@ -278,8 +274,7 @@ fn percent_decode(s: &str) -> String {
     result
 }
 
-/// The scalar value of a measurement, or `None` for a histogram, which has no
-/// single value and is never exported as a `NumberDataPoint`.
+/// The scalar value, or `None` for a histogram.
 fn measurement_to_f64(m: &MeasurementType) -> Option<f64> {
     match m {
         MeasurementType::Float(f) => Some(*f),
@@ -311,17 +306,7 @@ fn data_point_attributes(labels: &[Label], common_attrs: &[KeyValue]) -> Vec<Key
         .collect()
 }
 
-/// Build one OTLP histogram data point from a measurement.
-///
-/// Pool histograms accumulate for the pool's lifetime, so the measurement is
-/// always cumulative: the cumulative export passes it through, and the delta
-/// export diffs it against the previous one.
-///
-/// Unlike delta counters, which report their running total on first sight,
-/// the first delta export of a histogram only records it and sends nothing:
-/// a lifetime distribution reported as one interval would skew that
-/// interval's percentiles. A reset (anything going backwards) is treated the
-/// same way.
+/// Build an OTLP histogram data point. In delta mode, the first sighting or a reset sends nothing.
 fn histogram_data_point(
     metric_name: &str,
     measurement: &Measurement,
@@ -383,8 +368,7 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
         .map(|metric| {
             let name = format!("{}.{}", namespace, metric.name());
 
-            // A histogram data point shares no fields with `NumberDataPoint`,
-            // so histograms take their own path.
+            // Histograms use `HistogramDataPoint`.
             if metric.metric_type() == MetricType::Histogram {
                 let data_points = metric
                     .measurements()
@@ -932,7 +916,7 @@ mod test {
 
         build_request(&[&histogram_with("delta_reset", &[2, 1, 2], 1.5, 5)], "20");
 
-        // Pool recreated: counts went backwards. Skip rather than send negatives.
+        // Counts went backwards (pool recreated): skip.
         let request = build_request(&[&histogram_with("delta_reset", &[1, 0, 0], 0.25, 1)], "30");
         assert_eq!(first_histogram_as_json(&request)["dataPoints"], json!([]));
 

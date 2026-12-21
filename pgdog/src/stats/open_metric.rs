@@ -12,8 +12,7 @@ pub(crate) enum MetricType {
     #[default]
     Gauge,
     Counter,
-    /// A distribution. Renders as several series (`_bucket`/`_sum`/`_count`)
-    /// rather than one, and carries a `MeasurementType::Histogram`.
+    /// Renders as `_bucket`/`_sum`/`_count`; carries `MeasurementType::Histogram`.
     Histogram,
 }
 
@@ -69,25 +68,14 @@ pub(crate) enum MeasurementType {
     Float(f64),
     Integer(i64),
     Millis(u128),
-    /// Distribution rendered as an OpenMetrics histogram.
-    ///
-    /// Boxed: the payload dwarfs the scalar variants, and one `Measurement` per
-    /// pool per metric family is built and deep-cloned on every scrape, so the
-    /// padding would be paid by every gauge and counter in the process.
+    /// Boxed to keep the scalar variants small.
     Histogram(Box<HistogramMeasurement>),
 }
 
-/// A histogram observation set, in seconds.
-///
-/// Bucket counts are per-bucket, as the source `pgdog_stats::Histogram`
-/// reports them; the OpenMetrics renderer accumulates them on the way out via
-/// `cumulative`. `bounds` excludes the implicit `+Inf` bucket, so
-/// `buckets.len() == bounds.len() + 1`.
+/// Histogram in seconds. `buckets` are per-bucket; `buckets.len() == bounds.len() + 1`.
 #[derive(Debug, Clone)]
 pub(crate) struct HistogramMeasurement {
-    /// Upper bounds in seconds, ascending. Bounds are process-constant, so one
-    /// shared allocation backs every pool's measurement; cloning a measurement
-    /// only bumps the refcount.
+    /// Upper bounds in seconds, ascending. Shared across pools.
     pub(crate) bounds: Arc<[f64]>,
     /// Per-bucket (non-cumulative) counts, with the `+Inf` bucket last.
     pub(crate) buckets: Vec<u64>,
@@ -98,7 +86,6 @@ pub(crate) struct HistogramMeasurement {
 }
 
 impl HistogramMeasurement {
-    /// Build a measurement from per-bucket (non-cumulative) counts.
     pub(crate) fn new(
         bounds: impl Into<Arc<[f64]>>,
         per_bucket: impl Into<Vec<u64>>,
@@ -114,11 +101,7 @@ impl HistogramMeasurement {
     }
 }
 
-/// Running sum of per-bucket counts.
-///
-/// OpenMetrics `le` buckets are cumulative; OTLP's are not. Cumulative is a
-/// property of the `le` wire format, not of the data, so the conversion lives
-/// at the OpenMetrics boundary rather than in the measurement.
+/// Running sum of per-bucket counts, for OpenMetrics `le` buckets.
 fn cumulative(per_bucket: &[u64]) -> Vec<u64> {
     let mut buckets = Vec::with_capacity(per_bucket.len());
     let mut running = 0u64;
@@ -166,12 +149,7 @@ impl From<u128> for MeasurementType {
 }
 
 impl MeasurementType {
-    /// Whether a measurement of this shape can be exported under a metric
-    /// declared as `metric_type`.
-    ///
-    /// Histograms render and encode completely differently from scalars, so
-    /// the two must agree: a `Histogram` measurement only fits a `Histogram`
-    /// metric, and scalar measurements only fit `Gauge` or `Counter`.
+    /// Histogram measurements need a `Histogram` metric; scalars need `Gauge` or `Counter`.
     fn matches(&self, metric_type: MetricType) -> bool {
         match metric_type {
             MetricType::Histogram => matches!(self, MeasurementType::Histogram(_)),
@@ -268,7 +246,6 @@ impl Measurement {
 
     pub(crate) fn render(&self, name: &str) -> String {
         let value = match &self.measurement {
-            // Histograms render as several lines, so they bypass the scalar format.
             MeasurementType::Histogram(histogram) => return self.render_histogram(name, histogram),
             MeasurementType::Float(f) => format!("{:.3}", f),
             MeasurementType::Integer(i) => i.to_string(),
@@ -278,8 +255,7 @@ impl Measurement {
         format!("{}{} {}", name, self.render_labels(&[]), value)
     }
 
-    /// Render the label set, appending `extra` labels after this
-    /// measurement's own.
+    /// Render labels, with `extra` appended.
     fn render_labels(&self, extra: &[(&str, String)]) -> String {
         if self.labels.is_empty() && extra.is_empty() {
             return String::new();
@@ -299,16 +275,12 @@ impl Measurement {
         format!("{{{}}}", labels.join(","))
     }
 
-    /// Render `_bucket`, `_sum` and `_count` series for a histogram.
-    ///
-    /// Per the OpenMetrics spec, bucket counts are cumulative and the final
-    /// bucket must be `le="+Inf"`.
+    /// Render `_bucket` (cumulative, ending `le="+Inf"`), `_sum` and `_count`.
     fn render_histogram(&self, name: &str, histogram: &HistogramMeasurement) -> String {
         let mut lines = Vec::with_capacity(histogram.buckets.len() + 2);
         let buckets = cumulative(&histogram.buckets);
 
-        // `bounds` excludes +Inf, so zip stops one short and leaves the
-        // overflow bucket for the explicit +Inf line below.
+        // zip skips the +Inf bucket; it's written below.
         for (bound, count) in histogram.bounds.iter().zip(buckets.iter()) {
             lines.push(format!(
                 "{}_bucket{} {}",
@@ -342,13 +314,7 @@ impl Measurement {
     }
 }
 
-/// Format a bucket bound without losing sub-millisecond precision.
-///
-/// Bounds are seconds, so a default `{}` on `0.0001` would render as
-/// `0.0001` but `1e-5` in scientific notation, which Prometheus rejects.
-/// Nine decimals preserve `Duration`'s nanosecond resolution, so two
-/// distinct bounds can never collapse to the same `le` label — duplicate
-/// series fail the entire Prometheus scrape.
+/// Format a bound with nanosecond precision and no scientific notation.
 fn format_bound(bound: f64) -> String {
     let formatted = format!("{:.9}", bound);
     let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
@@ -368,10 +334,7 @@ impl Metric {
     pub(crate) fn new(metric: impl OpenMetric + 'static) -> Self {
         let metric: Box<dyn OpenMetric> = Box::new(metric);
 
-        // Exporters branch on `metric_type()` and then pattern-match each
-        // measurement, so a disagreement between the two fails silently:
-        // `# TYPE … gauge` followed by `_bucket` lines, a histogram exported
-        // as `0.0` over OTLP, or scalars dropped from a `Histogram` metric.
+        // A type/measurement mismatch would export silently wrong data.
         debug_assert!(
             metric
                 .measurements()
@@ -413,8 +376,7 @@ impl std::fmt::Display for Metric {
         }
 
         for measurement in self.measurements() {
-            // A measurement can render as several lines (histograms), and each
-            // one needs the namespace prefix.
+            // Prefix every line (histograms render several).
             for line in measurement.render(name).lines() {
                 writeln!(f, "{}{}", prefix, line)?;
             }
@@ -462,9 +424,7 @@ mod test {
         assert_eq!(render.lines().next().unwrap(), "# TYPE pgdog.test gauge");
         assert_eq!(render.lines().last().unwrap(), "pgdog.test 5");
 
-        // A histogram renders as several lines, and every one needs the
-        // prefix. Asserted here rather than in its own test because the
-        // namespace is global state.
+        // Histogram lines need the prefix too. Here because the namespace is global.
         struct TestHistogram(Measurement);
 
         impl OpenMetric for TestHistogram {
@@ -536,9 +496,7 @@ mod test {
     fn histogram_new_preserves_per_bucket_counts() {
         let histogram = test_histogram();
 
-        // Stored verbatim, matching the source `pgdog_stats::Histogram`.
-        // Accumulating is the OpenMetrics renderer's job, not the
-        // measurement's — OTLP wants these counts as they are.
+        // Stored per-bucket, not cumulative.
         assert_eq!(histogram.buckets, vec![1, 2, 0, 1]);
         assert_eq!(histogram.count, 4);
     }
@@ -549,7 +507,6 @@ mod test {
         assert_eq!(cumulative(&[]), Vec::<u64>::new());
         assert_eq!(cumulative(&[0, 0, 0]), vec![0, 0, 0]);
 
-        // Never decreases, whatever the inputs.
         let counts = cumulative(&[3, 0, 7, 0, 0, 11]);
         assert!(
             counts.windows(2).all(|pair| pair[0] <= pair[1]),
@@ -565,8 +522,7 @@ mod test {
 
     #[test]
     fn last_cumulative_bucket_agrees_with_count() {
-        // The `+Inf` line renders `count`, not the last bucket, so the two
-        // reach the wire by different routes and must not disagree.
+        // `+Inf` renders `count`; it must equal the bucket total.
         let histogram = test_histogram();
         let buckets = cumulative(&histogram.buckets);
 
@@ -643,8 +599,6 @@ mod test {
     fn bound_formatting_distinguishes_sub_microsecond_bounds() {
         use std::time::Duration;
 
-        // Distinct Durations must never collapse to the same le label:
-        // duplicates fail the entire Prometheus scrape.
         assert_eq!(
             format_bound(Duration::from_nanos(100).as_secs_f64()),
             "0.0000001"
