@@ -220,7 +220,7 @@ impl QueryParserTest {
 
         if use_parser {
             // Some requests (like Close) don't have a query
-            if let Ok(Some(buffered_query)) = request.query() {
+            if let Some(buffered_query) = request.query() {
                 let ctx = AstContext::from_cluster(
                     &self.cluster,
                     &self.params,
@@ -242,7 +242,6 @@ impl QueryParserTest {
             self.transaction,
             self.sticky,
         )
-        .unwrap()
         .with_resolved_lookups(self.resolved_lookups.clone());
 
         let command = self.parser.parse(router_ctx)?;

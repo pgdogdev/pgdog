@@ -82,7 +82,7 @@ mod tests {
         buffer.cached = ast.cached;
         buffer.routing_comment = Some(ast.comment);
 
-        let ctx = RouterContext::new(&buffer, &cluster, &params, None, Sticky::new()).unwrap();
+        let ctx = RouterContext::new(&buffer, &cluster, &params, None, Sticky::new());
 
         match QueryParser::default().parse(ctx).unwrap().clone() {
             Command::Query(route) => route,
@@ -116,7 +116,7 @@ mod tests {
         buffer.cached = ast.cached;
         buffer.routing_comment = Some(ast.comment);
 
-        let ctx = RouterContext::new(&buffer, &cluster, &params, None, Sticky::new()).unwrap();
+        let ctx = RouterContext::new(&buffer, &cluster, &params, None, Sticky::new());
 
         match QueryParser::default().parse(ctx).unwrap().clone() {
             Command::Query(route) => route,

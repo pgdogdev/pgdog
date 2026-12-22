@@ -59,7 +59,7 @@ impl StreamContext {
         )?;
         request.ast = Some(entry.ast);
 
-        let router_context = RouterContext::new(&request, cluster, &*PARAMS, None, Sticky::new())?;
+        let router_context = RouterContext::new(&request, cluster, &*PARAMS, None, Sticky::new());
         let mut router = Router::new();
         router.query(router_context)?;
 
@@ -74,7 +74,7 @@ impl StreamContext {
                 .await
                 .map_err(|err| Error::Lookup(err.message.clone()))?;
             let router_context =
-                RouterContext::new(&request, cluster, &*PARAMS, None, Sticky::new())?
+                RouterContext::new(&request, cluster, &*PARAMS, None, Sticky::new())
                     .with_resolved_lookups(resolved);
             router.query(router_context)?;
 
@@ -181,11 +181,8 @@ mod test {
         let parse = Parse::new_anonymous("INSERT INTO sharded (id) VALUES ($1)");
 
         let ctx = StreamContext::new(&cluster, &tuple, &parse).await.unwrap();
-        assert_eq!(ctx.bind.parameter_format(0).unwrap(), Format::Binary);
-        assert_eq!(
-            ctx.bind.parameter(0).unwrap().unwrap().data(),
-            &id.to_be_bytes()
-        );
+        assert_eq!(ctx.bind.parameter_format(0), Format::Binary);
+        assert_eq!(ctx.bind.parameter(0).unwrap().data(), &id.to_be_bytes());
         assert!(matches!(ctx.shard(), Shard::Direct(_)));
     }
 
@@ -207,7 +204,7 @@ mod test {
         };
         let bind = key.to_bind("__pgdog_1");
 
-        assert_eq!(bind.parameter(0).unwrap().unwrap().text(), Some("99")); // id → $1
+        assert_eq!(bind.parameter(0).unwrap().text(), Some("99")); // id → $1
         assert_eq!(
             table.delete(),
             r#"DELETE FROM "public"."test_table" WHERE "id" = $1"#
@@ -236,8 +233,8 @@ mod test {
         };
         let bind = key.to_bind("__pgdog_1");
 
-        assert_eq!(bind.parameter(0).unwrap().unwrap().text(), Some("5")); // id → $1
-        assert_eq!(bind.parameter(1).unwrap().unwrap().text(), Some("3")); // version → $2
+        assert_eq!(bind.parameter(0).unwrap().text(), Some("5")); // id → $1
+        assert_eq!(bind.parameter(1).unwrap().text(), Some("3")); // version → $2
         assert_eq!(
             table.delete(),
             r#"DELETE FROM "public"."test_table" WHERE "id" = $1 AND "version" = $2"#,
@@ -269,9 +266,9 @@ mod test {
         };
         let bind = tuple.to_bind("__pgdog_1");
 
-        assert_eq!(bind.parameter(0).unwrap().unwrap().text(), Some("alice")); // name → $1
-        assert_eq!(bind.parameter(1).unwrap().unwrap().text(), Some("42")); // value → $2
-        assert_eq!(bind.parameter(2).unwrap().unwrap().text(), Some("99")); // id → $3
+        assert_eq!(bind.parameter(0).unwrap().text(), Some("alice")); // name → $1
+        assert_eq!(bind.parameter(1).unwrap().text(), Some("42")); // value → $2
+        assert_eq!(bind.parameter(2).unwrap().text(), Some("99")); // id → $3
         assert_eq!(
             table.insert(),
             r#"INSERT INTO "public"."test_table" ("name", "value", "id") VALUES ($1, $2, $3)"#,
@@ -303,9 +300,9 @@ mod test {
         };
         let bind = tuple.to_bind("__pgdog_1");
 
-        assert_eq!(bind.parameter(0).unwrap().unwrap().text(), Some("alice")); // name → $1
-        assert_eq!(bind.parameter(1).unwrap().unwrap().text(), Some("42")); // value → $2
-        assert_eq!(bind.parameter(2).unwrap().unwrap().text(), Some("99")); // id → $3
+        assert_eq!(bind.parameter(0).unwrap().text(), Some("alice")); // name → $1
+        assert_eq!(bind.parameter(1).unwrap().text(), Some("42")); // value → $2
+        assert_eq!(bind.parameter(2).unwrap().text(), Some("99")); // id → $3
         assert_eq!(
             table.upsert(),
             r#"INSERT INTO "public"."test_table" ("name", "value", "id") VALUES ($1, $2, $3) ON CONFLICT ("id") DO UPDATE SET "name" = $1, "value" = $2"#,
@@ -332,8 +329,8 @@ mod test {
         };
         let bind = tuple.to_bind("__pgdog_1");
 
-        assert_eq!(bind.parameter(0).unwrap().unwrap().text(), Some("alice")); // name → $1
-        assert_eq!(bind.parameter(1).unwrap().unwrap().text(), Some("99")); // id → $2
+        assert_eq!(bind.parameter(0).unwrap().text(), Some("alice")); // name → $1
+        assert_eq!(bind.parameter(1).unwrap().text(), Some("99")); // id → $2
         assert_eq!(
             table.update(),
             r#"UPDATE "public"."test_table" SET "name" = $1 WHERE "id" = $2"#,
@@ -360,9 +357,9 @@ mod test {
         };
         let bind = partial.to_bind("__pgdog_1");
 
-        assert_eq!(bind.parameter(0).unwrap().unwrap().text(), Some("7")); // id → $1
-        assert_eq!(bind.parameter(1).unwrap().unwrap().text(), Some("aa")); // a → $2
-        assert_eq!(bind.parameter(2).unwrap().unwrap().text(), Some("cc")); // c → $3
+        assert_eq!(bind.parameter(0).unwrap().text(), Some("7")); // id → $1
+        assert_eq!(bind.parameter(1).unwrap().text(), Some("aa")); // a → $2
+        assert_eq!(bind.parameter(2).unwrap().text(), Some("cc")); // c → $3
         assert_eq!(
             table.update_partial(&present),
             r#"UPDATE "public"."test_table" SET "a" = $2, "c" = $3 WHERE "id" = $1"#,

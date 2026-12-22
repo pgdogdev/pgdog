@@ -697,3 +697,174 @@ SELECT id FROM subusers
 WHERE id <= $1 AND id IN (SELECT u.id FROM suborders o JOIN subusers u ON o.id = u.id WHERE o.id >= $2)
 ORDER BY id;
 
+
+-- case
+-- used by: Mastodon, which uses this kind of query to list ancestors for reply when client opens a thread
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/concerns/status/threading_concern.rb#L50-L68
+-- route select: 0,1
+-- sql: SELECT id, in_reply_to_id, ARRAY[id] FROM subposts WHERE id = 4
+-- route select: 0,1
+-- sql(4x): WITH search_tree(id, in_reply_to_id, path) AS (SELECT u.c1, u.c2, ($3::pg_catalog._int8)[u.c3 + 1:u.c3 + u.c4] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8, $4::pg_catalog._int4, $5::pg_catalog._int4) u(c1, c2, c3, c4)) SELECT subposts.id, subposts.in_reply_to_id, path || subposts.id FROM search_tree JOIN subposts ON subposts.id = search_tree.in_reply_to_id WHERE NOT subposts.id = ANY(path)
+-- route select: any
+-- sql: WITH RECURSIVE search_tree(id, in_reply_to_id, path) AS (SELECT u.c1, u.c2, ($3::pg_catalog._int8)[u.c3 + 1:u.c3 + u.c4] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8, $4::pg_catalog._int4, $5::pg_catalog._int4) u(c1, c2, c3, c4)) SELECT id FROM search_tree ORDER BY path LIMIT 4096
+WITH RECURSIVE search_tree(id, in_reply_to_id, path) AS (
+    SELECT id, in_reply_to_id, ARRAY[id] FROM subposts WHERE id = 4
+    UNION ALL
+    SELECT subposts.id, subposts.in_reply_to_id, path || subposts.id
+    FROM search_tree
+    JOIN subposts ON subposts.id = search_tree.in_reply_to_id
+    WHERE NOT subposts.id = ANY(path)
+)
+SELECT id FROM search_tree ORDER BY path LIMIT 4096;
+
+-- case
+-- used by: Mastodon, which lists the replies (**with a limit**) below a post when **signed-out** visitor opens a thread
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/concerns/status/threading_concern.rb#L70-L90
+-- route select: 0,1
+-- sql: SELECT id, ARRAY[id] FROM subposts WHERE id = 1
+-- route select: 0,1
+-- sql(2x): WITH search_tree(id, path) AS (SELECT u.c1, ($2::pg_catalog._int8)[u.c2 + 1:u.c2 + u.c3] FROM unnest($1::pg_catalog._int8, $3::pg_catalog._int4, $4::pg_catalog._int4) u(c1, c2, c3)) SELECT subposts.id, path || subposts.id FROM search_tree JOIN subposts ON subposts.in_reply_to_id = search_tree.id WHERE COALESCE(array_length(path, 1) < 2, true) AND NOT subposts.id = ANY(path)
+-- route select: any
+-- sql: WITH RECURSIVE search_tree(id, path) AS (SELECT u.c1, ($2::pg_catalog._int8)[u.c2 + 1:u.c2 + u.c3] FROM unnest($1::pg_catalog._int8, $3::pg_catalog._int4, $4::pg_catalog._int4) u(c1, c2, c3)) SELECT id FROM search_tree ORDER BY path LIMIT 61
+WITH RECURSIVE search_tree(id, path) AS (
+    SELECT id, ARRAY[id] FROM subposts WHERE id = 1
+    UNION ALL
+    SELECT subposts.id, path || subposts.id
+    FROM search_tree
+    JOIN subposts ON subposts.in_reply_to_id = search_tree.id
+    WHERE COALESCE(array_length(path, 1) < 2, TRUE) AND NOT subposts.id = ANY(path)
+)
+SELECT id FROM search_tree ORDER BY path LIMIT 61;
+
+-- case
+-- used by: Mastodon, which lists the replies below a post when a **signed-in** user opens a thread
+--          (**with no limit**; vs the one above, which did have a limit)
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/concerns/status/threading_concern.rb#L70-L90
+-- route select: 0,1
+-- sql: SELECT id, ARRAY[id] FROM subposts WHERE id = 1
+-- route select: 0,1
+-- sql(4x): WITH search_tree(id, path) AS (SELECT u.c1, ($2::pg_catalog._int8)[u.c2 + 1:u.c2 + u.c3] FROM unnest($1::pg_catalog._int8, $3::pg_catalog._int4, $4::pg_catalog._int4) u(c1, c2, c3)) SELECT subposts.id, path || subposts.id FROM search_tree JOIN subposts ON subposts.in_reply_to_id = search_tree.id WHERE COALESCE(array_length(path, 1) < NULL, true) AND NOT subposts.id = ANY(path)
+-- route select: any
+-- sql: WITH RECURSIVE search_tree(id, path) AS (SELECT u.c1, ($2::pg_catalog._int8)[u.c2 + 1:u.c2 + u.c3] FROM unnest($1::pg_catalog._int8, $3::pg_catalog._int4, $4::pg_catalog._int4) u(c1, c2, c3)) SELECT id FROM search_tree ORDER BY path LIMIT 4097
+WITH RECURSIVE search_tree(id, path) AS (
+    SELECT id, ARRAY[id] FROM subposts WHERE id = 1
+    UNION ALL
+    SELECT subposts.id, path || subposts.id
+    FROM search_tree
+    JOIN subposts ON subposts.in_reply_to_id = search_tree.id
+    WHERE COALESCE(array_length(path, 1) < NULL, TRUE) AND NOT subposts.id = ANY(path)
+)
+SELECT id FROM search_tree ORDER BY path LIMIT 4097;
+
+-- case
+-- used by: Mastodon, which only shows a direct message from a stranger if the stranger replies to a direct message from you
+--          (Mastodon walks up the thread to find your direct message to the stranger)
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/services/notify_service.rb#L79-L96
+-- route select: 0,1
+-- sql: SELECT s.id FROM subposts s WHERE s.id = 4
+-- route select: 1
+-- sql: SELECT m.id, m.silent, m.account_id, m.status_id FROM submentions m WHERE m.silent = false AND m.account_id = 3 AND m.status_id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1))
+-- route select: 0,1
+-- sql: SELECT s.id, s.in_reply_to_id, m.id, ARRAY[s.id], 0 FROM subposts s LEFT JOIN (SELECT u.c1, u.c2, u.c3, u.c4 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._bool, $3::pg_catalog._int8, $4::pg_catalog._int8) u(c1, c2, c3, c4)) m(id, silent, account_id, status_id) ON m.silent = false AND m.account_id = 3 AND m.status_id = s.id WHERE s.id = 4
+-- route select: 1
+-- sql(2x): SELECT * FROM submentions m WHERE m.silent = false AND m.account_id = 3
+-- route select: 0,1
+-- sql(2x): WITH ancestors(id, in_reply_to_id, mention_id, path, depth) AS (SELECT u.c1, u.c2, u.c3, ($4::pg_catalog._int8)[u.c4 + 1:u.c4 + u.c5], u.c6 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8, $3::pg_catalog._int8, $5::pg_catalog._int4, $6::pg_catalog._int4, $7::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6)) SELECT s.id, s.in_reply_to_id, m.id, ancestors.path || s.id, ancestors.depth + 1 FROM ancestors JOIN subposts s ON s.id = ancestors.in_reply_to_id LEFT JOIN (SELECT u.c1, u.c2, u.c3, u.c4 FROM unnest($8::pg_catalog._int8, $9::pg_catalog._int8, $10::pg_catalog._int8, $11::pg_catalog._bool) u(c1, c2, c3, c4)) m(id, status_id, account_id, silent) ON m.silent = false AND m.account_id = 3 AND m.status_id = s.id AND s.account_id = 1 WHERE ancestors.mention_id IS NULL AND NOT s.id = ANY(path) AND ancestors.depth < 100
+-- route select: 0
+-- sql: WITH RECURSIVE ancestors(id, in_reply_to_id, mention_id, path, depth) AS (SELECT u.c1, u.c2, u.c3, ($4::pg_catalog._int8)[u.c4 + 1:u.c4 + u.c5], u.c6 FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8, $3::pg_catalog._int8, $5::pg_catalog._int4, $6::pg_catalog._int4, $7::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6)) SELECT count(*) FROM ancestors JOIN subposts s ON s.id = ancestors.id WHERE ancestors.mention_id IS NOT NULL AND s.account_id = 1
+WITH RECURSIVE ancestors(id, in_reply_to_id, mention_id, path, depth) AS (
+    SELECT s.id, s.in_reply_to_id, m.id, ARRAY[s.id], 0
+    FROM subposts s
+    LEFT JOIN submentions m ON m.silent = FALSE AND m.account_id = 3 AND m.status_id = s.id
+    WHERE s.id = 4
+    UNION ALL
+    SELECT s.id, s.in_reply_to_id, m.id, ancestors.path || s.id, ancestors.depth + 1
+    FROM ancestors
+    JOIN subposts s ON s.id = ancestors.in_reply_to_id
+    LEFT JOIN submentions m ON m.silent = FALSE AND m.account_id = 3 AND m.status_id = s.id AND s.account_id = 1
+    WHERE ancestors.mention_id IS NULL AND NOT s.id = ANY(path) AND ancestors.depth < 100
+)
+SELECT COUNT(*) FROM ancestors
+JOIN subposts s ON s.id = ancestors.id
+WHERE ancestors.mention_id IS NOT NULL AND s.account_id = 1;
+
+-- case
+-- used by: Mastodon, which combines similar notifications into one entry (e.g., "ana and 2 others favourited your post")
+--          and lists only the newest notification for each entry
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/notification.rb#L199-L228
+-- $1 = 1
+-- $2 = 1
+-- $3 = 40
+-- route select: 0
+-- sql(5x): SELECT subnotifications.from_account_id FROM subnotifications WHERE subnotifications.account_id = $1
+-- route select: 0,1
+-- sql(5x): SELECT subusers.id FROM subusers WHERE subusers.id IN (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1))
+-- route select: 0
+-- sql: SELECT subnotifications.*, ARRAY[COALESCE(subnotifications.group_key, 'ungrouped-' || subnotifications.id)] AS groups FROM subnotifications JOIN (SELECT u.c1 FROM unnest($3::pg_catalog._int8) u(c1)) subusers(id) ON subusers.id = subnotifications.from_account_id WHERE subnotifications.account_id = $1 ORDER BY subnotifications.id DESC LIMIT $2
+-- route select: 0
+-- sql(4x): WITH grouped_notifications(id, account_id, from_account_id, group_key, groups) AS (SELECT u.c1, u.c2, u.c3, u.c4, ($7::pg_catalog._text)[u.c5 + 1:u.c5 + u.c6] FROM unnest($3::pg_catalog._int8, $4::pg_catalog._int8, $5::pg_catalog._int8, $6::pg_catalog._text, $8::pg_catalog._int4, $9::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6)) SELECT notifications.*, array_append(wt.groups, COALESCE(notifications.group_key, 'ungrouped-' || notifications.id)) AS groups FROM (SELECT id, groups FROM grouped_notifications WHERE array_length(grouped_notifications.groups, 1) < 40) wt, LATERAL (SELECT subnotifications.* FROM subnotifications JOIN (SELECT u.c1 FROM unnest($10::pg_catalog._int8) u(c1)) subusers(id) ON subusers.id = subnotifications.from_account_id WHERE subnotifications.account_id = $1 AND subnotifications.id < wt.id AND NOT COALESCE(subnotifications.group_key, 'ungrouped-' || subnotifications.id) = ANY(wt.groups) ORDER BY subnotifications.id DESC LIMIT $2) notifications
+-- route select: any
+-- sql: WITH RECURSIVE grouped_notifications(id, account_id, from_account_id, group_key, groups) AS (SELECT u.c1, u.c2, u.c3, u.c4, ($6::pg_catalog._text)[u.c5 + 1:u.c5 + u.c6] FROM unnest($2::pg_catalog._int8, $3::pg_catalog._int8, $4::pg_catalog._int8, $5::pg_catalog._text, $7::pg_catalog._int4, $8::pg_catalog._int4) u(c1, c2, c3, c4, c5, c6)) SELECT notifications.* FROM grouped_notifications notifications ORDER BY notifications.id DESC LIMIT $1
+WITH RECURSIVE grouped_notifications AS (
+    (SELECT subnotifications.*, ARRAY[COALESCE(subnotifications.group_key, 'ungrouped-' || subnotifications.id)] AS groups
+    FROM subnotifications
+    INNER JOIN subusers ON subusers.id = subnotifications.from_account_id
+    WHERE subnotifications.account_id = $1
+    ORDER BY subnotifications.id DESC LIMIT $2)
+    UNION ALL
+    (SELECT notifications.*, array_append(wt.groups, COALESCE(notifications.group_key, 'ungrouped-' || notifications.id)) AS groups
+    FROM (SELECT id, groups FROM grouped_notifications WHERE (array_length(grouped_notifications.groups, 1) < 40)) wt,
+    LATERAL (
+        SELECT subnotifications.* FROM subnotifications
+        INNER JOIN subusers ON subusers.id = subnotifications.from_account_id
+        WHERE subnotifications.account_id = $1
+        AND (subnotifications.id < wt.id)
+        AND NOT (COALESCE(subnotifications.group_key, 'ungrouped-' || subnotifications.id) = ANY(wt.groups))
+        ORDER BY subnotifications.id DESC LIMIT $2
+    ) notifications)
+)
+SELECT notifications.* FROM grouped_notifications AS notifications ORDER BY notifications.id DESC LIMIT $3;
+
+-- case
+-- used by: Mastodon, which lists the ancestors of a reply when a client opens a thread
+--          tests cycle case where we must send path correctly or we'll get an error from infinite loop (when hit fetch limit)
+--          - https://github.com/mastodon/mastodon/blob/v4.3.0/app/models/concerns/status/threading_concern.rb#L50-L68
+-- route select: 0,1
+-- sql: SELECT id, in_reply_to_id, ARRAY[id] FROM subposts WHERE id = 6
+-- route select: 0,1
+-- sql(2x): WITH search_tree(id, in_reply_to_id, path) AS (SELECT u.c1, u.c2, ($3::pg_catalog._int8)[u.c3 + 1:u.c3 + u.c4] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8, $4::pg_catalog._int4, $5::pg_catalog._int4) u(c1, c2, c3, c4)) SELECT subposts.id, subposts.in_reply_to_id, path || subposts.id FROM search_tree JOIN subposts ON subposts.id = search_tree.in_reply_to_id WHERE NOT subposts.id = ANY(path)
+-- route select: any
+-- sql: WITH RECURSIVE search_tree(id, in_reply_to_id, path) AS (SELECT u.c1, u.c2, ($3::pg_catalog._int8)[u.c3 + 1:u.c3 + u.c4] FROM unnest($1::pg_catalog._int8, $2::pg_catalog._int8, $4::pg_catalog._int4, $5::pg_catalog._int4) u(c1, c2, c3, c4)) SELECT id FROM search_tree ORDER BY path LIMIT 4096
+WITH RECURSIVE search_tree(id, in_reply_to_id, path) AS (
+    SELECT id, in_reply_to_id, ARRAY[id] FROM subposts WHERE id = 6
+    UNION ALL
+    SELECT subposts.id, subposts.in_reply_to_id, path || subposts.id
+    FROM search_tree
+    JOIN subposts ON subposts.id = search_tree.in_reply_to_id
+    WHERE NOT subposts.id = ANY(path)
+)
+SELECT id FROM search_tree ORDER BY path LIMIT 4096;
+
+-- case
+-- what: WITH RECURSIVE clause + UNION and numeric column
+-- error: cross-shard recursive CTEs with UNION are not supported if a column has a type whose equal values can have different bytes than each other (e.g., numeric, real or interval)
+-- route select: 0
+-- sql: SELECT id * 1.0 FROM subposts WHERE account_id = 1
+WITH RECURSIVE t(id) AS (
+    SELECT id * 1.0 FROM subposts WHERE account_id = 1
+    UNION
+    SELECT p.id * 1.0 FROM t JOIN subposts p ON p.id = t.id + 1
+)
+SELECT id FROM t;
+
+-- case
+-- what: WITH RECURSIVE clause + LIMIT inside LATERAL after UNION ALL
+-- error: cross-shard recursive CTEs are not supported if the recursive member is cross-shard and the query has one or more of [LIMIT, OFFSET, DISTINCT, GROUP BY, HAVING, an aggregate or a window function]
+-- route select: 0
+-- sql: SELECT id FROM subposts WHERE account_id = 1
+WITH RECURSIVE t(id) AS (
+    SELECT id FROM subposts WHERE account_id = 1
+    UNION ALL
+    SELECT n.id FROM t, LATERAL (SELECT p.id FROM subposts p WHERE p.id > t.id ORDER BY p.id LIMIT 1) n
+)
+SELECT id FROM t;

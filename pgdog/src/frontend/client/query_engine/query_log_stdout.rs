@@ -26,7 +26,7 @@ pub(super) fn log_query_stdout(context: &QueryEngineContext<'_>, client_request:
         return;
     }
 
-    let Ok(Some(query)) = client_request.query() else {
+    let Some(query) = client_request.query() else {
         return;
     };
 

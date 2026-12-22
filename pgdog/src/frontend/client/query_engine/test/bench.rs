@@ -411,7 +411,7 @@ fn bench_config() {
     });
 
     set(config).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
 }
 
 fn pooler_config() {
@@ -423,7 +423,7 @@ fn pooler_config() {
     }
 
     set(config).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
 }
 
 fn bench(bencher: divan::Bencher, case: &Case, group: &Group) {

@@ -148,7 +148,7 @@ async fn recovery_setup() -> (SpawnedClient, Guard) {
     cfg.config.general.client_connection_recovery =
         pgdog_config::pooling::ConnectionRecovery::Recover;
     set(cfg).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
     let client = SpawnedClient::new(Parameters::default()).await;
     let cluster = databases().cluster(("pgdog", "pgdog")).unwrap();
     let held = cluster.primary(1, &LbRequest::default()).await.unwrap();

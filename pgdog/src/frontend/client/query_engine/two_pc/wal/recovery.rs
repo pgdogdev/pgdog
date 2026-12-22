@@ -119,7 +119,7 @@ impl Recovery {
             }
 
             size += segment.size();
-            segment.replay(manager)?;
+            segment.replay(manager);
 
             info!(
                 r#"[2pc] recovery replayed "{}" ({:.3}MB)"#,

@@ -173,12 +173,12 @@ impl<'ast> SubqueryMulti<'ast> {
         subquery: &Subquery,
         entire_ast: Node<'ast>,
         insert_column_types: &[Option<(String, String)>],
-    ) -> Result<(Owned<SelectStmt>, Bind), Error> {
+    ) -> (Owned<SelectStmt>, Bind) {
         if let Subquery::JoinFrom(join_fetch) = subquery {
             let table = table_at_location(entire_ast, join_fetch.location)
                 .expect("The parser took `location` from this statement");
 
-            return Ok((
+            return (
                 owned(|mem| {
                     Self::new_select_from_table(
                         mem,
@@ -188,22 +188,22 @@ impl<'ast> SubqueryMulti<'ast> {
                     )
                 }),
                 self.current_level_bind.clone(),
-            ));
+            );
         }
 
         let subquery_ast: Node<'_> = self.parse_out_relevant_query_to_send(subquery, entire_ast);
 
         // We might have to reference earlier statements and perform a re-write. E.g., if we have CTE b referencing CTE a, then we need to include the re-written CTE (w/ unnest) here
-        Ok(self.rewrite_subquery_ast_with_earlier_subquery_responses(
+        self.rewrite_subquery_ast_with_earlier_subquery_responses(
             subquery,
             subquery_ast,
             insert_column_types,
-        ))
+        )
     }
 
     /// Returns the SELECT of `subquery` inside `entire_ast`. E.g.,
     /// - for `Subquery::WhereClause` in .. WHERE id IN (SELECT id FROM users), we return SELECT id FROM users
-    /// - for `Subquery::Cte("a")` in WITH a AS (SELECT id FROM users) SELECT .., we return SELECT id FROM users
+    /// - for `Subquery::Cte { alias: "a" }` in WITH a AS (SELECT id FROM users) SELECT .., we return SELECT id FROM users
     fn parse_out_relevant_query_to_send(
         &self,
         subquery: &Subquery,
@@ -216,13 +216,16 @@ impl<'ast> SubqueryMulti<'ast> {
             Subquery::WhereClause { location } => {
                 sub_link_in_where_at_location(entire_ast, *location).map(|sub_link| sub_link.subselect())
             }
-            Subquery::Cte(alias) => {
+            Subquery::Cte {alias, .. } => {
+                parse_with_clause(entire_ast, alias)
+            }
+            Subquery::RecursiveCte { alias, .. } => {
                 parse_with_clause(entire_ast, alias)
             }
             Subquery::InsertSelect {..} => {
                 parse_insert_select(entire_ast)
             }
-            Subquery::WhereClauseCte(cte) => {
+            Subquery::WhereClauseCte(cte) | Subquery::WhereClauseRecursiveCte { cte, .. } => {
                 sub_link_in_where_at_location(entire_ast, cte.location).and_then(|sub_link| parse_with_clause(sub_link.subselect(), &cte.alias))
             }
             Subquery::JoinFrom(_) => unreachable!("`new_select_to_fetch_rows_of_subquery` handles JoinFrom"),
@@ -236,7 +239,7 @@ impl<'ast> SubqueryMulti<'ast> {
     /// - WITH a(id) AS (SELECT u.c1 FROM unnest($1::pg_catalog._int8) u(c1)) SELECT id FROM a
     ///
     /// with the rows of a as $1 in the returned Bind
-    fn rewrite_subquery_ast_with_earlier_subquery_responses(
+    pub(super) fn rewrite_subquery_ast_with_earlier_subquery_responses(
         &self,
         subquery: &Subquery,
         subquery_ast: Node<'ast>,
@@ -272,6 +275,11 @@ impl<'ast> SubqueryMulti<'ast> {
                     .set_with_clause(mem.make_unique(with_clause).as_option());
             }
 
+            // TODO(jkaczman): We only add the CTEs that we fetched before this subquery.
+            //
+            // We don't add CTEs either:
+            // - don't reference tables (e.g., params in WITH params AS (SELECT 3 AS max_depth), t AS (..))
+            // - come after this subquery in WITH RECURSIVE (e.g., roots in WITH RECURSIVE t AS (SELECT id FROM roots ..), roots AS (..))
             let mut previously_executed_ctes: Vec<Unique<&CommonTableExpr>> = Vec::new();
 
             for (i, (rows, row_description)) in self.subquery_results.iter().enumerate() {
@@ -281,7 +289,13 @@ impl<'ast> SubqueryMulti<'ast> {
                     .expect("Subquery 'i' must have existed to create the matching result");
 
                 match &subquery {
-                    Subquery::Cte(alias) | Subquery::WhereClauseCte(CteInWhere { alias, .. }) => {
+                    Subquery::Cte { alias }
+                    | Subquery::WhereClauseCte(CteInWhere { alias, .. })
+                    | Subquery::RecursiveCte { alias, .. }
+                    | Subquery::WhereClauseRecursiveCte {
+                        cte: CteInWhere { alias, .. },
+                        ..
+                    } => {
                         let row_description = row_description
                             .as_ref()
                             .expect("RowDescription must be Some(..) in order to reach here");

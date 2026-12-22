@@ -333,7 +333,7 @@ impl QueryEngine {
             }
         }
 
-        self.hooks.on_server_message(context, &message)?;
+        self.hooks.on_server_message(context, &message);
 
         Ok(())
     }
@@ -585,7 +585,7 @@ impl QueryEngine {
         // until client disconnects. We don't want this check to trigger on queries that we think
         // should be cross-shard (e.g. BEGIN, COMMIT) but aren't really.
         if connected_shards == 0 || connected_shards > 1 {
-            let query = client_request.query()?;
+            let query = client_request.query();
             self.error_response(
                 context,
                 client_request,
@@ -661,7 +661,7 @@ impl QueryEngine {
     ) -> Result<(), Error> {
         // Attach query context.
         if error.detail.is_none() {
-            let query = client_request.query()?.map(|q| q.query().to_owned());
+            let query = client_request.query().map(|q| q.query().to_owned());
             error.detail = Some(query.unwrap_or_default());
         }
 
@@ -676,7 +676,7 @@ impl QueryEngine {
     ) -> Result<(), Error> {
         error!("{:?} [{:?}]", error.message, context.stream.peer_addr());
 
-        self.hooks.on_engine_error(context, &error)?;
+        self.hooks.on_engine_error(context, &error);
 
         let bytes_sent = context
             .stream

@@ -32,12 +32,19 @@ pub(crate) enum Subquery {
     InsertSelect { pk_cols_to_inject: Vec<String> },
 
     /// CTE present in query
-    /// e.g., <EXAMPLE>
-    /// Inner param `String` is the alias
-    Cte(String),
+    /// e.g., a in WITH a AS (SELECT id FROM users) SELECT ..
+    Cte { alias: String },
+
+    /// Recursive CTE that we orchestrate ourselves (in a cross shard manner) to mimic Postgres behavior
+    /// e.g., t in WITH RECURSIVE t(id) AS (SELECT id FROM posts WHERE id = 1 UNION ALL SELECT p.id FROM t JOIN posts p ON p.reply_to = t.id) SELECT ..
+    RecursiveCte { alias: String, union_all: bool },
 
     /// CTE present in WHERE clause
     WhereClauseCte(CteInWhere),
+
+    /// Recursive CTE present in WHERE clause
+    /// e.g., t in WHERE id IN (WITH RECURSIVE t(id) AS (..) SELECT id FROM t)
+    WhereClauseRecursiveCte { cte: CteInWhere, union_all: bool },
 
     /// SELECT with JOIN(s) of two sharded tables where we fetch the rows of the table after JOIN from all shards first
     /// e.g., in SELECT .. FROM users x JOIN orders y ON x.status = y.status, we fetch orders y, then send the statement to all shards with the fetched rows in place of orders y
@@ -130,7 +137,7 @@ impl UnnestInsert {
             .map(|&(param_number, element_oid)| {
                 let bind_index = param_number as usize - 1;
                 let array_param = client_bind
-                    .parameter(bind_index)?
+                    .parameter(bind_index)
                     .ok_or_else(|| Error::MissingParameter(param_number))?;
 
                 let elements = if array_param.is_null() {
@@ -282,7 +289,7 @@ impl InsertSplit {
         let mut new = Bind::new_statement(self.statement_name().unwrap_or_default());
         for param in &self.params {
             let param = bind
-                .parameter(*param as usize - 1)?
+                .parameter(*param as usize - 1)
                 .ok_or_else(|| Error::MissingParameter(*param))?;
             new.push_param(param.parameter().clone(), param.format());
         }
@@ -342,7 +349,7 @@ pub(crate) fn group_split_requests_by_shard(
         groups.entry(split.route().shard()).or_default().push(tuple);
     }
 
-    let query = request.query()?.ok_or_else(|| Error::EmptyQuery)?;
+    let query = request.query().ok_or_else(|| Error::EmptyQuery)?;
     let ast = pg_raw_parse::parse(query.query())?;
     let Some(Node::InsertStmt(insert)) = ast.stmts().next() else {
         return Err(Error::EmptyQuery);
@@ -1345,13 +1352,13 @@ mod tests {
 
         // First 3 were correctly grouped together, as they were mapped to the same shard.
         assert_eq!(
-            grouped[0].query().unwrap().unwrap().query(),
+            grouped[0].query().unwrap().query(),
             "INSERT INTO t (id, value) VALUES (1, 'a'), (2, 'b'), (4, 'd')"
         );
 
         assert_eq!(grouped[1].route().shard(), &Shard::Direct(1));
         assert_eq!(
-            grouped[1].query().unwrap().unwrap().query(),
+            grouped[1].query().unwrap().query(),
             "INSERT INTO t (id, value) VALUES (3, 'c')"
         );
     }

@@ -374,7 +374,7 @@ impl Monitor {
             if !guard.online {
                 return Ok(false);
             }
-            guard.take(&Request::default())?
+            guard.take(&Request::default())
         };
 
         let healthcheck_timeout = pool.config().healthcheck_timeout;

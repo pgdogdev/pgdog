@@ -206,7 +206,7 @@ fn inserted_rows_by_request(
             };
 
             let decode = |index: usize, element_oid: i32| {
-                let param = bind.parameter(index).unwrap().unwrap();
+                let param = bind.parameter(index).unwrap();
                 Array::decode_typed(param.data(), param.format(), element_oid)
                     .unwrap()
                     .elements()
@@ -283,7 +283,7 @@ async fn test_insert_split_unnest() {
         panic!("expected bind");
     };
 
-    let ids = bind.parameter(0).unwrap().unwrap();
+    let ids = bind.parameter(0).unwrap();
     assert_eq!(
         Array::decode_typed(ids.data(), ids.format(), 20)
             .unwrap()

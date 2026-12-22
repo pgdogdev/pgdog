@@ -223,7 +223,7 @@ async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()
         let mut parallel = (*config()).clone();
         parallel.config.general.resharding_parallel_copies = 2;
         set(parallel)?;
-        databases::init()?;
+        databases::init();
 
         let (_server, mut dest_server) = create_tables(schema, destination, 50_000).await?;
         dest_server
@@ -590,7 +590,7 @@ async fn omnisharded_table_keeps_oid_of_its_copy_shard() -> Result<(), Box<dyn s
         user.schema_admin = true;
         test_config.users.users.push(user);
         set(test_config)?;
-        databases::init()?;
+        databases::init();
 
         let source = databases::databases().schema_owner(database)?;
         let mut keys = vec![];

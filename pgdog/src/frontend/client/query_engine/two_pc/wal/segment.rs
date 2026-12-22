@@ -28,13 +28,11 @@ pub(crate) struct Segment {
 impl Segment {
     /// Replay segment against the 2pc manager to
     /// restore in-memory state.
-    pub(super) fn replay(&self, manager: &Manager) -> Result<(), Error> {
+    pub(super) fn replay(&self, manager: &Manager) {
         for record in &self.records {
             let record = Records::try_from(record.clone()).expect("invalid record"); // file corruption, panic
             record.replay(manager);
         }
-
-        Ok(())
     }
 
     /// Load segment from file.

@@ -72,7 +72,7 @@ async fn setup_replication_test(
         }
     }
     set(test_config)?;
-    databases::init()?;
+    databases::init();
     Ok(())
 }
 
@@ -355,7 +355,7 @@ async fn cleanup_replication_test(
     test_databases: [&str; 2],
 ) -> Result<(), Box<dyn std::error::Error>> {
     set(original_config.clone())?;
-    databases::reload_from_existing()?;
+    databases::reload_from_existing();
     for database in test_databases {
         reset_test_database(admin, database).await?;
     }

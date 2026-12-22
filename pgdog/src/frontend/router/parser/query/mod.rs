@@ -399,7 +399,7 @@ impl QueryParser {
             }
 
             Node::VariableShowStmt(stmt) => {
-                return self.show(stmt, context);
+                return Ok(self.show(stmt, context));
             }
 
             Node::DeallocateStmt(_) => {
@@ -470,7 +470,7 @@ impl QueryParser {
                 return Ok(Command::Unlisten(target));
             }
 
-            Node::PrepareStmt(stmt) => self.prepare(stmt, context),
+            Node::PrepareStmt(stmt) => Ok(self.prepare(stmt, context)),
 
             Node::ExecuteStmt(stmt) => self.execute(stmt, context),
 

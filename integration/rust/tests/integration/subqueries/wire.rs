@@ -195,7 +195,7 @@ async fn fetch_pg_stat_statement(
     app_name_tested: &str,
     table_suffix: &str,
 ) -> Result<(), anyhow::Error> {
-    let mut actual: Vec<Vec<String>> = Vec::new();
+    let mut actual: Vec<Vec<(String, usize)>> = Vec::new();
     for shard in [0, 1] {
         let sharded_conn = PgPoolOptions::new()
             .max_connections(1)
@@ -211,7 +211,7 @@ async fn fetch_pg_stat_statement(
         // PERF(jkaczman): Technically, this could be a singular query send that doesn't filter by datname,
         // then we break it apart ourselves.
         let statements = sqlx::raw_sql(
-            unsafe_sql!("SELECT application_name, query FROM pg_stat_monitor WHERE datname = 'shard_{shard}' ORDER BY stats_since ASC"),
+            unsafe_sql!("SELECT application_name, query, SUM(calls)::bigint AS calls FROM pg_stat_monitor WHERE datname = 'shard_{shard}' GROUP BY application_name, query ORDER BY MIN(stats_since) ASC"),
         )
         .fetch_all(&sharded_conn)
         .await
@@ -227,9 +227,14 @@ async fn fetch_pg_stat_statement(
             .filter(|statement| !statement.get::<&str, &str>("query").starts_with("SET"))
             .collect();
 
-        let queries: Vec<String> = relevant_statements
+        let queries: Vec<(String, usize)> = relevant_statements
             .iter()
-            .map(|row| row.get::<&str, &str>("query").to_string())
+            .map(|row| {
+                let query = row.get::<&str, &str>("query").to_string();
+                let calls = usize::try_from(row.get::<i64, &str>("calls")).unwrap();
+
+                (query, calls)
+            })
             .collect();
 
         actual.push(queries);
@@ -242,10 +247,11 @@ async fn fetch_pg_stat_statement(
                 .zip(actual.iter())
                 .all(|(expected, actual)| {
                     expected.len() == actual.len()
-                        && expected
-                            .iter()
-                            .zip(actual.iter())
-                            .all(|(expected, actual)| expected.matches(actual, table_suffix))
+                        && expected.iter().zip(actual.iter()).all(
+                            |(expected, (actual_query, actual_calls))| {
+                                expected.matches(actual_query, *actual_calls, table_suffix)
+                            },
+                        )
                 })
     };
 

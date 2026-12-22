@@ -1,4 +1,4 @@
-use super::{Error, ParameterHints};
+use super::ParameterHints;
 use crate::frontend::client::transaction_type::Transaction;
 use crate::{
     backend::{Cluster, Schema},
@@ -54,12 +54,12 @@ impl<'a> RouterContext<'a> {
         params: impl Into<ParameterHints<'a>>,
         transaction: Option<Transaction>,
         sticky: Sticky,
-    ) -> Result<Self, Error> {
-        let query = buffer.query()?;
-        let bind = buffer.parameters()?.map(|bind| bind.into());
+    ) -> Self {
+        let query = buffer.query();
+        let bind = buffer.parameters().map(|bind| bind.into());
         let copy_mode = buffer.is_copy();
 
-        Ok(Self {
+        Self {
             extended: query
                 .as_ref()
                 .map(|query| query.extended())
@@ -79,7 +79,7 @@ impl<'a> RouterContext<'a> {
             schema: cluster.loaded_schema(),
             resolved_lookups: ResolvedLookups::default(),
             aliases_of_fetched_rows: &buffer.aliases_of_fetched_rows,
-        })
+        }
     }
 
     /// Attach sharding key translations resolved for this statement.

@@ -56,7 +56,7 @@ async fn replay(tmp: &TempDir) -> Manager {
                 }
             }
         }
-        segment.replay(&manager).expect("replay WAL");
+        segment.replay(&manager);
     }
     manager
 }

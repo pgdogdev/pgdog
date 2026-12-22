@@ -296,9 +296,9 @@ mod test {
 
         let bind = data.to_bind("__pgdog_1");
         assert_eq!(bind.statement(), "__pgdog_1");
-        assert!(bind.parameter(0).unwrap().unwrap().is_null());
-        assert!(!bind.parameter(1).unwrap().unwrap().is_null());
-        assert_eq!(bind.parameter(1).unwrap().unwrap().bigint().unwrap(), 1234);
+        assert!(bind.parameter(0).unwrap().is_null());
+        assert!(!bind.parameter(1).unwrap().is_null());
+        assert_eq!(bind.parameter(1).unwrap().bigint().unwrap(), 1234);
     }
 
     #[test]
@@ -408,8 +408,8 @@ mod test {
             columns: vec![text_col("hello"), text_col("world")],
         };
         let bind = tuple.to_bind("__pgdog_1");
-        assert_eq!(bind.parameter_format(0).unwrap(), Format::Text);
-        assert_eq!(bind.parameter_format(1).unwrap(), Format::Text);
+        assert_eq!(bind.parameter_format(0), Format::Text);
+        assert_eq!(bind.parameter_format(1), Format::Text);
     }
 
     #[test]
@@ -420,12 +420,9 @@ mod test {
             columns: vec![binary_col(&val.to_be_bytes())],
         };
         let bind = tuple.to_bind("__pgdog_1");
-        assert_eq!(bind.parameter_format(0).unwrap(), Format::Binary);
+        assert_eq!(bind.parameter_format(0), Format::Binary);
         // Data must be forwarded verbatim — the destination decodes it as binary.
-        assert_eq!(
-            bind.parameter(0).unwrap().unwrap().data(),
-            &val.to_be_bytes()
-        );
+        assert_eq!(bind.parameter(0).unwrap().data(), &val.to_be_bytes());
     }
 
     #[test]
@@ -443,8 +440,8 @@ mod test {
         let bind = tuple.to_bind("__pgdog_1");
         // Format code is irrelevant for absent values, but must not be Binary
         // to avoid confusing the destination server.
-        assert_eq!(bind.parameter_format(0).unwrap(), Format::Text);
-        assert_eq!(bind.parameter_format(1).unwrap(), Format::Text);
+        assert_eq!(bind.parameter_format(0), Format::Text);
+        assert_eq!(bind.parameter_format(1), Format::Text);
     }
 
     #[test]
@@ -458,8 +455,8 @@ mod test {
             ],
         };
         let bind = tuple.to_bind("__pgdog_1");
-        assert_eq!(bind.parameter_format(0).unwrap(), Format::Text);
-        assert_eq!(bind.parameter_format(1).unwrap(), Format::Binary);
-        assert_eq!(bind.parameter_format(2).unwrap(), Format::Text);
+        assert_eq!(bind.parameter_format(0), Format::Text);
+        assert_eq!(bind.parameter_format(1), Format::Binary);
+        assert_eq!(bind.parameter_format(2), Format::Text);
     }
 }

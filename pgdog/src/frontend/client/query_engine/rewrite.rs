@@ -38,7 +38,7 @@ impl QueryEngine {
             return Ok(());
         }
 
-        if let Some(query) = client_request.query()? {
+        if let Some(query) = client_request.query() {
             let timestamps = context.timestamps();
             let cluster = self.backend.cluster()?;
             let ast_ctx = AstContext::from_cluster(cluster, context.params, timestamps);

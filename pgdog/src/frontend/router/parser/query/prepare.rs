@@ -20,7 +20,7 @@ impl QueryParser {
         &self,
         stmt: &PrepareStmt,
         context: &QueryParserContext<'_>,
-    ) -> Result<Command, Error> {
+    ) -> Command {
         let query = stmt.query();
 
         let route = match query {
@@ -32,7 +32,7 @@ impl QueryParser {
             )),
         };
 
-        Ok(Command::Query(route))
+        Command::Query(route)
     }
 
     /// An `EXECUTE` statement.

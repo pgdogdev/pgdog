@@ -138,9 +138,9 @@ mod test {
                 .all(|c| c.identifier != Identifier::Toasted)
         );
         let bind = result.to_bind("__pgdog");
-        assert_eq!(bind.parameter(0).unwrap().unwrap().text(), Some("1"));
-        assert_eq!(bind.parameter(1).unwrap().unwrap().text(), Some("x"));
-        assert_eq!(bind.parameter(2).unwrap().unwrap().text(), Some("y"));
+        assert_eq!(bind.parameter(0).unwrap().text(), Some("1"));
+        assert_eq!(bind.parameter(1).unwrap().text(), Some("x"));
+        assert_eq!(bind.parameter(2).unwrap().text(), Some("y"));
     }
 
     #[test]
@@ -155,10 +155,10 @@ mod test {
         .partial_new()
         .to_bind("__pgdog_shape");
         assert_eq!(bind.statement(), "__pgdog_shape");
-        assert_eq!(bind.parameter(0).unwrap().unwrap().bigint(), Some(42)); // id
-        assert_eq!(bind.parameter(1).unwrap().unwrap().text(), Some("aa")); // a
-        assert_eq!(bind.parameter(2).unwrap().unwrap().text(), Some("cc")); // c
-        assert!(matches!(bind.parameter(3), Ok(None) | Err(_))); // b was dropped
+        assert_eq!(bind.parameter(0).unwrap().bigint(), Some(42)); // id
+        assert_eq!(bind.parameter(1).unwrap().text(), Some("aa")); // a
+        assert_eq!(bind.parameter(2).unwrap().text(), Some("cc")); // c
+        assert!(bind.parameter(3).is_none()); // b was dropped
     }
 
     #[test]
@@ -168,9 +168,9 @@ mod test {
             .partial_new()
             .to_bind("__pgdog");
         assert_eq!(bind.statement(), "__pgdog");
-        assert_eq!(bind.parameter(0).unwrap().unwrap().text(), Some("av")); // a
-        assert_eq!(bind.parameter(1).unwrap().unwrap().bigint(), Some(1)); // id
-        assert!(matches!(bind.parameter(2), Ok(None) | Err(_)));
+        assert_eq!(bind.parameter(0).unwrap().text(), Some("av")); // a
+        assert_eq!(bind.parameter(1).unwrap().bigint(), Some(1)); // id
+        assert!(bind.parameter(2).is_none());
     }
 
     #[test]
@@ -185,10 +185,10 @@ mod test {
         .partial_new()
         .to_bind("__pgdog");
         assert_eq!(bind.statement(), "__pgdog");
-        assert_eq!(bind.parameter(0).unwrap().unwrap().bigint(), Some(1)); // id1
-        assert_eq!(bind.parameter(1).unwrap().unwrap().bigint(), Some(2)); // id2
-        assert_eq!(bind.parameter(2).unwrap().unwrap().text(), Some("bv")); // b
-        assert!(matches!(bind.parameter(3), Ok(None) | Err(_))); // a was dropped
+        assert_eq!(bind.parameter(0).unwrap().bigint(), Some(1)); // id1
+        assert_eq!(bind.parameter(1).unwrap().bigint(), Some(2)); // id2
+        assert_eq!(bind.parameter(2).unwrap().text(), Some("bv")); // b
+        assert!(bind.parameter(3).is_none()); // a was dropped
     }
 
     #[test]
@@ -204,10 +204,10 @@ mod test {
         .partial_new()
         .to_bind("__pgdog");
         assert_eq!(bind.statement(), "__pgdog");
-        assert_eq!(bind.parameter(0).unwrap().unwrap().bigint(), Some(1)); // id1
-        assert_eq!(bind.parameter(1).unwrap().unwrap().text(), Some("bv")); // b
-        assert_eq!(bind.parameter(2).unwrap().unwrap().bigint(), Some(2)); // id2
-        assert!(matches!(bind.parameter(3), Ok(None) | Err(_))); // no 4th param
+        assert_eq!(bind.parameter(0).unwrap().bigint(), Some(1)); // id1
+        assert_eq!(bind.parameter(1).unwrap().text(), Some("bv")); // b
+        assert_eq!(bind.parameter(2).unwrap().bigint(), Some(2)); // id2
+        assert!(bind.parameter(3).is_none()); // no 4th param
     }
 
     /// Assert that every column in `got` has the same `Identifier` as the corresponding

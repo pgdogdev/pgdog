@@ -338,7 +338,7 @@ impl QueryEngine {
             Command::Split(queries) => return Ok(Self::build_simple_split(queries)),
         }
 
-        self.hooks.after_execution(context)?;
+        self.hooks.after_execution(context);
 
         if context.in_error() {
             self.backend.mirror_clear();

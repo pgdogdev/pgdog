@@ -158,7 +158,7 @@ impl Pool {
                     return Err(Error::Offline);
                 }
 
-                let conn = guard.take(request)?;
+                let conn = guard.take(request);
 
                 if conn.is_some() {
                     guard.stats.counts.wait_time += elapsed;
@@ -325,7 +325,7 @@ impl Pool {
     /// to a new instance of the pool.
     ///
     /// This shuts down the pool.
-    pub(crate) fn move_conns_to(&self, destination: &Pool) -> Result<(), Error> {
+    pub(crate) fn move_conns_to(&self, destination: &Pool) {
         // Ensure no deadlock.
         assert!(self.inner.id != destination.id());
         let now = Instant::now();
@@ -353,8 +353,6 @@ impl Pool {
         }
 
         self.shutdown();
-
-        Ok(())
     }
 
     /// Reset cumulative statistics for this pool.
