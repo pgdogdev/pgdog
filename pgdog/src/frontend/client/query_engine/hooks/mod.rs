@@ -17,7 +17,7 @@ impl QueryEngineHooks {
         Self {}
     }
 
-    #[expect(
+    #[allow(
         clippy::unnecessary_wraps,
         reason = "exempt because the enterprise version can fail"
     )]
@@ -28,7 +28,7 @@ impl QueryEngineHooks {
         Ok(())
     }
 
-    #[expect(
+    #[allow(
         clippy::unnecessary_wraps,
         reason = "exempt because the enterprise version can fail"
     )]
