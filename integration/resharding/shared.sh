@@ -630,6 +630,65 @@ resharding_stage() {
     grep '^source|destination|' <<< "${rows}" | cut -d'|' -f5 || true
 }
 
+admin_fails_with() {
+    local error
+    if error=$(psql admin -tAc "$1" 2>&1); then
+        echo "$1 must fail, returned: ${error}" >&2
+        return 1
+    fi
+    if [[ "${error}" != *"$2"* ]]; then
+        echo "$1 failed with: ${error}, expected: $2" >&2
+        return 1
+    fi
+}
+
+resharding_table_exists() {
+    local exists
+    exists=$(pg_sql "$1" "SELECT to_regclass('pgdog.resharding') IS NOT NULL") || return 2
+    [ "${exists}" = t ]
+}
+
+resharding_records() {
+    local port="${1:-15434}" status=0
+    resharding_table_exists "${port}" || status=$?
+    case "${status}" in
+    0) pg_sql "${port}" 'SELECT count(*) FROM pgdog.resharding' ;;
+    1) echo 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+slot_count() {
+    pg_sql "$1" "SELECT count(*) FROM pg_replication_slots WHERE starts_with(slot_name::text, '$2')"
+}
+
+origin_count() {
+    pg_sql "$1" "SELECT count(*) FROM pg_replication_origin WHERE starts_with(roname, '__pgdog_origin_$2')"
+}
+
+SOURCE_PORTS=(15432 15433)
+DESTINATION_PORTS=(15434 15435)
+
+shard_slots() {
+    local slot="$1" shard=0 port list=""
+    shift
+    for port in "$@"; do
+        list+="${list:+, }${slot}_${shard} on ${port}"
+        shard=$((shard + 1))
+    done
+    echo "${list}"
+}
+
+present_slots() {
+    local slot="$1" shard=0 port list=""
+    shift
+    for port in "$@"; do
+        [ "$(slot_count "${port}" "${slot}_${shard}")" != 0 ] && list+="${list:+, }${slot}_${shard} on ${port}"
+        shard=$((shard + 1))
+    done
+    echo "${list:-none}"
+}
+
 cli_fails_with() {
     local expected="$1"
     local command="$2"

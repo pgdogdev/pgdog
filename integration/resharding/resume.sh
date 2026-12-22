@@ -8,18 +8,6 @@ SLOT=resharding_resume
 RESUME='COPY_DATA source destination pgdog WITH (resume)'
 STOPS=("sigkill 1" "stop_task 2" "sigkill 3" "stop_task 10" "sigkill 3")
 
-admin_fails_with() {
-    local error
-    if error=$(psql admin -tAc "$1" 2>&1); then
-        echo "$1 must fail, returned: ${error}" >&2
-        return 1
-    fi
-    if [[ "${error}" != *"$2"* ]]; then
-        echo "$1 failed with: ${error}, expected: $2" >&2
-        return 1
-    fi
-}
-
 pause() {
     if [ "$1" = sigkill ]; then
         stop_pgbench
@@ -56,7 +44,7 @@ destination_latency() {
     local shard
     for shard in 0 1; do
         if [ "$1" = on ]; then
-            "${TOXI_CLI}" toxic add --toxicName hold --type latency --attribute latency=300 "destination_${shard}" > /dev/null
+            "${TOXI_CLI}" toxic add --toxicName hold --type latency --attribute latency="${2:-300}" "destination_${shard}" > /dev/null
         else
             "${TOXI_CLI}" toxic remove --toxicName hold "destination_${shard}" > /dev/null
         fi
@@ -100,9 +88,59 @@ wait_for_replication_catchup
 verify_resharding_data
 check_row_count_matches copy_bulk
 
-echo "=== cutover ends the run ==="
+stop_in_cutover() {
+    echo "=== $1 in the cutover ==="
+    destination_latency on 1000
+    wait_until 60 eval '[ "$(psql admin -tAc CUTOVER 2>/dev/null)" = OK ]'
+    wait_until 60 eval '[ "$(present_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" != none ]'
+    case "$1" in
+    sigkill) kill_pgdog ;;
+    sigterm) stop_pgdog ;;
+    stop_task) psql admin -c "STOP_TASK ${TASK_ID}" > /dev/null ;;
+    esac
+    destination_latency off
+    assert_eq "$(present_slots "${SLOT}" "${SOURCE_PORTS[@]}")" "$(shard_slots "${SLOT}" "${SOURCE_PORTS[@]}")" "forward slots on the source after $1 in the cutover"
+    if [ "$1" != stop_task ]; then
+        start_pgdog
+        wait_for_pgdog_admin
+    fi
+    wait_for_value "reshard|paused|${SLOT}" resharding
+    resume
+    wait_admin_task_inner_status "${TASK_ID}" replicating
+    assert_eq "$(present_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" none "reverse slots on the destination after the resume"
+    write_replication_sentinel 1
+    wait_for_replication_catchup
+}
+
+for stop in sigkill sigterm stop_task; do
+    stop_in_cutover "${stop}"
+done
+
+echo "=== the cutover keeps the run ==="
 wait_until 60 eval '[ "$(psql admin -tAc CUTOVER 2>/dev/null)" = OK ]'
 wait_admin_task_inner_status "${TASK_ID}" 'reverse replicating'
-admin_fails_with "${RESUME}" "${NO_RESHARDING}"
+assert_eq "$(resharding)" "reshard|running|${SLOT}" "SHOW RESHARDING after the cutover"
+wait_for_value none present_slots "${SLOT}" "${SOURCE_PORTS[@]}"
+assert_eq "$(present_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" "$(shard_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" "reverse slots on the destination after the cutover"
+write_replication_sentinel 2
+wait_for_replication_catchup
+admin_fails_with "${RESUME}" "${RESHARDING_LOCKED}"
+admin_fails_with 'COPY_DATA source destination pgdog' 'is unfinished'
+
+echo "=== restart with the old config files ==="
+kill_pgdog
+start_pgdog
+wait_for_pgdog_admin
+assert_eq "$(present_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" "$(shard_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" "reverse slots on the destination after the restart"
+wait_for_value "reshard|config not swapped|${SLOT}" resharding
+admin_fails_with "${RESUME}" 'the config is not swapped'
+
+echo "=== abort after the cutover ==="
+run_finished_admin_task 'COPY_DATA source destination pgdog WITH (abort)'
+for port in 15432 15433 15434 15435; do
+    assert_eq "$(resharding_records "${port}")" 0 "rows on ${port} after the abort"
+    assert_eq "$(slot_count "${port}" "${SLOT}")" 0 "slots on ${port} after the abort"
+    assert_eq "$(origin_count "${port}" "${SLOT}")" 0 "origins on ${port} after the abort"
+done
 
 echo "resharding resume: OK"
