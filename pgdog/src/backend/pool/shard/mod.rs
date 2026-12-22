@@ -105,8 +105,8 @@ impl Shard {
     /// the configuration.
     ///
     /// Returns true if at least one `Pool` moved.
-    pub(crate) fn move_conns_to(&self, destination: &Shard) -> Result<bool, Error> {
-        Ok(self.lb.move_conns_to(&destination.lb)? >= 1)
+    pub(crate) fn move_conns_to(&self, destination: &Shard) -> bool {
+        self.lb.move_conns_to(&destination.lb) >= 1
     }
 
     /// Listen for notifications on channel.

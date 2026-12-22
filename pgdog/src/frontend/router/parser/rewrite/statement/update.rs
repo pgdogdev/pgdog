@@ -37,7 +37,7 @@ impl Statement {
         // statements for execution.
         for param in &self.params {
             let param = bind
-                .parameter(*param as usize - 1)?
+                .parameter(*param as usize - 1)
                 .ok_or_else(|| Error::MissingParameter(*param))?;
             new.push_param(param.parameter().clone(), param.format());
         }
@@ -50,8 +50,8 @@ impl Statement {
     /// Use the same protocol as the original statement.
     ///
     pub(crate) fn build_request(&self, request: &ClientRequest) -> Result<ClientRequest, Error> {
-        let query = request.query()?.ok_or_else(|| Error::EmptyQuery)?;
-        let params = request.parameters()?;
+        let query = request.query().ok_or_else(|| Error::EmptyQuery)?;
+        let params = request.parameters();
 
         let mut request = ClientRequest::default();
 
@@ -143,7 +143,7 @@ impl Inner {
         row_description: &RowDescription,
         data_row: &DataRow,
     ) -> Result<ClientRequest, Error> {
-        let params = request.parameters()?;
+        let params = request.parameters();
         let mut bind = Bind::new_statement("");
 
         let insert = try_owned(|mem| -> Result<_, Error> {
@@ -164,8 +164,8 @@ impl Inner {
                 }) {
                     if let Ok(Value::Placeholder(number)) = Value::try_from(value) {
                         let param = params
-                            .and_then(|p| p.parameter(number as usize - 1).transpose())
-                            .ok_or_else(|| Error::MissingParameter(number as u16))??;
+                            .and_then(|p| p.parameter(number as usize - 1))
+                            .ok_or_else(|| Error::MissingParameter(number as u16))?;
                         bind.push_param(param.parameter().clone(), param.format());
                         values.push(mem.make_param_ref(bind.params_raw().len() as _).uncast());
                     } else {
@@ -899,7 +899,7 @@ mod test {
             .unwrap();
 
         // Get the query from the request to verify the INSERT statement
-        let query = insert_request.query().unwrap().unwrap();
+        let query = insert_request.query().unwrap();
         let stmt = query.query();
 
         // The INSERT should contain the expression random() directly in VALUES

@@ -235,7 +235,7 @@ impl<'ast> SubqueryMulti<'ast> {
                     subquery,
                     current_statement,
                     &insert_column_types,
-                )?;
+                );
 
             let subquery_statement = renumber_params_from_one(&*rewritten_subquery_ast)?;
 

@@ -83,7 +83,7 @@ impl QueryEngine {
 
                     let error = ErrorResponse::from_err(&err);
 
-                    self.hooks.on_engine_error(context, &error)?;
+                    self.hooks.on_engine_error(context, &error);
 
                     let bytes_sent = context
                         .stream

@@ -109,11 +109,7 @@ pub(crate) struct PipelinedConnection {
 impl PipelinedConnection {
     /// This moves `server` into a background task and returns a handle to it.
     /// A second background task reads the progress of `origin`, as set by `check`.
-    pub(crate) fn new(
-        server: Server,
-        origin: ReplicationOrigin,
-        check: ProgressCheck,
-    ) -> Result<Self, Error> {
+    pub(crate) fn new(server: Server, origin: ReplicationOrigin, check: ProgressCheck) -> Self {
         let (tx, rx) = channel(COMMAND_CHANNEL_SIZE);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let address = server.addr().clone();
@@ -135,12 +131,12 @@ impl PipelinedConnection {
             check,
         };
 
-        Ok(Self {
+        Self {
             tx,
             shared,
             address,
             progress: spawn(progress.run()),
-        })
+        }
     }
 
     /// Server address.
@@ -525,7 +521,7 @@ mod test {
             .retry_attempts(0)
             .retry_delay(Duration::from_millis(100))
             .build();
-        PipelinedConnection::new(server, origin, check).unwrap()
+        PipelinedConnection::new(server, origin, check)
     }
 
     async fn commit_and_wait(conn: &PipelinedConnection, lsn: u64) -> bool {

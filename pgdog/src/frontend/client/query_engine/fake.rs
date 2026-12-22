@@ -211,7 +211,7 @@ impl QueryEngine {
         let messages = response.messages(client_messages, ready);
         if let Some(error) = &response.error {
             error!("{:?} [{:?}]", error.message, context.stream.peer_addr());
-            self.hooks.on_engine_error(context, error)?;
+            self.hooks.on_engine_error(context, error);
         }
 
         let sent = context.stream.send_many(&messages).await?;

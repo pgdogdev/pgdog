@@ -333,7 +333,7 @@ pub(crate) fn integer_arg(node: Node<'_>, bind: Option<StatementParameters<'_>>)
         Node::TypeCast(c) => integer_arg(c.arg(), bind),
         Node::ParamRef(param_ref) => {
             let index = (param_ref.number as usize).checked_sub(1)?;
-            let param = bind?.parameter(index).ok()??;
+            let param = bind?.parameter(index)?;
             param.decode::<i64>()
         }
         _ => None,

@@ -96,7 +96,7 @@ impl<'a> LimitClause<'a> {
             return Ok(None);
         };
         let param = bind
-            .parameter(number - 1)?
+            .parameter(number - 1)
             .ok_or_else(|| Error::MissingParameter(number))?;
 
         if param.is_null() {

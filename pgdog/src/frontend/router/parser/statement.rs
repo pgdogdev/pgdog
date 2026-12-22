@@ -812,11 +812,7 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             let context = ContextBuilder::new(table);
             let context = match value {
                 Value::Placeholder(pos) => {
-                    let bound = self
-                        .bind
-                        .map(|bind| bind.parameter(pos as usize - 1))
-                        .transpose()?
-                        .flatten();
+                    let bound = self.bind.and_then(|bind| bind.parameter(pos as usize - 1));
                     // Expect params to be accurate.
                     param = if let Some(bound) = bound {
                         bound
@@ -1494,8 +1490,7 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
             array_param_of_select_from_unnest(select_from_unnest)?;
         let array_bind_param = self
             .bind?
-            .parameter((array_param_ref.number as usize).checked_sub(1)?)
-            .ok()??;
+            .parameter((array_param_ref.number as usize).checked_sub(1)?)?;
 
         let array_elements_as_text = if array_bind_param.is_null() {
             vec![]

@@ -125,7 +125,7 @@ fn add(user: &User) -> Result<(), Error> {
     let mut config = (*config()).clone();
     config.users.add_or_replace(user);
     let config = set(config)?;
-    reload_from_config(&config)?;
+    reload_from_config(&config);
 
     Ok(())
 }

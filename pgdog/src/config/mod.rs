@@ -278,7 +278,7 @@ fn load_test_with_user_and_pooler_mode(user: &str, pooler_mode: PoolerMode, role
     }];
 
     set(config).unwrap();
-    init().unwrap();
+    init();
 }
 
 #[cfg(test)]
@@ -312,7 +312,7 @@ pub(crate) fn load_test_replicas() {
     }];
 
     set(config).unwrap();
-    init().unwrap();
+    init();
 }
 
 #[cfg(test)]
@@ -418,7 +418,7 @@ pub(crate) fn load_test_sharded_n(num_shards: usize) {
     }];
 
     set(config).unwrap();
-    init().unwrap();
+    init();
 }
 
 #[cfg(test)]

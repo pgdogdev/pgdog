@@ -495,14 +495,14 @@ impl Cluster {
 
     /// Move connections from cluster to another, saving them.
     /// Returns true if any `Pool`s were moved.
-    pub(crate) fn move_conns_to(&self, other: &Cluster) -> Result<bool, Error> {
+    pub(crate) fn move_conns_to(&self, other: &Cluster) -> bool {
         let mut moved = false;
 
         for (from, to) in self.shards.iter().zip(other.shards.iter()) {
-            moved |= from.move_conns_to(to)?;
+            moved |= from.move_conns_to(to);
         }
 
-        Ok(moved)
+        moved
     }
 
     /// Cancel a query executed by one of the shards.

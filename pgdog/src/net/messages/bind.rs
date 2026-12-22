@@ -166,7 +166,7 @@ impl Bind {
     }
 
     /// Format a parameter is using.
-    pub(crate) fn parameter_format(&self, index: usize) -> Result<Format, Error> {
+    pub(crate) fn parameter_format(&self, index: usize) -> Format {
         let code = if self.codes.len() == self.params.len() {
             self.codes.get(index).copied()
         } else if self.codes.len() == 1 {
@@ -175,16 +175,15 @@ impl Bind {
             Some(Format::Text)
         };
 
-        Ok(code.unwrap_or(Format::Text))
+        code.unwrap_or(Format::Text)
     }
 
     /// Get parameter at index.
-    pub(crate) fn parameter(&self, index: usize) -> Result<Option<ParameterWithFormat<'_>>, Error> {
-        let format = self.parameter_format(index)?;
-        Ok(self
-            .params
+    pub(crate) fn parameter(&self, index: usize) -> Option<ParameterWithFormat<'_>> {
+        let format = self.parameter_format(index);
+        self.params
             .get(index)
-            .map(|parameter| ParameterWithFormat { parameter, format }))
+            .map(|parameter| ParameterWithFormat { parameter, format })
     }
 
     /// Rename this Bind message to a different prepared statement.
