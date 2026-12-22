@@ -7,7 +7,7 @@ use super::*;
 impl QueryParser {
     /// Handle DDL, e.g. CREATE, DROP, ALTER, etc.
     pub(super) fn ddl(
-        &mut self,
+        &self,
         node: Node<'_>,
         context: &mut QueryParserContext<'_>,
     ) -> Result<Command, Error> {

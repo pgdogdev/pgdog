@@ -145,7 +145,7 @@ impl StatementRewrite<'_> {
                     if let Some(mut offset_plan) = offset_plan {
                         // Note: This needs to be ordered before the offset_val/limit_val adjustment.
                         insert_offset_params(&mut stmt, mem, &offset_plan);
-                        update_offset_plan_fields(&mut offset_plan, &mut stmt)?;
+                        update_offset_plan_fields(&mut offset_plan, &stmt)?;
 
                         plan.offset = Some(offset_plan);
                     }
@@ -208,7 +208,7 @@ impl StatementRewrite<'_> {
 /// with the ones now provided within the `ExecuteStmt`
 fn update_offset_plan_fields<'a>(
     offset_plan: &mut OffsetPlan,
-    stmt: &mut ExecuteStmtMut<'a, '_>,
+    stmt: &ExecuteStmtMut<'a, '_>,
 ) -> Result<(), Error> {
     if offset_plan.limit.offset.is_none() {
         let pg_raw_parse::Node::A_Const(constant) = stmt

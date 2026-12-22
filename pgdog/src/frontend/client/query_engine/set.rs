@@ -17,7 +17,7 @@ impl QueryEngine {
     pub(crate) async fn set(
         &mut self,
         context: &mut QueryEngineContext<'_>,
-        client_request: &mut ClientRequest,
+        client_request: &ClientRequest,
         params: &[SetParam],
         set_config: bool,
     ) -> Result<(), Error> {
@@ -203,8 +203,7 @@ impl QueryEngine {
     pub(crate) async fn reset_all(
         &mut self,
         context: &mut QueryEngineContext<'_>,
-        // FIXME(sage): Remove mut
-        client_request: &mut ClientRequest,
+        client_request: &ClientRequest,
     ) -> Result<(), Error> {
         if context.in_transaction() || self.backend.connected() {
             context.params.reset_all();

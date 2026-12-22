@@ -4,7 +4,7 @@ use crate::frontend::router::{parser::Shard, round_robin};
 impl QueryParser {
     /// Handle SHOW command.
     pub(super) fn show(
-        &mut self,
+        &self,
         stmt: &nodes::VariableShowStmt,
         context: &mut QueryParserContext,
     ) -> Command {

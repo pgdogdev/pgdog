@@ -75,7 +75,7 @@ impl Listener {
     }
 
     /// Listen for client connections and handle them.
-    pub(crate) async fn listen(&mut self) -> Result<(), Error> {
+    pub(crate) async fn listen(&self) -> Result<(), Error> {
         info!("🐕 PgDog listening on {}", self.addr);
         let listener = Self::bind(&self.addr).await?;
         let mut sighup = Sighup::new();

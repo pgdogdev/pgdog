@@ -44,7 +44,7 @@ pub(crate) struct ParallelConnection {
 
 impl ParallelConnection {
     // Queue up message to server.
-    pub(crate) async fn send_one(&mut self, message: &ProtocolMessage) -> Result<(), Error> {
+    pub(crate) async fn send_one(&self, message: &ProtocolMessage) -> Result<(), Error> {
         self.tx
             .send(ParallelMessage::ProtocolMessage(message.clone()))
             .await
@@ -67,7 +67,7 @@ impl ParallelConnection {
     }
 
     // Request server connection performs socket flush.
-    pub(crate) async fn flush(&mut self) -> Result<(), Error> {
+    pub(crate) async fn flush(&self) -> Result<(), Error> {
         self.tx
             .send(ParallelMessage::Flush)
             .await

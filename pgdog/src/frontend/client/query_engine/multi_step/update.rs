@@ -160,7 +160,7 @@ impl<'a> UpdateMulti<'a> {
         self.execute_request_internal(
             context,
             client_request,
-            &mut request,
+            &request,
             self.rewrite.is_returning(),
         )
         .await?;
@@ -206,7 +206,7 @@ impl<'a> UpdateMulti<'a> {
         &mut self,
         context: &mut QueryEngineContext<'_>,
         client_request: &ClientRequest,
-        internal_request: &mut ClientRequest,
+        internal_request: &ClientRequest,
         forward_reply: bool,
     ) -> Result<(), Error> {
         self.engine
@@ -257,7 +257,7 @@ impl<'a> UpdateMulti<'a> {
 
     pub(super) async fn delete_and_fetch_row(
         &mut self,
-        context: &mut QueryEngineContext<'_>,
+        context: &QueryEngineContext<'_>,
         client_request: &ClientRequest,
     ) -> Result<Option<Row>, Error> {
         let mut request = self.rewrite.delete.build_request(client_request)?;

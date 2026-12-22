@@ -304,7 +304,7 @@ impl Connection {
         }
     }
 
-    async fn try_parameters(&mut self, request: &LbRequest<'_>) -> Result<Arc<Parameters>, Error> {
+    async fn try_parameters(&self, request: &LbRequest<'_>) -> Result<Arc<Parameters>, Error> {
         // Get params from the first database that answers.
         // Parameters are cached on the pool.
         for shard in self.cluster()?.shards() {

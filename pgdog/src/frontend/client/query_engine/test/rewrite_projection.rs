@@ -189,7 +189,7 @@ async fn named_prepared_aggregate_uses_cross_shard_variant() {
         ProtocolMessage::Sync(Sync),
     ]);
 
-    let mut engine = QueryEngine::from_client(&client).unwrap();
+    let engine = QueryEngine::from_client(&client).unwrap();
     let (mut context, client_request) = QueryEngineContext::new(&mut client);
     engine
         .rewrite_extended(&mut context, &mut client_request.messages)
@@ -256,7 +256,7 @@ async fn named_prepared_direct_aggregate_keeps_base_variant() {
         ProtocolMessage::Sync(Sync),
     ]);
 
-    let mut engine = QueryEngine::from_client(&client).unwrap();
+    let engine = QueryEngine::from_client(&client).unwrap();
     let (mut context, client_request) = QueryEngineContext::new(&mut client);
     engine
         .rewrite_extended(&mut context, &mut client_request.messages)
@@ -727,7 +727,7 @@ async fn named_statement_can_switch_from_direct_to_cross_shard_variant() {
     ]);
 
     let base = {
-        let mut engine = QueryEngine::from_client(&client).unwrap();
+        let engine = QueryEngine::from_client(&client).unwrap();
         let (mut context, client_request) = QueryEngineContext::new(&mut client);
         engine
             .rewrite_extended(&mut context, &mut client_request.messages)
@@ -760,7 +760,7 @@ async fn named_statement_can_switch_from_direct_to_cross_shard_variant() {
         .push(ProtocolMessage::Execute(Execute::new()));
     client.client_request.push(ProtocolMessage::Sync(Sync));
 
-    let mut engine = QueryEngine::from_client(&client).unwrap();
+    let engine = QueryEngine::from_client(&client).unwrap();
     let (mut context, client_request) = QueryEngineContext::new(&mut client);
     engine
         .rewrite_extended(&mut context, &mut client_request.messages)

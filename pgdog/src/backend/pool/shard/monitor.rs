@@ -57,7 +57,7 @@ impl ShardMonitor {
             self.shard.identifier()
         );
 
-        let mut detector = RoleDetector::new(&self.shard);
+        let detector = RoleDetector::new(&self.shard);
 
         if detector.enabled() {
             info!(
