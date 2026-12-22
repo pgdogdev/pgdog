@@ -15,7 +15,9 @@ use pgdog_stats::{LsnStats as StatsLsnStats, ReplicaLag};
 use super::*;
 use monitor::Monitor;
 
+mod bench;
 mod label;
+mod lb_spec;
 mod least_active_connections;
 mod role_detection;
 mod select;
