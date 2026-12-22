@@ -29,8 +29,8 @@ async fn test_unsupported_aggregation_keeps_connection_usable() {
              or +, - and * over them",
         ),
         (
-            "SELECT count(*) FROM sharded HAVING string_agg(id::text, ',') <> ''",
-            "unsupported aggregation string_agg: string_agg() is not yet supported",
+            "SELECT count(*) FROM sharded HAVING json_agg(id)::text <> ''",
+            "unsupported aggregation json_agg: json_agg() is not yet supported",
         ),
         (
             "SELECT value FROM sharded GROUP BY value ORDER BY count(*) + 1",

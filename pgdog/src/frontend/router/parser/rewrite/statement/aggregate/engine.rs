@@ -44,9 +44,12 @@ impl AggregatesRewrite {
                 let shared_distinct =
                     target.is_distinct() && !disjoint_distinct.contains(target.column());
 
-                Self::helper_specs(func_call, target.function(), shared_distinct, mem)
-                    .into_iter()
-                    .map(move |spec| (target, spec))
+                // Calls PgDog can't merge get an error, not helpers.
+                let specs = match target.unsupported() {
+                    Some(_) => Vec::new(),
+                    None => Self::helper_specs(func_call, target.function(), shared_distinct, mem),
+                };
+                specs.into_iter().map(move |spec| (target, spec))
             })
             .map(|(target, HelperSpec { func, kind })| {
                 let helper_alias =
@@ -104,6 +107,35 @@ impl AggregatesRewrite {
             .as_mut()
             .set_args(mem.make_list(&[arg_squared.uncast()]));
         sumsq
+    }
+
+    /// `min(delimiter::pg_catalog.text)`: the delimiter is a constant, so any row's is
+    /// the one. Cast to text, because there's no `min(bytea)`.
+    fn build_delimiter_func<'a>(
+        original: &nodes::FuncCall,
+        mem: make::MemoryToken<'a>,
+    ) -> make::Unique<'a, &'a nodes::FuncCall> {
+        let mut min = Self::copy_and_rename_function(original, "min", mem);
+        let delimiter = mem.make_unique(
+            min.args()
+                .iter()
+                .nth(1)
+                .expect("string_agg has a delimiter, checked by the parser"),
+        );
+
+        let mut text_type = mem.make_node::<nodes::TypeName>();
+        text_type.as_mut().set_names(mem.make_list(&[
+            mem.make_string(Some("pg_catalog")),
+            mem.make_string(Some("text")),
+        ]));
+        text_type.as_mut().set_type_oid(25);
+
+        let mut cast = mem.make_node::<nodes::TypeCast>();
+        cast.as_mut().set_type_name(text_type.as_option());
+        cast.as_mut().set_arg(delimiter);
+
+        min.as_mut().set_args(mem.make_list(&[cast.uncast()]));
+        min
     }
 
     fn helper_specs<'a>(
@@ -167,7 +199,14 @@ impl AggregatesRewrite {
             | AggregateFunction::BoolOr
             | AggregateFunction::BitAnd
             | AggregateFunction::BitOr
-            | AggregateFunction::BitXor => Vec::new(),
+            | AggregateFunction::BitXor
+            | AggregateFunction::ArrayAgg
+            | AggregateFunction::JsonbAgg => Vec::new(),
+            // PgDog puts the delimiter between two shards' results.
+            AggregateFunction::StringAgg => vec![HelperSpec {
+                func: Self::build_delimiter_func(func_call, mem),
+                kind: HelperKind::Delimiter,
+            }],
             // We'll error later
             AggregateFunction::Unrecognized(_) => Vec::new(),
         }
@@ -216,6 +255,48 @@ mod tests {
             stmt
         });
         (select, plan.unwrap())
+    }
+
+    #[test]
+    fn rewrite_engine_projects_string_agg_delimiter() {
+        let sql = "SELECT string_agg(name, ', ') FILTER (WHERE id > 0), string_agg(name, $1), \
+                   string_agg(name, sep), array_agg(name), jsonb_agg(name) FROM menu";
+        let ast = pg_raw_parse::parse(sql).unwrap();
+        let Node::SelectStmt(stmt) = ast.stmts().next().unwrap() else {
+            unreachable!("not a select");
+        };
+
+        let mut plan = None;
+        let select = make::owned(|mem| {
+            let mut stmt = mem.make_unique(stmt);
+            let aggregate = Aggregate::parse(&stmt, &Default::default());
+            plan = Some(AggregatesRewrite::rewrite_select(
+                &mut stmt.as_mut(),
+                mem,
+                &aggregate,
+                Positions::default(),
+            ));
+            stmt
+        });
+
+        // No helper for a delimiter that can change from row to row: the
+        // merge rejects it.
+        assert_eq!(
+            pg_raw_parse::deparse(&*select).unwrap().as_str(),
+            "SELECT string_agg(name, ', ') FILTER (WHERE id > 0), string_agg(name, $1), \
+             string_agg(name, sep), array_agg(name), jsonb_agg(name), \
+             min(', '::pg_catalog.text) FILTER (WHERE id > 0) AS __pgdog_delimiter_col0, \
+             min($1::pg_catalog.text) AS __pgdog_delimiter_col1 FROM menu"
+        );
+        assert_eq!(
+            plan.unwrap().aggregate_helpers,
+            [0, 1].map(|column| AggregateHelper {
+                target_column: column,
+                distinct: false,
+                kind: HelperKind::Delimiter,
+                alias: format!("__pgdog_delimiter_col{column}"),
+            })
+        );
     }
 
     #[test]
