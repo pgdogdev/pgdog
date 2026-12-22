@@ -613,10 +613,10 @@ impl<'ast> SubqueryMulti<'ast> {
                 _ => {
                     let (rewritten_subquery_ast, subquery_bind): (Owned<SelectStmt>, Bind) = self
                         .new_select_to_fetch_rows_of_subquery(
-                        subquery,
-                        current_statement,
-                        &insert_column_types,
-                    )?;
+                            subquery,
+                            current_statement,
+                            &insert_column_types,
+                        );
 
                     let subquery_statement = renumber_params_from_one(&*rewritten_subquery_ast)?;
                     self.current_level_bind = subquery_bind;
