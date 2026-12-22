@@ -1,5 +1,8 @@
 use super::prelude::*;
-use crate::{frontend::router::parser::advisory_lock::AdvisoryLockId, net::DataRow};
+use crate::{
+    frontend::router::parser::advisory_lock::AdvisoryLockId,
+    net::{DataRow, Parameter},
+};
 
 #[tokio::test]
 async fn test_pg_catalog_advisory_lock_pins_until_qualified_unlock() {
@@ -515,4 +518,89 @@ async fn test_xact_lock_released_on_rollback() {
     let locks = client.engine.advisory_locks();
     assert_eq!(locks.len(), 0);
     assert!(!client.backend_locked());
+}
+
+/// With sharded schemas, we take the lock matching the shard in search_path annotation
+#[tokio::test]
+async fn test_lock_schema_sharded_transaction_to_tenant() {
+    let mut client = TestClient::new_sharded(Parameters::from(vec![Parameter {
+        name: "search_path".into(),
+        value: "bcustomer".into(),
+    }]))
+    .await;
+
+    {
+        client.send_simple(Query::new("BEGIN")).await;
+        client.read_until('Z').await.unwrap();
+
+        client.send_simple(Query::new("SELECT 1")).await;
+        client.read_until('Z').await.unwrap();
+    }
+
+    {
+        client
+            .send_simple(Query::new("SELECT pg_advisory_xact_lock(606)"))
+            .await;
+        client.read_until('Z').await.unwrap();
+    }
+
+    {
+        client.send_simple(Query::new("COMMIT")).await;
+        client.read_until('Z').await.unwrap();
+    }
+}
+
+/// With sharded schemas, the client can take some lock, e.g., 505, on multiple shards, e.g., on shard 0 (acustomer) and on shard 1 (bcustomer).
+/// Therefore, we keep the client pinned until the client unlocks that same lock ID (in this case, 505) on **both** shards.
+///
+/// This is necessary as, if we unpinned the client after unlocking just one of thoes IDs,
+/// the server connection that still has the lock on shard that wasn't unlocked yet would go back to the pool.
+#[tokio::test]
+async fn test_partial_unlock_still_pins_client() {
+    let mut client = TestClient::new_sharded(Parameters::from(vec![Parameter {
+        name: "search_path".into(),
+        value: "acustomer".into(),
+    }]))
+    .await;
+
+    {
+        for search_path in ["acustomer", "bcustomer"] {
+            client
+                .send_simple(Query::new(format!("SET search_path TO {search_path}")))
+                .await;
+            client.read_until('Z').await.unwrap();
+
+            client
+                .send_simple(Query::new("SELECT pg_advisory_lock(505)"))
+                .await;
+            client.read_until('Z').await.unwrap();
+        }
+
+        assert_eq!(client.engine.advisory_locks().len(), 2);
+    }
+
+    {
+        client
+            .send_simple(Query::new("SELECT pg_advisory_unlock(505)"))
+            .await;
+        client.read_until('Z').await.unwrap();
+
+        assert_eq!(client.engine.advisory_locks().len(), 1);
+        assert!(client.backend_locked());
+    }
+
+    {
+        client
+            .send_simple(Query::new("SET search_path TO acustomer"))
+            .await;
+        client.read_until('Z').await.unwrap();
+
+        client
+            .send_simple(Query::new("SELECT pg_advisory_unlock(505)"))
+            .await;
+        client.read_until('Z').await.unwrap();
+
+        assert_eq!(client.engine.advisory_locks().len(), 0);
+        assert!(!client.backend_locked());
+    }
 }

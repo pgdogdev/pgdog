@@ -128,6 +128,7 @@ fn expires_at(server_auth: ServerAuth) -> SystemTime {
         ServerAuth::AzureWorkloadIdentity => {
             crate::backend::auth::azure_workload_identity::hardcoded_expires_at()
         }
+        ServerAuth::GcpIam => crate::backend::auth::gcp_iam::hardcoded_expires_at(),
         _ => SystemTime::now() + Duration::from_hours(24), // Not expected, but used in tests.
     }
 }

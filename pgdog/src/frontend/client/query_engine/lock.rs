@@ -15,7 +15,9 @@ impl QueryEngine {
     }
 
     pub(super) fn handle_advisory_locks(&mut self, message: &Message) {
-        let locks = self.router.command().route().advisory_locks();
+        let route = self.router.command().route();
+        let locks = route.advisory_locks();
+
         let row = if message.code() == 'D'
             && !message.streaming()
             && locks
@@ -26,7 +28,8 @@ impl QueryEngine {
         } else {
             None
         };
-        self.advisory_locks.merge(locks.iter().filter(|lock| {
+
+        let locks_to_merge = locks.iter().filter(|lock| {
             // Parser couldn't extract column index.
             let Some(column_index) = lock.column_index.filter(|_| lock.try_lock) else {
                 return true;
@@ -50,7 +53,9 @@ impl QueryEngine {
                 // Keep the backend pinned if a result cannot be inspected.
                 None => true,
             }
-        }));
+        });
+
+        self.advisory_locks.merge(route.shard(), locks_to_merge);
         self.sync_lock();
     }
 }

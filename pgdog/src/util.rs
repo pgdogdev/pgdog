@@ -219,6 +219,32 @@ impl<T, E> ResultControlFlowExt<T, E> for Result<T, E> {
     }
 }
 
+/// Hashes row values in tables that grow with the rows, like merged groups and
+/// DISTINCT sets. Clients choose these values, so the hasher is seeded from the
+/// OS random generator and the seed never leaves PgDog. foldhash's own default
+/// seed only mixes addresses and the clock.
+#[derive(Clone, Debug)]
+pub(crate) struct RowHasher(foldhash::fast::SeedableRandomState);
+
+impl Default for RowHasher {
+    fn default() -> Self {
+        static SEED: Lazy<foldhash::SharedSeed> =
+            Lazy::new(|| foldhash::SharedSeed::from_u64(rand::random()));
+        Self(foldhash::fast::SeedableRandomState::with_seed(
+            rand::random(),
+            &SEED,
+        ))
+    }
+}
+
+impl std::hash::BuildHasher for RowHasher {
+    type Hasher = foldhash::fast::FoldHasher<'static>;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        self.0.build_hasher()
+    }
+}
+
 #[cfg(not(feature = "bench"))]
 pub(crate) type LruHasher = lru::DefaultHasher;
 #[cfg(feature = "bench")]
