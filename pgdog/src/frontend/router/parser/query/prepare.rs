@@ -16,11 +16,7 @@ impl QueryParser {
     // The only distinction we make here is between reads and writes: `SELECT` queries are sent
     // to a replica, while everything else is prepared on the primary.
     //
-    pub(super) fn prepare(
-        &self,
-        stmt: &PrepareStmt,
-        context: &QueryParserContext<'_>,
-    ) -> Command {
+    pub(super) fn prepare(&self, stmt: &PrepareStmt, context: &QueryParserContext<'_>) -> Command {
         let query = stmt.query();
 
         let route = match query {
