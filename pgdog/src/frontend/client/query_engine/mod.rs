@@ -330,7 +330,10 @@ impl QueryEngine {
                 self.execute(context, client_request, rewrite_result)
                     .await?
             }
-            Command::Deallocate => self.deallocate(context).await?,
+            Command::Deallocate { target, .. } => {
+                self.deallocate(context, client_request, &target.clone())
+                    .await?
+            }
             Command::Discard { target, extended } => {
                 self.discard(context, client_request, *target, *extended)
                     .await?

@@ -20,6 +20,13 @@ pub(crate) enum DiscardTarget {
     Temp,
 }
 
+/// What a `DEALLOCATE` statement releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeallocateTarget {
+    Statement(String),
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UnlistenTarget {
     Channel(String),
@@ -56,7 +63,10 @@ pub(crate) enum Command {
         name: String,
         value: String,
     },
-    Deallocate,
+    Deallocate {
+        target: DeallocateTarget,
+        route: Route,
+    },
     Discard {
         target: DiscardTarget,
         extended: bool,
@@ -88,6 +98,7 @@ impl Command {
             Self::Copy { route, .. } => route,
             Self::CommitTransaction { route, .. } => route,
             Self::RollbackTransaction { route, .. } => route,
+            Self::Deallocate { route, .. } => route,
             _ => &DEFAULT_ROUTE,
         }
     }

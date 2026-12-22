@@ -22,8 +22,7 @@ pub(crate) mod rewrite;
 pub(crate) mod statement;
 
 pub(crate) use cache_key::CacheKey;
-pub(crate) use cached_statement::global_name;
-pub(crate) use cached_statement::{CachedStmt, Counter};
+pub(crate) use cached_statement::{CachedStmt, Counter, GLOBAL_NAME_PREFIX, global_name};
 pub(crate) use error::Error;
 pub(crate) use global_cache::GlobalCache;
 // Maintenance tasks are spawned in main.rs.
@@ -32,6 +31,17 @@ pub(crate) use rewrite::Rewrite;
 pub(crate) use statement::{PreparedPlan, Statement, StatementType};
 
 static CACHE: Lazy<PreparedStatements> = Lazy::new(PreparedStatements::default);
+
+/// Outcome of a client's `DEALLOCATE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Deallocation {
+    /// Released from the client's cache.
+    Closed,
+    /// The client has no statement with this name.
+    Missing,
+    /// Not managed by PgDog, send it to the server.
+    Forward,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedStatements {
@@ -180,6 +190,38 @@ impl PreparedStatements {
                 .memory_used
                 .saturating_sub(str_mem(name) + str_mem(&global_name));
         }
+    }
+
+    /// Handle `DEALLOCATE name` from the client.
+    ///
+    /// Only the client's own mapping is released. The server statement is shared
+    /// with other clients and stays until the cache evicts it.
+    pub(crate) fn deallocate(&mut self, name: &str) -> Deallocation {
+        if self.local.contains_key(name) {
+            self.close(name);
+            Deallocation::Closed
+        } else if self.level.full()
+            || (self.level.enabled() && name.starts_with(GLOBAL_NAME_PREFIX))
+        {
+            // With `full`, every PREPARE is in the cache. Names with our prefix belong
+            // to other clients and must never reach the server.
+            Deallocation::Missing
+        } else {
+            // A PREPARE we didn't rewrite went to the server as-is.
+            Deallocation::Forward
+        }
+    }
+
+    /// Handle `DEALLOCATE ALL` from the client.
+    ///
+    /// Returns `false` if PgDog doesn't manage prepared statements and the
+    /// server must handle it.
+    #[must_use]
+    pub(crate) fn deallocate_all(&mut self) -> bool {
+        if self.level.enabled() {
+            self.close_all();
+        }
+        self.level.enabled()
     }
 
     /// Close all prepared statements on this client.
@@ -439,5 +481,101 @@ mod test {
         let global = statements.global.read();
         assert_eq!(global.len(), 1);
         assert!(global.names().contains_key(&live));
+    }
+
+    /// A client sharing the global cache with `other`, with its own name mappings.
+    fn sibling(other: &PreparedStatements) -> PreparedStatements {
+        PreparedStatements {
+            local: HashMap::default(),
+            memory_used: 0,
+            ..other.clone()
+        }
+    }
+
+    fn used(statements: &PreparedStatements, name: &str) -> usize {
+        statements
+            .global
+            .read()
+            .statements()
+            .values()
+            .find(|stmt| stmt.name() == name)
+            .map(|stmt| stmt.used)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn test_deallocate_releases_only_own_mapping() {
+        let mut a = PreparedStatements::default();
+        let mut b = sibling(&a);
+
+        let mut parse_a = Parse::named("a_stmt", "SELECT $1");
+        a.insert(&mut parse_a);
+        let mut parse_b = Parse::named("b_stmt", "SELECT $1");
+        b.insert(&mut parse_b);
+
+        // Same query, same server statement.
+        let global_name = parse_a.name().to_owned();
+        assert_eq!(parse_b.name(), global_name);
+        assert_eq!(used(&a, &global_name), 2);
+
+        assert_eq!(a.deallocate("a_stmt"), Deallocation::Closed);
+        assert_eq!(a.num_statements(), 0);
+        assert_eq!(a.memory_used, 0);
+
+        // The other client still holds it, so it can't be evicted.
+        assert_eq!(used(&a, &global_name), 1);
+        assert_eq!(a.global.write().close_unused(0), 0);
+        assert_eq!(b.name("b_stmt"), Some(&global_name));
+
+        // No longer ours: the server answers with 26000, like Postgres.
+        assert_eq!(a.deallocate("a_stmt"), Deallocation::Forward);
+    }
+
+    #[test]
+    fn test_deallocate_unknown_names() {
+        let mut extended = PreparedStatements::default();
+        assert_eq!(extended.level(), PreparedStatementsLevel::Extended);
+        // Could be a PREPARE PgDog sent to the server as-is.
+        assert_eq!(extended.deallocate("raw"), Deallocation::Forward);
+        // Server statements shared by other clients are never forwarded.
+        assert_eq!(extended.deallocate("__pgdog_1"), Deallocation::Missing);
+
+        let mut full = PreparedStatements {
+            level: PreparedStatementsLevel::Full,
+            ..Default::default()
+        };
+        assert_eq!(full.deallocate("raw"), Deallocation::Missing);
+
+        let mut disabled = PreparedStatements {
+            level: PreparedStatementsLevel::Disabled,
+            ..Default::default()
+        };
+        assert_eq!(disabled.deallocate("raw"), Deallocation::Forward);
+        assert_eq!(disabled.deallocate("__pgdog_1"), Deallocation::Forward);
+    }
+
+    #[test]
+    fn test_deallocate_all_releases_only_own_mappings() {
+        let mut a = PreparedStatements::default();
+        let mut b = sibling(&a);
+
+        let mut parse = Parse::named("a_one", "SELECT 1");
+        a.insert(&mut parse);
+        let mut parse = Parse::named("a_two", "SELECT 2");
+        a.insert(&mut parse);
+        let mut parse = Parse::named("b_one", "SELECT 1");
+        b.insert(&mut parse);
+        let shared = parse.name().to_owned();
+
+        assert!(a.deallocate_all());
+        assert_eq!(a.num_statements(), 0);
+        assert_eq!(b.num_statements(), 1);
+        assert_eq!(used(&b, &shared), 1);
+
+        let mut disabled = PreparedStatements {
+            level: PreparedStatementsLevel::Disabled,
+            ..Default::default()
+        };
+        assert!(!disabled.deallocate_all());
     }
 }

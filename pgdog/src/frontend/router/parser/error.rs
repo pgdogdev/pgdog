@@ -113,4 +113,7 @@ pub(crate) enum Error {
 
     #[error("unknown DISCARD target: {0}")]
     UnknownDiscardTarget(u32),
+
+    #[error("DEALLOCATE without a statement name")]
+    DeallocateWithoutName,
 }
