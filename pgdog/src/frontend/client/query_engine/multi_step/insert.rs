@@ -56,7 +56,7 @@ impl<'a> InsertMulti<'a> {
                 &*context.params,
                 context.transaction(),
                 context.sticky,
-            )?;
+            );
             let mut router = Router::new();
             let command = router.query(context)?;
             if let Command::Query(route) = command {

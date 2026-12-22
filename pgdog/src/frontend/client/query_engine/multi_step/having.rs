@@ -204,7 +204,7 @@ async fn filter(
         let client_types = client_param_types(client_request, client_bind);
         for &param in having.params() {
             let value = client_bind
-                .parameter(param)?
+                .parameter(param)
                 .ok_or_else(|| RewriteError::MissingParameter(param as u16 + 1))?;
             data_types.push(client_types.get(param).copied().unwrap_or_default());
             bind.push_param(value.parameter().clone(), value.format());

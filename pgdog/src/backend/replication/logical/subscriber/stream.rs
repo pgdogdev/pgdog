@@ -86,11 +86,11 @@ impl Statement {
         &self.parse
     }
 
-    fn new(query: &str) -> Result<Self, Error> {
+    fn new(query: &str) -> Self {
         let name = statement_name();
-        Ok(Self {
+        Self {
             parse: Parse::named(name, query),
-        })
+        }
     }
 }
 
@@ -275,7 +275,7 @@ impl StreamSubscriber {
             .into_iter()
             .zip(&self.origins)
             .map(|(server, origin)| PipelinedConnection::new(server, origin.clone(), check))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
 
         Ok(())
     }
@@ -551,7 +551,7 @@ impl StreamSubscriber {
         } else {
             table.update_partial(present)
         };
-        let stmt = Statement::new(&sql)?;
+        let stmt = Statement::new(&sql);
         self.prepare_statements(&[stmt.parse().clone()]).await?;
 
         self.statements
@@ -734,15 +734,15 @@ impl StreamSubscriber {
 
                 let statements = if table.is_identity_full() {
                     // ── FULL identity path ──────────────────────────────────────────────
-                    let insert = Statement::new(&table.insert())?;
-                    let update = Statement::new(&table.update_full_identity())?;
-                    let delete = Statement::new(&table.delete_full_identity())?;
+                    let insert = Statement::new(&table.insert());
+                    let update = Statement::new(&table.update_full_identity());
+                    let delete = Statement::new(&table.delete_full_identity());
 
                     // Omni FULL: upsert dedup requires a unique constraint on the destination.
                     // Sharded FULL: each row routes to one shard — no upsert needed.
                     // Validated at connect() time.
                     let upsert = if omni {
-                        Statement::new(&table.upsert_full_identity())?
+                        Statement::new(&table.upsert_full_identity())
                     } else {
                         warn!(
                             "table {} has REPLICA IDENTITY FULL and no primary key; \
@@ -775,10 +775,10 @@ impl StreamSubscriber {
                     }
                 } else {
                     // ── DEFAULT / INDEX path ────────────────────────────────────────────
-                    let insert = Statement::new(&table.insert())?;
-                    let upsert = Statement::new(&table.upsert())?;
-                    let update = Statement::new(&table.update())?;
-                    let delete = Statement::new(&table.delete())?;
+                    let insert = Statement::new(&table.insert());
+                    let upsert = Statement::new(&table.upsert());
+                    let update = Statement::new(&table.update());
+                    let delete = Statement::new(&table.delete());
 
                     self.prepare_statements(&[
                         insert.parse().clone(),

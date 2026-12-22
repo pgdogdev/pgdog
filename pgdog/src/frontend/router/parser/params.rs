@@ -3,10 +3,7 @@
 use bytes::Bytes;
 use pg_raw_parse::{ConstValue, Node, nodes::ExecuteStmt};
 
-use crate::net::{
-    Error,
-    bind::{Bind, Format, Parameter as BindParameter, ParameterWithFormat},
-};
+use crate::net::bind::{Bind, Format, Parameter as BindParameter, ParameterWithFormat};
 
 #[derive(Debug)]
 pub(crate) struct ExecuteParams {
@@ -93,10 +90,10 @@ impl<'a> From<&'a Bind> for StatementParameters<'a> {
 }
 
 impl<'a> StatementParameters<'a> {
-    pub(super) fn parameter(self, index: usize) -> Result<Option<ParameterWithFormat<'a>>, Error> {
+    pub(super) fn parameter(self, index: usize) -> Option<ParameterWithFormat<'a>> {
         match self {
             Self::Bind(bind) => bind.parameter(index),
-            Self::Execute(params) => Ok(params.parameter(index)),
+            Self::Execute(params) => params.parameter(index),
         }
     }
 
@@ -138,36 +135,30 @@ mod test {
         let exec_params = ExecuteParams::new(execute);
         let params = StatementParameters::Execute(&exec_params);
 
-        assert_eq!(params.parameter(0).unwrap().unwrap().bigint().unwrap(), 1);
-        assert_eq!(
-            params.parameter(1).unwrap().unwrap().text().unwrap(),
-            "test"
-        );
-        assert_eq!(params.parameter(2).unwrap().unwrap().text().unwrap(), "1.5");
-        assert_eq!(params.parameter(3).unwrap().unwrap().text().unwrap(), "t");
-        assert_eq!(params.parameter(4).unwrap().unwrap().text().unwrap(), "f");
-        assert!(params.parameter(5).unwrap().unwrap().is_null());
+        assert_eq!(params.parameter(0).unwrap().bigint().unwrap(), 1);
+        assert_eq!(params.parameter(1).unwrap().text().unwrap(), "test");
+        assert_eq!(params.parameter(2).unwrap().text().unwrap(), "1.5");
+        assert_eq!(params.parameter(3).unwrap().text().unwrap(), "t");
+        assert_eq!(params.parameter(4).unwrap().text().unwrap(), "f");
+        assert!(params.parameter(5).unwrap().is_null());
         // BitString / function calls are not extractable for routing.
-        assert!(params.parameter(6).unwrap().unwrap().is_null());
-        assert!(params.parameter(7).unwrap().unwrap().is_null());
+        assert!(params.parameter(6).unwrap().is_null());
+        assert!(params.parameter(7).unwrap().is_null());
 
-        assert_eq!(params.parameter(8).unwrap().unwrap().bigint().unwrap(), 2);
-        assert_eq!(params.parameter(9).unwrap().unwrap().text().unwrap(), "x");
-        assert_eq!(
-            params.parameter(10).unwrap().unwrap().text().unwrap(),
-            "3.5"
-        );
-        assert_eq!(params.parameter(11).unwrap().unwrap().text().unwrap(), "f");
-        assert!(params.parameter(12).unwrap().unwrap().is_null());
-        assert_eq!(params.parameter(13).unwrap().unwrap().bigint().unwrap(), 4);
+        assert_eq!(params.parameter(8).unwrap().bigint().unwrap(), 2);
+        assert_eq!(params.parameter(9).unwrap().text().unwrap(), "x");
+        assert_eq!(params.parameter(10).unwrap().text().unwrap(), "3.5");
+        assert_eq!(params.parameter(11).unwrap().text().unwrap(), "f");
+        assert!(params.parameter(12).unwrap().is_null());
+        assert_eq!(params.parameter(13).unwrap().bigint().unwrap(), 4);
         // EXECUTE parameters remain in text format. PgDog unwraps the cast
         // node but leaves PostgreSQL to perform the actual type coercion.
-        assert_eq!(params.parameter(14).unwrap().unwrap().text().unwrap(), "3");
-        assert_eq!(params.parameter(15).unwrap().unwrap().text().unwrap(), "1");
+        assert_eq!(params.parameter(14).unwrap().text().unwrap(), "3");
+        assert_eq!(params.parameter(15).unwrap().text().unwrap(), "1");
         assert_eq!(
-            params.parameter(16).unwrap().unwrap().text().unwrap(),
+            params.parameter(16).unwrap().text().unwrap(),
             "123e4567-e89b-12d3-a456-426614174000"
         );
-        assert_eq!(params.parameter(17).unwrap().unwrap().bigint().unwrap(), 5);
+        assert_eq!(params.parameter(17).unwrap().bigint().unwrap(), 5);
     }
 }

@@ -17,6 +17,10 @@ impl QueryEngineHooks {
         Self {}
     }
 
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "exempt because the enterprise version can fail"
+    )]
     pub(super) fn before_execution(
         &mut self,
         context: &mut QueryEngineContext<'_>,
@@ -24,6 +28,10 @@ impl QueryEngineHooks {
         Ok(())
     }
 
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "exempt because the enterprise version can fail"
+    )]
     pub(super) fn after_connected(
         &mut self,
         context: &mut QueryEngineContext<'_>,
@@ -32,26 +40,19 @@ impl QueryEngineHooks {
         Ok(())
     }
 
-    pub(super) fn after_execution(
-        &mut self,
-        context: &mut QueryEngineContext<'_>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+    pub(super) fn after_execution(&mut self, context: &mut QueryEngineContext<'_>) {}
 
     pub(super) fn on_server_message(
         &mut self,
         context: &mut QueryEngineContext<'_>,
         message: &Message,
-    ) -> Result<(), Error> {
-        Ok(())
+    ) {
     }
 
     pub(super) fn on_engine_error(
         &mut self,
         context: &mut QueryEngineContext<'_>,
         error: &ErrorResponse,
-    ) -> Result<(), Error> {
-        Ok(())
+    ) {
     }
 }

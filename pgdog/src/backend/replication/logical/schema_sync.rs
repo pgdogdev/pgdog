@@ -103,7 +103,7 @@ impl SchemaSync {
     /// Pick up the destination's new schema after a pre-data phase: its pools
     /// reload, which invalidates our cluster refs.
     pub(crate) async fn reload_destination(&mut self) -> Result<(), SchemaSyncError> {
-        reload_from_existing()?;
+        reload_from_existing();
         self.refresh()?;
         self.destination.wait_ready().await;
 

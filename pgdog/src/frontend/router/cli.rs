@@ -52,7 +52,7 @@ impl RouterCli {
                 &ParameterStore::default(),
                 None,
                 Sticky::new(),
-            )?)?;
+            ))?;
             result.push(cmd);
         }
 

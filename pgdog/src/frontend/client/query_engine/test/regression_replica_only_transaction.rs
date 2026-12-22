@@ -16,7 +16,7 @@ async fn ordinary_transaction_on_replica_only_cluster() {
         .databases
         .retain(|database| database.role == Role::Replica);
     set(cfg).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
     let mut client = TestClient::new(Parameters::default()).await;
 
     client.send_simple(Query::new("BEGIN")).await;

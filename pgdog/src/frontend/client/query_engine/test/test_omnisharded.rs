@@ -50,7 +50,7 @@ async fn new_sharded_client_without_schemas() -> TestClient {
         .sharded_tables
         .retain(|t| t.name.as_deref() == Some("sharded"));
     set(cfg).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
     TestClient::new(Parameters::default()).await
 }
 

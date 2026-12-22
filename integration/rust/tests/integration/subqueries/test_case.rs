@@ -80,7 +80,6 @@ pub async fn run_tests_for_case(
 }
 
 // TODO(jkaczman): complete context in nearby comment to assert...
-//         - (2) expected error,
 //         - (3) ordered vs unordered
 //
 // TODO(jkaczman): PREPARE
@@ -104,6 +103,31 @@ pub(crate) async fn execute_test_case(
     for protocol in [Protocol::Simple, Protocol::Extended] {
         // Don't run with bind params in simple protocol.
         if protocol == Protocol::Simple && !commands.bind_params.is_empty() {
+            continue;
+        }
+
+        if let Some(expected_error) = &commands.expected_error {
+            let actual = wire::run(
+                sharded_conn,
+                pgdog_sql.clone(),
+                protocol,
+                Some(commands),
+                suffix,
+                false,
+            )
+            .await?;
+
+            let has_expected_error = actual.iter().any(|message| {
+                matches!(message, WireMessage::Error { message, .. } if message == expected_error)
+            });
+
+            if !has_expected_error {
+                return Err(anyhow!(
+                    "{protocol:?} protocol {pgdog_sql},\n expected error = {expected_error:?}, \nactual = {actual:#?}"
+                ));
+            }
+
+            println!("[SUCCESS] {protocol:?} with {pgdog_sql}!");
             continue;
         }
 
@@ -349,6 +373,12 @@ pub struct TestCase {
     /// Useful to ensure we don't have NULL columns or unexpecetd duplicates in situations where we can't
     /// assert validity against Postgres when we're reliant on `exclude_col` option.
     pub unique_col: Option<String>,
+
+    /// The error message that we expect to be returned (`-- error: <message>`).
+    ///
+    /// We don't run these cases on Postgres (as it should run just fine); usually this indicates we don't support this query yet, but
+    /// don't want it to return wrong rows.
+    pub expected_error: Option<String>,
 }
 
 const SHARDS: usize = 2;
@@ -371,12 +401,17 @@ pub struct ExpectedStatement {
 
     // Optional `sql: <query>` comment after `route` comment also asserts exact query ran
     pub sql: Option<String>,
+
+    // Number of calls that the statement would run per shard, e.g., 5 for `sql(5x): <query>` (or, if unspecified, 1 for `sql: <query>`)
+    // Primarily used to test recursive logic that runs the same statement w/ unnest bind param ararys w/ diff bind values but
+    // is otherwise indistinguisable.
+    pub calls: usize,
 }
 
 impl ExpectedStatement {
-    // Returns true if `actual_query` (from pg_stat_monitor) eq the statement type and the query text that we expect.
-    pub fn matches(&self, actual_query: &str, table_suffix: &str) -> bool {
-        if StatementType::parse(actual_query) != self.statement_type {
+    // Returns true if `actual_query` (from pg_stat_monitor) eq the statement type, the query text and the number of calls that we expect.
+    pub fn matches(&self, actual_query: &str, actual_calls: usize, table_suffix: &str) -> bool {
+        if StatementType::parse(actual_query) != self.statement_type || actual_calls != self.calls {
             return false;
         }
 
@@ -444,6 +479,7 @@ impl TestCase {
         let mut custom_postgres_validation: Option<String> = None;
         let mut exclude_col: Option<String> = None;
         let mut unique_col: Option<String> = None;
+        let mut expected_error: Option<String> = None;
 
         let mut routing_expectations: Vec<ExpectedStatement> = Vec::new();
 
@@ -479,14 +515,28 @@ impl TestCase {
                 exclude_col = Some(line.trim().replace("exclude_col: ", ""));
             } else if line.starts_with("unique_col") {
                 unique_col = Some(line.trim().replace("unique_col: ", ""));
+            } else if line.starts_with("error: ") {
+                expected_error = Some(line.trim().replace("error: ", ""));
             } else if line.starts_with("route") {
                 let statement_type =
                     StatementType::parse(line.split(" ").nth(1).unwrap().trim_end_matches(':'));
                 let shards = line.split(" ").nth(2).unwrap();
 
-                let sql = remaining_lines
-                    .next_if(|next_line| next_line.trim().starts_with("sql: "))
-                    .map(|sql_line| sql_line.trim().replacen("sql: ", "", 1));
+                // `sql: <query>` for statement that is ran 1x
+                // `sql(5x): <query>` for statement that shards run 5 times
+                let (sql, calls) = remaining_lines
+                    .next_if(|next_line| next_line.trim().starts_with("sql"))
+                    .map(|sql_line| {
+                        let (prefix, query) = sql_line.trim().split_once(": ").unwrap();
+
+                        let calls = match prefix.strip_prefix("sql(") {
+                            Some(calls) => calls.trim_end_matches("x)").parse().unwrap(),
+                            None => 1,
+                        };
+
+                        (Some(query.to_string()), calls)
+                    })
+                    .unwrap_or((None, 1));
 
                 let shards = if shards == "any" {
                     ExpectedShards::Any
@@ -503,8 +553,9 @@ impl TestCase {
                     statement_type,
                     shards,
                     sql,
+                    calls,
                 });
-            } else if line.starts_with("sql: ") {
+            } else if line.starts_with("sql: ") || line.starts_with("sql(") {
                 panic!(
                     "`sql:` has to be right after the `route` comment of the statement: {line:?}"
                 );
@@ -530,6 +581,7 @@ impl TestCase {
             custom_postgres_validation,
             exclude_col,
             unique_col,
+            expected_error,
         })
     }
 

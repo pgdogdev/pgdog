@@ -286,12 +286,12 @@ impl Inner {
     }
 
     /// Take connection from the idle pool.
-    pub(super) fn take(&mut self, request: &Request) -> Result<Option<Box<Server>>, Error> {
+    pub(super) fn take(&mut self, request: &Request) -> Option<Box<Server>> {
         let conn = self.take_idle();
         if let Some(ref conn) = conn {
             self.taken.take(request.id, conn.id(), conn.key().clone());
         }
-        Ok(conn)
+        conn
     }
 
     /// Remove an idle connection that is not being cancelled.
@@ -318,7 +318,7 @@ impl Inner {
     }
 
     /// Register a waiter and assign available connections under the same lock.
-    pub(super) fn add_waiter(&mut self, waiter: Waiter, now: Instant) -> Result<(), Error> {
+    pub(super) fn add_waiter(&mut self, waiter: Waiter, now: Instant) {
         self.waiting.push_back(waiter);
         while !self.waiting.is_empty() {
             let Some(conn) = self.take_idle() else {
@@ -326,7 +326,6 @@ impl Inner {
             };
             self.put(conn, now);
         }
-        Ok(())
     }
 
     /// Place connection back into the pool
@@ -645,7 +644,6 @@ mod test {
             inner.put(Box::new(Server::default()), Instant::now());
             inner
                 .take(&Request::default())
-                .expect("checkout should succeed")
                 .expect("connection should be available")
         };
 
@@ -990,13 +988,13 @@ mod test {
         let mut inner = Inner::default();
         let request = Request::default();
 
-        assert!(inner.take(&request).unwrap().is_none());
+        assert!(inner.take(&request).is_none());
 
         inner
             .idle_connections
             .push_back(Box::new(Server::default()));
         let server = inner.take(&request);
-        assert!(server.unwrap().is_some());
+        assert!(server.is_some());
         assert_eq!(inner.idle(), 0);
         assert_eq!(inner.checked_out(), 1);
     }
@@ -1279,19 +1277,13 @@ mod test {
         let request = Request::unrouted(client_id);
 
         // Check out first connection
-        let conn1 = inner
-            .take(&request)
-            .unwrap()
-            .expect("should get connection");
+        let conn1 = inner.take(&request).expect("should get connection");
         assert_eq!(inner.idle(), 1);
         assert_eq!(inner.checked_out(), 1);
         assert_eq!(inner.total(), 2);
 
         // Check out second connection with the same client ID
-        let conn2 = inner
-            .take(&request)
-            .unwrap()
-            .expect("should get connection");
+        let conn2 = inner.take(&request).expect("should get connection");
         assert_eq!(inner.idle(), 0);
         assert_eq!(inner.checked_out(), 2);
         assert_eq!(inner.total(), 2);

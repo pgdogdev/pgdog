@@ -2,9 +2,7 @@ use chrono::Utc;
 use pg_raw_parse::raw::SQLValueFunctionOp;
 use uuid::{ContextV7, Timestamp, Uuid};
 
-use crate::frontend::router::parser::rewrite::statement::{
-    Error, non_deterministic_funcs::NDFunctionType,
-};
+use crate::frontend::router::parser::rewrite::statement::non_deterministic_funcs::NDFunctionType;
 
 /// Represents the kind of `UUIDFunction` that we're re-writing.
 /// <https://www.postgresql.org/docs/current/functions-uuid.html>
@@ -48,8 +46,8 @@ impl UUIDFunctionType {
     }
 
     /// Generate a random UUIDv4 / UUIDv7 based on the `UUIDFunctionType`
-    pub(super) fn format(self) -> Result<String, Error> {
-        Ok(match self {
+    pub(super) fn format(self) -> String {
+        match self {
             Self::Uuidv4 | Self::GenRandomUuid => Uuid::new_v4().to_string(),
             Self::Uuidv7 => {
                 // I considered re-using `QueryTimestamps` (which stores statement and transaction times), however,
@@ -64,6 +62,6 @@ impl UUIDFunctionType {
                 ))
                 .to_string()
             }
-        })
+        }
     }
 }

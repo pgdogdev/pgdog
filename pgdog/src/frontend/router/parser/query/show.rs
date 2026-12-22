@@ -7,13 +7,13 @@ impl QueryParser {
         &mut self,
         stmt: &nodes::VariableShowStmt,
         context: &mut QueryParserContext,
-    ) -> Result<Command, Error> {
+    ) -> Command {
         match stmt.name() {
-            Some("pgdog.shards") => Ok(Command::InternalField {
+            Some("pgdog.shards") => Command::InternalField {
                 name: "shards".into(),
                 value: context.shards.to_string(),
-            }),
-            Some("pgdog.unique_id") => Ok(Command::UniqueId),
+            },
+            Some("pgdog.unique_id") => Command::UniqueId,
             _ => {
                 context
                     .shards_calculator
@@ -22,7 +22,7 @@ impl QueryParser {
                     )));
                 let route =
                     Route::write(context.shards_calculator.shard()).with_read(context.read_only);
-                Ok(Command::Query(route))
+                Command::Query(route)
             }
         }
     }
@@ -56,7 +56,7 @@ mod test_show {
         buffer.ast = Some(ast.ast);
         buffer.cached = ast.cached;
         buffer.routing_comment = Some(ast.comment);
-        let context = RouterContext::new(&buffer, &c, &params, None, Sticky::new()).unwrap();
+        let context = RouterContext::new(&buffer, &c, &params, None, Sticky::new());
 
         let first = parser.parse(context).unwrap();
         let first_shard = first.route().shard();
@@ -72,7 +72,7 @@ mod test_show {
         buffer.ast = Some(ast.ast);
         buffer.cached = ast.cached;
         buffer.routing_comment = Some(ast.comment);
-        let context = RouterContext::new(&buffer, &c, &params, None, Sticky::new()).unwrap();
+        let context = RouterContext::new(&buffer, &c, &params, None, Sticky::new());
 
         let second = parser.parse(context).unwrap();
         let second_shard = second.route().shard();

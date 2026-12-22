@@ -393,9 +393,7 @@ impl QueryParser {
                             if let Ok(vec) = Value::try_from(e) {
                                 match vec {
                                     Value::Placeholder(p) => {
-                                        if let Ok(param) = params?.parameter((p - 1) as _) {
-                                            vector = param?.vector();
-                                        }
+                                        vector = params?.parameter((p - 1) as _)?.vector();
                                     }
                                     Value::Vector(vec) => vector = Some(vec),
                                     _ => (),

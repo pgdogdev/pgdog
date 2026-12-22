@@ -60,12 +60,12 @@ pub(crate) fn databases() -> Arc<Databases> {
 }
 
 /// Replace databases pooler-wide.
-pub(crate) fn replace_databases(new_databases: Databases, reload: bool) -> Result<(), Error> {
+pub(crate) fn replace_databases(new_databases: Databases, reload: bool) {
     // Order of operations is important
     // to ensure zero downtime for clients.
     //
     // 1. Prevent concurrent reloads. The guard restores the ready flag and
-    //    wakes waiters on drop, even if a step below errors out.
+    //    wakes waiters on drop.
     let _guard = reload_notify::started();
 
     // 2. Move connections from old databases into new ones.
@@ -73,7 +73,7 @@ pub(crate) fn replace_databases(new_databases: Databases, reload: bool) -> Resul
     let new_databases = Arc::new(new_databases);
     if reload {
         // Move whatever connections we can over to new pools.
-        old_databases.move_conns_to(&new_databases)?;
+        old_databases.move_conns_to(&new_databases);
     }
     // 3. Launch new databases first.
     new_databases.launch();
@@ -82,49 +82,41 @@ pub(crate) fn replace_databases(new_databases: Databases, reload: bool) -> Resul
     old_databases.shutdown();
 
     super::reload_signal::notify();
-
-    Ok(())
 }
 
 /// Re-create all connections.
-pub(crate) fn reconnect() -> Result<(), Error> {
+pub(crate) fn reconnect() {
     let _guard = lock();
     let config = config();
     let databases = from_config(&config);
-    replace_databases(databases, false)?;
-    Ok(())
+    replace_databases(databases, false);
 }
 
 /// Re-create databases from existing config,
 /// preserving connections.
-pub(crate) fn reload_from_existing() -> Result<(), Error> {
+pub(crate) fn reload_from_existing() {
     let _lock = lock();
     let config = config();
     let databases = from_config(&config);
-    replace_databases(databases, true)?;
+    replace_databases(databases, true);
     super::passthrough_auth::check_db::reset();
-
-    Ok(())
 }
 
-pub(crate) fn reload_from_config(config: &ConfigAndUsers) -> Result<(), Error> {
+pub(crate) fn reload_from_config(config: &ConfigAndUsers) {
     let databases = from_config(config);
-    replace_databases(databases, true)?;
-    Ok(())
+    replace_databases(databases, true);
 }
 
 /// Initialize the databases for the first time.
-pub(crate) fn init() -> Result<(), Error> {
+pub(crate) fn init() {
     let config = config();
-    replace_databases(from_config(&config), false)?;
+    replace_databases(from_config(&config), false);
 
     // Resize query cache
     Cache::resize(config.config.general.query_cache_limit);
 
     // Start two-pc manager.
     let _monitor = Manager::get();
-
-    Ok(())
 }
 
 /// Shutdown all databases.
@@ -186,7 +178,7 @@ pub(crate) fn reload(force: bool) -> Result<(), Error> {
     }
 
     // Replace databases.
-    replace_databases(databases, true)?;
+    replace_databases(databases, true);
 
     // Reload TLS connectors.
     tls::reload()?;
@@ -222,7 +214,7 @@ pub(crate) async fn cutover(source: &str, destination: &str) -> Result<ConfigAnd
         let config = crate::config::set(config)?;
         let databases = from_config(&config);
 
-        replace_databases(databases, true)?;
+        replace_databases(databases, true);
 
         config
     };
@@ -331,20 +323,20 @@ impl Databases {
 
     /// Move all connections we can from old databases config to new
     /// databases config.
-    pub(crate) fn move_conns_to(&self, destination: &Databases) -> Result<usize, Error> {
+    pub(crate) fn move_conns_to(&self, destination: &Databases) -> usize {
         let mut moved = 0;
         for (user, cluster) in &self.databases {
             let dest = destination.databases.get(user);
 
             if let Some(dest) = dest
                 && cluster.can_move_conns_to(dest)
-                && cluster.move_conns_to(dest)?
+                && cluster.move_conns_to(dest)
             {
                 moved += 1;
             }
         }
 
-        Ok(moved)
+        moved
     }
 
     /// Shutdown all pools.
@@ -1729,7 +1721,7 @@ mod tests {
             config.users.users.push(user);
         }
         crate::config::set(config).unwrap();
-        init().unwrap();
+        init();
 
         let shards = |database: &str| databases().schema_owner(database).unwrap().shards().len();
 
