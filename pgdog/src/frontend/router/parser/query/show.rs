@@ -20,8 +20,8 @@ impl QueryParser {
                     .push(ShardWithPriority::new_rr_no_table(Shard::Direct(
                         round_robin::next(context.shards),
                     )));
-                let route = Route::write(context.shards_calculator.shard().clone())
-                    .with_read(context.read_only);
+                let route =
+                    Route::write(context.shards_calculator.shard()).with_read(context.read_only);
                 Command::Query(route)
             }
         }
@@ -58,7 +58,7 @@ mod test_show {
         buffer.routing_comment = Some(ast.comment);
         let context = RouterContext::new(&buffer, &c, &params, None, Sticky::new());
 
-        let first = parser.parse(context).unwrap().clone();
+        let first = parser.parse(context).unwrap();
         let first_shard = first.route().shard();
         assert!(matches!(first_shard, Shard::Direct(_)));
 
@@ -74,7 +74,7 @@ mod test_show {
         buffer.routing_comment = Some(ast.comment);
         let context = RouterContext::new(&buffer, &c, &params, None, Sticky::new());
 
-        let second = parser.parse(context).unwrap().clone();
+        let second = parser.parse(context).unwrap();
         let second_shard = second.route().shard();
         assert!(matches!(second_shard, Shard::Direct(_)));
 

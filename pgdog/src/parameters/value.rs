@@ -84,10 +84,7 @@ impl Display for ParameterValue {
             Self::Tuple(t) => write!(
                 f,
                 "{}",
-                t.iter()
-                    .map(|s| quote(s).to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                t.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", ")
             ),
         }
     }

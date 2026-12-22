@@ -64,7 +64,7 @@ fn parse_query(query: &str) -> Command {
 
     let context = RouterContext::new(&client_request, &cluster, &params, None, Sticky::new_test());
 
-    query_parser.parse(context).unwrap().clone()
+    query_parser.parse(context).unwrap()
 }
 
 #[test]

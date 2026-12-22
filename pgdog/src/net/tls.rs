@@ -892,8 +892,8 @@ mod tests {
         let key = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/tls/key.pem");
 
         let mut cfg = crate::config::ConfigAndUsers::default();
-        cfg.config.general.tls_certificate = Some(cert.clone());
-        cfg.config.general.tls_private_key = Some(key.clone());
+        cfg.config.general.tls_certificate = Some(cert);
+        cfg.config.general.tls_private_key = Some(key);
 
         crate::config::set(cfg).unwrap();
 
@@ -931,8 +931,8 @@ mod tests {
         let client_ca = cert.clone();
 
         let mut cfg = crate::config::ConfigAndUsers::default();
-        cfg.config.general.tls_certificate = Some(cert.clone());
-        cfg.config.general.tls_private_key = Some(key.clone());
+        cfg.config.general.tls_certificate = Some(cert);
+        cfg.config.general.tls_private_key = Some(key);
         cfg.config.general.tls_client_ca_certificate = Some(client_ca);
 
         crate::config::set(cfg.clone()).unwrap();
@@ -996,8 +996,8 @@ mod tests {
         let ca_path = cert_path.clone();
 
         let mut cfg = crate::config::ConfigAndUsers::default();
-        cfg.config.general.tls_certificate = Some(cert_path.clone());
-        cfg.config.general.tls_private_key = Some(key_path.clone());
+        cfg.config.general.tls_certificate = Some(cert_path);
+        cfg.config.general.tls_private_key = Some(key_path);
         cfg.config.general.tls_server_ca_certificate = Some(ca_path.clone());
         cfg.config.general.tls_verify = TlsVerifyMode::VerifyFull;
 

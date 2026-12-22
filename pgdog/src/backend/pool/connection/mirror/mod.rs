@@ -189,12 +189,12 @@ mod test {
         let (tx, rx) = channel(25);
         let stats = Arc::new(Mutex::new(ClusterMetrics::default()));
         let mut handle = MirrorHandler::new(
-            tx.clone(),
+            tx,
             &MirrorConfig {
                 exposure: 1.0,
                 ..Default::default()
             },
-            Arc::clone(&stats),
+            stats,
         );
 
         for _ in 0..25 {
@@ -210,7 +210,7 @@ mod test {
         let (tx, rx) = channel(25);
         let stats2 = Arc::new(Mutex::new(ClusterMetrics::default()));
         let mut handle = MirrorHandler::new(
-            tx.clone(),
+            tx,
             &MirrorConfig {
                 exposure: 0.5,
                 ..Default::default()

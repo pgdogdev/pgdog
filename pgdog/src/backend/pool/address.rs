@@ -266,7 +266,7 @@ impl TryFrom<Url> for Address {
         let user = value.username().to_string();
         #[allow(clippy::unnecessary_lazy_evaluations)]
         let password = value.password().ok_or_else(|| ())?.to_string();
-        let database_name = value.path().replace("/", "").to_string();
+        let database_name = value.path().replace("/", "");
 
         // A URL says nothing about role; fall through to `Role::Auto`
         // via the derived `Default`. The PROBE command (the only caller)

@@ -467,7 +467,7 @@ impl Pools {
                     });
 
                     avg_checkout_timeouts.push(Measurement {
-                        labels: labels.clone(),
+                        labels,
                         measurement: averages.checkout_timeouts.into(),
                     });
                 }

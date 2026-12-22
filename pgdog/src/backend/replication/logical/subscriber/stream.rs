@@ -476,7 +476,7 @@ impl StreamSubscriber {
                 .any(|(col, tcol)| tcol.identity && col.identifier == Identifier::Toasted);
             if has_toasted_identity {
                 return Err(Error::ToastedIdentityColumn {
-                    table: table.publication.clone(),
+                    table: table.publication,
                     oid: update.oid,
                 });
             }

@@ -19,8 +19,7 @@ impl QueryParser {
         } else if stmt.kind == VAR_SET_MULTI {
             // SET TRANSACTION
             Ok(Command::Query(
-                Route::write(context.shards_calculator.shard().clone())
-                    .with_read(context.read_only),
+                Route::write(context.shards_calculator.shard()).with_read(context.read_only),
             ))
         } else {
             let param = Self::parse_set_param(stmt)?;

@@ -113,7 +113,7 @@ impl QueryParser {
         // Early return for any direct-to-shard queries.
         if context.shards_calculator.shard().is_direct() {
             return Ok(Command::Query(
-                Route::read(context.shards_calculator.shard().clone())
+                Route::read(context.shards_calculator.shard())
                     .with_read(!writes)
                     .with_mutates(mutates)
                     .with_omnisharded(omnisharded)
@@ -186,7 +186,7 @@ impl QueryParser {
             }
 
             return Ok(Command::Query(
-                Route::read(context.shards_calculator.shard().clone())
+                Route::read(context.shards_calculator.shard())
                     .with_read(!writes)
                     .with_mutates(mutates)
                     .with_omnisharded(omnisharded)
@@ -321,7 +321,7 @@ impl QueryParser {
         }
 
         let query = Route::select(
-            context.shards_calculator.shard().clone(),
+            context.shards_calculator.shard(),
             order_by,
             aggregates,
             limit,

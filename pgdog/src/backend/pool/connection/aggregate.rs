@@ -1359,7 +1359,7 @@ mod test {
         rows.push_back(shard0);
 
         let mut shard1 = DataRow::new();
-        shard1.add(input.clone()).add(1_i64);
+        shard1.add(input).add(1_i64);
         rows.push_back(shard1);
 
         let mut result = merge(Aggregates::new(&decoder, &aggregate, None), rows).unwrap();

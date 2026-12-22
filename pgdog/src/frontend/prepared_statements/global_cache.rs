@@ -188,7 +188,7 @@ impl GlobalCache {
     /// It can be used to prepare this statement on a server connection
     /// or to inspect the original query.
     pub(crate) fn parse(&self, name: &str) -> Option<Parse> {
-        self.names.get(name).and_then(|p| p.parse().clone())
+        self.names.get(name).and_then(|p| p.parse())
     }
 
     /// Get the [`Prepare`] message for a globally unique prepare statement name.
@@ -209,7 +209,7 @@ impl GlobalCache {
         self.cross_shard_variants
             .get(name)
             .or_else(|| self.names.get(name))
-            .and_then(|p| p.rewritten_parse().clone().or(p.parse()))
+            .and_then(|p| p.rewritten_parse().or_else(|| p.parse()))
     }
 
     /// Returns true if this prepared statement has been

@@ -244,8 +244,7 @@ impl QueryParserTest {
         )
         .with_resolved_lookups(self.resolved_lookups.clone());
 
-        let command = self.parser.parse(router_ctx)?;
-        Ok(command.clone())
+        self.parser.parse(router_ctx)
     }
 
     /// Get access to the cluster (for assertions).

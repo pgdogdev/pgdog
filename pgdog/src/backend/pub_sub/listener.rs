@@ -239,7 +239,6 @@ impl PubSubListener {
     pub(crate) fn new(pool: &Pool, identifier: &User, shard: usize) -> Self {
         let (tx, mut rx) = mpsc::channel(channel_size());
 
-        let pool = pool.clone();
         let channels = CHANNELS.clone();
 
         let listener = Self {
@@ -322,11 +321,9 @@ impl PubSubListener {
             }
 
             let (tx, _) = broadcast::channel(channel_size());
-            let stats = Arc::new(Stats::default());
-
             let channel = Channel {
                 tx,
-                stats: Arc::clone(&stats),
+                stats: Arc::new(Stats::default()),
             };
             let listener = Listener::new(&channel);
 

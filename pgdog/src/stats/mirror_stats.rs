@@ -53,7 +53,7 @@ impl MirrorStatsMetrics {
             });
 
             queue_length_measurements.push(Measurement {
-                labels: labels.clone(),
+                labels,
                 measurement: counts.queue_length.into(),
             });
 

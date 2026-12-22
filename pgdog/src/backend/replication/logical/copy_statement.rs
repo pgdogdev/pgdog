@@ -307,7 +307,7 @@ mod test {
             ..Default::default()
         };
 
-        let copy = CopyStatement::new(&table, &columns, CopyFormat::Binary, split.clone());
+        let copy = CopyStatement::new(&table, &columns, CopyFormat::Binary, split);
         let copy_in = copy.copy_in();
         assert_eq!(
             copy_in,

@@ -1522,9 +1522,7 @@ async fn test_move_conns_to_with_added_replica_matches_by_address() {
         .configs(std::slice::from_ref(&pool_config1))
         .launch();
 
-    let lb_new = test_lb()
-        .configs(&[pool_config1.clone(), pool_config2.clone()])
-        .launch();
+    let lb_new = test_lb().configs(&[pool_config1, pool_config2]).launch();
 
     // Record the role on the old target so we can verify it was carried over.
     lb_old.targets[0].set_role(Role::Primary);

@@ -715,7 +715,7 @@ mod test {
         let mut state = ProtocolState::default();
         // Create a simulated CloseComplete message
         let message = Message::new(bytes::Bytes::from(vec![b'3', 0, 0, 0, 4]));
-        state.add_simulated(message.clone());
+        state.add_simulated(message);
 
         assert_eq!(state.len(), 1);
         let retrieved = state.get_simulated();
