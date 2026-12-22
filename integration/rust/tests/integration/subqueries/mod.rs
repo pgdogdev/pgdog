@@ -34,12 +34,14 @@ const PARALLEL_REGULAR_TESTS: usize = 1;
 const REGULAR_TEST_TABLE_NAME: &str = "read";
 
 /// Tables we see in the provided SQL files we have to replace
-const TABLES: [&str; 5] = [
+const TABLES: [&str; 7] = [
     "subusers",
     "suborders",
     "subpackages",
     "substates",
     "subposts",
+    "submentions",
+    "subnotifications",
 ];
 
 /// Accepts `suffix` if it's part of `PARALLEL_DATA_MODIFYING_TESTS` to differentiate the tables
@@ -61,11 +63,13 @@ async fn setup_subqueries_suite(suffix: &str, first_time_running: bool) {
     let subusers_table = format!("subusers_{suffix}");
     let substates_table = format!("substates_{suffix}");
     let subposts_table = format!("subposts_{suffix}");
+    let submentions_table = format!("submentions_{suffix}");
+    let subnotifications_table = format!("subnotifications_{suffix}");
 
     let setup_sql_list = if first_time_running {
         vec![
             unsafe_sql!(
-                "DROP TABLE IF EXISTS {subpackages_table}, {suborders_table}, {subusers_table}, {substates_table}, {subposts_table}"
+                "DROP TABLE IF EXISTS {subpackages_table}, {suborders_table}, {subusers_table}, {substates_table}, {subposts_table}, {submentions_table}, {subnotifications_table}"
             ),
             unsafe_sql!(
                 "CREATE TABLE {subusers_table} (id BIGINT PRIMARY KEY, username text, status text, profile jsonb, signed_up date, last_ip inet, tags varchar[], media_ids bigint[])"
@@ -78,12 +82,18 @@ async fn setup_subqueries_suite(suffix: &str, first_time_running: bool) {
                 "CREATE TABLE {subpackages_table} (id BIGINT PRIMARY KEY, user_id BIGINT REFERENCES {subusers_table}(id), order_id BIGINT REFERENCES {suborders_table}(id), shipped_at TIMESTAMPTZ , estimated_arrival_time TIMESTAMPTZ)"
             ),
             unsafe_sql!(
-                "CREATE TABLE {subposts_table} (id BIGINT PRIMARY KEY, account_id BIGINT, reblog_of_id BIGINT, text text)"
+                "CREATE TABLE {subposts_table} (id BIGINT PRIMARY KEY, account_id BIGINT, reblog_of_id BIGINT, in_reply_to_id BIGINT, text text)"
+            ),
+            unsafe_sql!(
+                "CREATE TABLE {submentions_table} (id BIGINT PRIMARY KEY, status_id BIGINT, account_id BIGINT, silent boolean)"
+            ),
+            unsafe_sql!(
+                "CREATE TABLE {subnotifications_table} (id BIGINT PRIMARY KEY, account_id BIGINT, from_account_id BIGINT, group_key text)"
             ),
         ]
     } else {
         vec![unsafe_sql!(
-            "TRUNCATE {subusers_table}, {substates_table}, {suborders_table}, {subpackages_table}, {subposts_table}"
+            "TRUNCATE {subusers_table}, {substates_table}, {suborders_table}, {subpackages_table}, {subposts_table}, {submentions_table}, {subnotifications_table}"
         )]
     };
 
@@ -113,7 +123,46 @@ async fn setup_subqueries_suite(suffix: &str, first_time_running: bool) {
             "INSERT INTO {subposts_table}(id, account_id, text) VALUES (1, 1, 'post on shard 0')"
         ),
         unsafe_sql!(
-            "INSERT INTO {subposts_table}(id, account_id, text) VALUES (2, 3, 'post on shard 1')"
+            "INSERT INTO {subposts_table}(id, account_id, in_reply_to_id, text) VALUES (2, 3, 1, 'post on shard 1')"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subposts_table}(id, account_id, in_reply_to_id, text) VALUES (3, 1, 2, 'post on shard 0')"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subposts_table}(id, account_id, in_reply_to_id, text) VALUES (4, 3, 3, 'post on shard 1')"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subposts_table}(id, account_id, in_reply_to_id, text) VALUES (5, 3, 1, 'post on shard 1')"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subposts_table}(id, account_id, in_reply_to_id, text) VALUES (6, 1, 7, 'post on shard 0')"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subposts_table}(id, account_id, in_reply_to_id, text) VALUES (7, 3, 6, 'post on shard 1')"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {submentions_table}(id, status_id, account_id, silent) VALUES (1, 3, 3, false)"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {submentions_table}(id, status_id, account_id, silent) VALUES (2, 1, 3, false)"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subnotifications_table}(id, account_id, from_account_id, group_key) VALUES (1, 1, 3, 'favourite-1')"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subnotifications_table}(id, account_id, from_account_id, group_key) VALUES (2, 1, 2, 'favourite-1')"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subnotifications_table}(id, account_id, from_account_id, group_key) VALUES (3, 1, 4, NULL)"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subnotifications_table}(id, account_id, from_account_id, group_key) VALUES (4, 1, 3, 'reblog-1')"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subnotifications_table}(id, account_id, from_account_id, group_key) VALUES (5, 1, 4, 'favourite-1')"
+        ),
+        unsafe_sql!(
+            "INSERT INTO {subnotifications_table}(id, account_id, from_account_id, group_key) VALUES (6, 1, 2, NULL)"
         ),
     ];
 

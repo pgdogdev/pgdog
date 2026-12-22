@@ -8,7 +8,10 @@ use crate::{
         ClientRequest,
         client::query_engine::{
             QueryEngine, QueryEngineContext,
-            multi_step::{self, Error, SubqueryMulti},
+            multi_step::{
+                self, Error, SubqueryMulti, error::SubqueryError,
+                subquery::recursive_cte::has_select_with_limit_or_aggregate,
+            },
         },
         router::parser::{
             AstContext, Cache,
@@ -48,6 +51,18 @@ impl<'a> SubqueryMulti<'a> {
             match rewrite_result {
                 Some(rewrite_result @ RewriteResult::InPlace { .. }) => {
                     let cluster = engine.backend.cluster()?;
+
+                    if self.is_sending_recursive_member
+                        && client_request
+                            .route
+                            .as_ref()
+                            .is_some_and(|route| route.is_cross_shard())
+                        && let Some(ast) = client_request.ast.as_ref()
+                        && let Some(statement) = ast.ast.stmts().next()
+                        && has_select_with_limit_or_aggregate(statement, &cluster.schema())
+                    {
+                        return Err(Error::Subquery(SubqueryError::RecursiveCteWithLimit));
+                    }
                     projection::finalize_after_route(
                         &mut client_request,
                         &cluster.schema(),

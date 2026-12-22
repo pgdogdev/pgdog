@@ -59,6 +59,19 @@ pub(crate) enum SubqueryError {
         human_duration(*.timeout)
     )]
     FetchTooSlow { timeout: Duration },
+
+    #[error("cross-shard recursive CTEs with SEARCH or CYCLE clauses are not supported")]
+    RecursiveCteWithSearchOrCycle,
+
+    #[error(
+        "cross-shard recursive CTEs with UNION are not supported if a column has a type whose equal values can have different bytes than each other (e.g., numeric, real or interval)"
+    )]
+    RecursiveCteUnionWithNumeric,
+
+    #[error(
+        "cross-shard recursive CTEs are not supported if the recursive member is cross-shard and the query has one or more of [LIMIT, OFFSET, DISTINCT, GROUP BY, HAVING, an aggregate or a window function]"
+    )]
+    RecursiveCteWithLimit,
 }
 
 #[derive(Debug, Error)]

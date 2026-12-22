@@ -960,6 +960,24 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
         self.search_node(stmt, &ctx)
     }
 
+    /// Returns true if `from_item` is a derived table that we put in place of a table with the rows that we fetched from the shards.
+    /// E.g., (SELECT .. FROM unnest($1, ..)) AS o(id, ..) in place of orders o.
+    /// We recognize these derived tables by the alias of the derived table (`aliases_of_fetched_rows`).
+    fn is_fetched_rows(&self, from_item: Node<'a>) -> bool {
+        let Node::RangeSubselect(derived_table) = from_item else {
+            return false;
+        };
+
+        derived_table
+            .alias()
+            .and_then(|alias| alias.aliasname())
+            .is_some_and(|name| {
+                self.aliases_of_fetched_rows
+                    .iter()
+                    .any(|alias_of_fetched_rows| alias_of_fetched_rows == name)
+            })
+    }
+
     fn search_node(
         &mut self,
         stmt: Node<'a>,
@@ -981,7 +999,34 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
                 // predicates still use the enclosing query's table context.
                 let mut ctx = ctx.clone();
                 ctx.tables.clear();
-                self.search_node(node, &ctx)?;
+
+                // Continuously traverse down through LEFT JOINs, checking
+                // to see if the right table is a derived table. If it is,
+                // keep traversing until it's not, and then search the
+                // left arg.
+                //
+                // E.g., if orders o and posts p represent fetched rows in the query:
+                //
+                //    FROM users u LEFT JOIN orders o ON o.status = u.status AND u.id = 1 LEFT JOIN posts p ON p.status = u.status
+                //
+                // then Postgres would parse the last JOIN as the outermost JOIN:
+                //
+                //    [1] = [2] LEFT JOIN posts p ON p.status = u.status
+                //    [2] = [3] LEFT JOIN orders o ON o.status = u.status AND u.id = 1
+                //    [3] = users u
+                //
+                // We start at [1].
+                // The right tables of [1] and [2] represent previously fetched rows.
+                // Therefore, we traverse from [1] to [2] to [3], and then (only) search [3].
+                let mut node_to_search = node;
+                while let Node::JoinExpr(join) = node_to_search
+                    && join.jointype == JoinType::JOIN_LEFT
+                    && self.is_fetched_rows(join.rarg())
+                {
+                    node_to_search = join.larg();
+                }
+
+                self.search_node(node_to_search, &ctx)?;
                 Recurse::no()
             }
 

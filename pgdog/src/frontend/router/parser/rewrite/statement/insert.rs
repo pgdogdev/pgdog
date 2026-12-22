@@ -32,12 +32,19 @@ pub(crate) enum Subquery {
     InsertSelect { pk_cols_to_inject: Vec<String> },
 
     /// CTE present in query
-    /// e.g., <EXAMPLE>
-    /// Inner param `String` is the alias
-    Cte(String),
+    /// e.g., a in WITH a AS (SELECT id FROM users) SELECT ..
+    Cte { alias: String },
+
+    /// Recursive CTE that we orchestrate ourselves (in a cross shard manner) to mimic Postgres behavior
+    /// e.g., t in WITH RECURSIVE t(id) AS (SELECT id FROM posts WHERE id = 1 UNION ALL SELECT p.id FROM t JOIN posts p ON p.reply_to = t.id) SELECT ..
+    RecursiveCte { alias: String, union_all: bool },
 
     /// CTE present in WHERE clause
     WhereClauseCte(CteInWhere),
+
+    /// Recursive CTE present in WHERE clause
+    /// e.g., t in WHERE id IN (WITH RECURSIVE t(id) AS (..) SELECT id FROM t)
+    WhereClauseRecursiveCte { cte: CteInWhere, union_all: bool },
 
     /// SELECT with JOIN(s) of two sharded tables where we fetch the rows of the table after JOIN from all shards first
     /// e.g., in SELECT .. FROM users x JOIN orders y ON x.status = y.status, we fetch orders y, then send the statement to all shards with the fetched rows in place of orders y
