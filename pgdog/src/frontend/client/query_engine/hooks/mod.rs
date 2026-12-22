@@ -20,6 +20,7 @@ impl QueryEngineHooks {
     #[expect(
         clippy::needless_pass_by_ref_mut,
         reason = "exempt because the enterprise version changes self and context"
+    )]
     #[allow(
         clippy::unnecessary_wraps,
         reason = "exempt because the enterprise version can fail"
@@ -34,6 +35,7 @@ impl QueryEngineHooks {
     #[expect(
         clippy::needless_pass_by_ref_mut,
         reason = "exempt because the enterprise version changes self"
+    )]
     #[allow(
         clippy::unnecessary_wraps,
         reason = "exempt because the enterprise version can fail"
@@ -50,13 +52,7 @@ impl QueryEngineHooks {
         clippy::needless_pass_by_ref_mut,
         reason = "exempt because the enterprise version changes self"
     )]
-    pub(super) fn after_execution(
-        &mut self,
-        context: &QueryEngineContext<'_>,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-    pub(super) fn after_execution(&mut self, context: &mut QueryEngineContext<'_>) {}
+    pub(super) fn after_execution(&mut self, context: &QueryEngineContext<'_>) {}
 
     #[expect(
         clippy::needless_pass_by_ref_mut,
@@ -69,10 +65,5 @@ impl QueryEngineHooks {
     ) {
     }
 
-    pub(super) fn on_engine_error(
-        &self,
-        context: &QueryEngineContext<'_>,
-        error: &ErrorResponse,
-    ) {
-    }
+    pub(super) fn on_engine_error(&self, context: &QueryEngineContext<'_>, error: &ErrorResponse) {}
 }
