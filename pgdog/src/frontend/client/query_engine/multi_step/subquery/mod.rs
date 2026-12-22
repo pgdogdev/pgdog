@@ -604,10 +604,11 @@ impl<'ast> SubqueryMulti<'ast> {
 
             // Send the subquery that we parsed through the QueryEngine, and fetch its response back
             let results = match subquery {
-                Subquery::RecursiveCte { .. } | Subquery::WhereClauseRecursiveCte { .. } => self
-                    .evaluate_recursive_cte(engine, context, subquery)
-                    .await
-                    .map(Some),
+                Subquery::RecursiveCte { .. } | Subquery::WhereClauseRecursiveCte { .. } => {
+                    Box::pin(self.evaluate_recursive_cte(engine, context, subquery))
+                        .await
+                        .map(Some)
+                }
 
                 _ => {
                     let (rewritten_subquery_ast, subquery_bind): (Owned<SelectStmt>, Bind) = self
