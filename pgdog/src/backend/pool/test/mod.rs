@@ -559,7 +559,7 @@ async fn test_move_conns_to() {
             passwords: vec!["pgdog".into()],
             ..Default::default()
         },
-        config,
+        config: config.clone(),
     });
     source.launch();
 
@@ -619,7 +619,7 @@ async fn test_move_conns_all_idle() {
 
     let source = Pool::new(&PoolConfig {
         address: Address::new_test(),
-        config,
+        config: config.clone(),
     });
     source.launch();
 
@@ -664,7 +664,7 @@ async fn test_move_conns_all_checked_out() {
 
     let source = Pool::new(&PoolConfig {
         address: Address::new_test(),
-        config,
+        config: config.clone(),
     });
     source.launch();
 
@@ -717,7 +717,7 @@ async fn test_move_conns_destination_serves_after_launch() {
 
     let source = Pool::new(&PoolConfig {
         address: Address::new_test(),
-        config,
+        config: config.clone(),
     });
     source.launch();
 
