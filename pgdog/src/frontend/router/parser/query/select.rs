@@ -44,11 +44,18 @@ impl QueryParser {
         let (advisory_locks, mut omnisharded) =
             (parser.extract_advisory_locks(), parser.is_all_omnisharded());
 
+        let is_using_sharded_schemas = !context.sharding_schema.schemas.is_empty();
+        let client_provides_shard_id = context.shards_calculator.is_direct_from_client()
+            && advisory_locks.iter().all(|lock| !lock.unlock_all);
+
         // If there's an advisory lock function in this query, we must always route it
         // to a deterministic `Shard`.
         //
         // If, specifically, it's advisory_lock_unlock_all(), broadcast to all shards.
-        if !advisory_locks.is_empty() && context.shards > 1 {
+        if !advisory_locks.is_empty()
+            && context.shards > 1
+            && !(is_using_sharded_schemas && client_provides_shard_id)
+        {
             let unlock_all = advisory_locks
                 .iter()
                 .exactly_one()
@@ -386,9 +393,7 @@ impl QueryParser {
                             if let Ok(vec) = Value::try_from(e) {
                                 match vec {
                                     Value::Placeholder(p) => {
-                                        if let Ok(param) = params?.parameter((p - 1) as _) {
-                                            vector = param?.vector();
-                                        }
+                                        vector = params?.parameter((p - 1) as _)?.vector();
                                     }
                                     Value::Vector(vec) => vector = Some(vec),
                                     _ => (),

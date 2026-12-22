@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use pg_raw_parse::{Node, NodeMut, deparse, make, nodes, walk};
@@ -135,7 +137,7 @@ impl UnnestInsert {
             .map(|&(param_number, element_oid)| {
                 let bind_index = param_number as usize - 1;
                 let array_param = client_bind
-                    .parameter(bind_index)?
+                    .parameter(bind_index)
                     .ok_or_else(|| Error::MissingParameter(param_number))?;
 
                 let elements = if array_param.is_null() {
@@ -194,7 +196,7 @@ impl UnnestInsert {
                         ProtocolMessage::Parse(Parse::new_anonymous(&self.single_row_insert_sql)),
                         ProtocolMessage::Bind(single_row_bind),
                     ],
-                    ast: Some(single_row_ast.clone()),
+                    ast: Some(Arc::clone(&single_row_ast)),
                     ..Default::default()
                 })
             })
@@ -287,7 +289,7 @@ impl InsertSplit {
         let mut new = Bind::new_statement(self.statement_name().unwrap_or_default());
         for param in &self.params {
             let param = bind
-                .parameter(*param as usize - 1)?
+                .parameter(*param as usize - 1)
                 .ok_or_else(|| Error::MissingParameter(*param))?;
             new.push_param(param.parameter().clone(), param.format());
         }
@@ -347,7 +349,7 @@ pub(crate) fn group_split_requests_by_shard(
         groups.entry(split.route().shard()).or_default().push(tuple);
     }
 
-    let query = request.query()?.ok_or_else(|| Error::EmptyQuery)?;
+    let query = request.query().ok_or_else(|| Error::EmptyQuery)?;
     let ast = pg_raw_parse::parse(query.query())?;
     let Some(Node::InsertStmt(insert)) = ast.stmts().next() else {
         return Err(Error::EmptyQuery);
@@ -1350,13 +1352,13 @@ mod tests {
 
         // First 3 were correctly grouped together, as they were mapped to the same shard.
         assert_eq!(
-            grouped[0].query().unwrap().unwrap().query(),
+            grouped[0].query().unwrap().query(),
             "INSERT INTO t (id, value) VALUES (1, 'a'), (2, 'b'), (4, 'd')"
         );
 
         assert_eq!(grouped[1].route().shard(), &Shard::Direct(1));
         assert_eq!(
-            grouped[1].query().unwrap().unwrap().query(),
+            grouped[1].query().unwrap().query(),
             "INSERT INTO t (id, value) VALUES (3, 'c')"
         );
     }

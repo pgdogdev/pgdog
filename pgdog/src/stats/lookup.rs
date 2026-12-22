@@ -1,11 +1,11 @@
 //! Sharding key lookup metrics: cache effectiveness, cache size and
 //! the cost of misses, per cluster and global.
 
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 use crate::backend::databases::databases;
 
-use super::{Measurement, Metric, OpenMetric};
+use super::{Label, Measurement, Metric, MetricType, OpenMetric};
 
 pub(crate) struct LookupMetrics;
 
@@ -14,13 +14,13 @@ pub(crate) struct LookupMetrics;
 struct Series {
     name: &'static str,
     help: &'static str,
-    metric_type: &'static str,
+    metric_type: MetricType,
     measurements: Vec<Measurement>,
     global: u64,
 }
 
 impl Series {
-    fn new(name: &'static str, help: &'static str, metric_type: &'static str) -> Self {
+    fn new(name: &'static str, help: &'static str, metric_type: MetricType) -> Self {
         Self {
             name,
             help,
@@ -30,7 +30,7 @@ impl Series {
         }
     }
 
-    fn record(&mut self, labels: &[(String, String)], value: u64) {
+    fn record(&mut self, labels: &[Label], value: u64) {
         self.measurements.push(Measurement {
             labels: labels.to_vec(),
             measurement: value.into(),
@@ -44,10 +44,10 @@ impl Series {
             measurement: self.global.into(),
         });
         Metric::new(LookupMetric {
-            name: self.name.into(),
+            name: self.name,
             measurements: self.measurements,
-            help: self.help.into(),
-            metric_type: self.metric_type.into(),
+            help: self.help,
+            metric_type: self.metric_type,
         })
     }
 }
@@ -57,13 +57,13 @@ impl Series {
 struct TimeSeries {
     name: &'static str,
     help: &'static str,
-    metric_type: &'static str,
+    metric_type: MetricType,
     measurements: Vec<Measurement>,
     global: u64,
 }
 
 impl TimeSeries {
-    fn new(name: &'static str, help: &'static str, metric_type: &'static str) -> Self {
+    fn new(name: &'static str, help: &'static str, metric_type: MetricType) -> Self {
         Self {
             name,
             help,
@@ -73,7 +73,7 @@ impl TimeSeries {
         }
     }
 
-    fn record(&mut self, labels: &[(String, String)], micros: u64) {
+    fn record(&mut self, labels: &[Label], micros: u64) {
         self.measurements.push(Measurement {
             labels: labels.to_vec(),
             measurement: (micros as f64 / 1_000.0).into(),
@@ -87,10 +87,10 @@ impl TimeSeries {
             measurement: (self.global as f64 / 1_000.0).into(),
         });
         Metric::new(LookupMetric {
-            name: self.name.into(),
+            name: self.name,
             measurements: self.measurements,
-            help: self.help.into(),
-            metric_type: self.metric_type.into(),
+            help: self.help,
+            metric_type: self.metric_type,
         })
     }
 }
@@ -100,47 +100,47 @@ impl LookupMetrics {
         let mut hits = Series::new(
             "sharding_lookup_cache_hits",
             "Sharding key values translated from the lookup cache.",
-            "counter",
+            MetricType::Counter,
         );
         let mut misses = Series::new(
             "sharding_lookup_cache_misses",
             "Sharding key values that missed the lookup cache.",
-            "counter",
+            MetricType::Counter,
         );
         let mut evictions = Series::new(
             "sharding_lookup_cache_evictions",
             "Lookup cache entries evicted to stay within the memory bound.",
-            "counter",
+            MetricType::Counter,
         );
         let mut queries = Series::new(
             "sharding_lookup_queries",
             "Lookup queries run to resolve cache misses.",
-            "counter",
+            MetricType::Counter,
         );
         let mut query_time = TimeSeries::new(
             "sharding_lookup_query_time",
             "Total time spent running lookup queries, in milliseconds. \
              Divided by sharding_lookup_queries, the average lookup latency.",
-            "counter",
+            MetricType::Counter,
         );
         let mut bytes = Series::new(
             "sharding_lookup_cache_bytes",
             "Approximate memory used by cached translations.",
-            "gauge",
+            MetricType::Gauge,
         );
         let mut entries = Series::new(
             "sharding_lookup_cache_entries",
             "Number of cached translations.",
-            "gauge",
+            MetricType::Gauge,
         );
 
         for (user, cluster) in databases().all() {
             let labels = vec![
-                ("user".into(), user.user.clone()),
-                ("database".into(), user.database.clone()),
+                Label::new("user", user.user.clone()),
+                Label::new("database", user.database.clone()),
             ];
 
-            let lookup = cluster.stats().lock().lookup.clone();
+            let lookup = Arc::clone(&cluster.stats().lock().lookup);
             hits.record(&labels, lookup.hits.load(Ordering::Relaxed));
             misses.record(&labels, lookup.misses.load(Ordering::Relaxed));
             evictions.record(&labels, lookup.evictions.load(Ordering::Relaxed));
@@ -166,27 +166,27 @@ impl LookupMetrics {
 }
 
 struct LookupMetric {
-    name: String,
+    name: &'static str,
     measurements: Vec<Measurement>,
-    help: String,
-    metric_type: String,
+    help: &'static str,
+    metric_type: MetricType,
 }
 
 impl OpenMetric for LookupMetric {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &'static str {
+        self.name
     }
 
-    fn measurements(&self) -> Vec<Measurement> {
-        self.measurements.clone()
+    fn measurements(&self) -> &[Measurement] {
+        &self.measurements
     }
 
-    fn help(&self) -> Option<String> {
-        Some(self.help.clone())
+    fn help(&self) -> Option<&'static str> {
+        Some(self.help)
     }
 
-    fn metric_type(&self) -> String {
-        self.metric_type.clone()
+    fn metric_type(&self) -> MetricType {
+        self.metric_type
     }
 }
 

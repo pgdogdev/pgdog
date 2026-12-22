@@ -35,7 +35,7 @@ impl QueryParser {
             Node::CreateStmt(stmt) => {
                 schema_changed = true;
                 table_change = TableChange::Created;
-                shard = Self::shard_ddl_table(stmt.relation(), schema)?.unwrap_or(Shard::All);
+                shard = Self::shard_ddl_table(stmt.relation(), schema).unwrap_or(Shard::All);
                 if let Some(rv) = stmt.relation()
                     && rv.relpersistence == b't' as c_char
                 {
@@ -50,7 +50,7 @@ impl QueryParser {
             }
 
             Node::CreateSeqStmt(stmt) => {
-                shard = Self::shard_ddl_table(stmt.sequence(), schema)?.unwrap_or(Shard::All);
+                shard = Self::shard_ddl_table(stmt.sequence(), schema).unwrap_or(Shard::All);
                 if let Some(rv) = stmt.sequence()
                     && rv.relpersistence == b't' as c_char
                 {
@@ -109,19 +109,19 @@ impl QueryParser {
             }
 
             Node::IndexStmt(stmt) => {
-                shard = Self::shard_ddl_table(stmt.relation(), schema)?.unwrap_or(Shard::All);
+                shard = Self::shard_ddl_table(stmt.relation(), schema).unwrap_or(Shard::All);
             }
 
             Node::ViewStmt(stmt) => {
                 schema_changed = true;
-                shard = Self::shard_ddl_table(stmt.view(), schema)?.unwrap_or(Shard::All);
+                shard = Self::shard_ddl_table(stmt.view(), schema).unwrap_or(Shard::All);
             }
 
             Node::CreateTableAsStmt(stmt) => {
                 schema_changed = true;
                 table_change = TableChange::Created;
                 if let Some(into) = stmt.into() {
-                    shard = Self::shard_ddl_table(into.rel(), schema)?.unwrap_or(Shard::All);
+                    shard = Self::shard_ddl_table(into.rel(), schema).unwrap_or(Shard::All);
                 }
             }
 
@@ -150,21 +150,21 @@ impl QueryParser {
             }
 
             Node::AlterOwnerStmt(stmt) => {
-                shard = Self::shard_ddl_table(stmt.relation(), schema)?.unwrap_or(Shard::All);
+                shard = Self::shard_ddl_table(stmt.relation(), schema).unwrap_or(Shard::All);
             }
 
             Node::RenameStmt(stmt) => {
                 schema_changed = true;
-                shard = Self::shard_ddl_table(stmt.relation(), schema)?.unwrap_or(Shard::All);
+                shard = Self::shard_ddl_table(stmt.relation(), schema).unwrap_or(Shard::All);
             }
 
             Node::AlterTableStmt(stmt) => {
                 schema_changed = true;
-                shard = Self::shard_ddl_table(stmt.relation(), schema)?.unwrap_or(Shard::All);
+                shard = Self::shard_ddl_table(stmt.relation(), schema).unwrap_or(Shard::All);
             }
 
             Node::AlterSeqStmt(stmt) => {
-                shard = Self::shard_ddl_table(stmt.sequence(), schema)?.unwrap_or(Shard::All);
+                shard = Self::shard_ddl_table(stmt.sequence(), schema).unwrap_or(Shard::All);
             }
 
             Node::LockStmt(stmt) => {
@@ -185,12 +185,12 @@ impl QueryParser {
                     // FIXME: This almost certainly needs to be combining
                     // shards, not setting it to the target of the last
                     // relation mentioned
-                    shard = Self::shard_ddl_table(rel.relation(), schema)?.unwrap_or(Shard::All);
+                    shard = Self::shard_ddl_table(rel.relation(), schema).unwrap_or(Shard::All);
                 }
             }
 
             Node::VacuumRelation(stmt) => {
-                shard = Self::shard_ddl_table(stmt.relation(), schema)?.unwrap_or(Shard::All);
+                shard = Self::shard_ddl_table(stmt.relation(), schema).unwrap_or(Shard::All);
             }
 
             // DO $$ BEGIN ... END
@@ -227,7 +227,7 @@ impl QueryParser {
                 for relation in stmt.relations() {
                     if let Node::RangeVar(relation) = relation {
                         shards.insert(
-                            Self::shard_ddl_table(Some(relation), schema)?.unwrap_or(Shard::All),
+                            Self::shard_ddl_table(Some(relation), schema).unwrap_or(Shard::All),
                         );
                     }
                 }
@@ -260,15 +260,15 @@ impl QueryParser {
     pub(super) fn shard_ddl_table(
         range_var: Option<&nodes::RangeVar>,
         schema: &ShardingSchema,
-    ) -> Result<Option<Shard>, Error> {
+    ) -> Option<Shard> {
         let table = range_var.map(Table::from);
         if let Some(table) = table
             && let Some(sharded_schema) = schema.schemas.get(table.schema())
         {
-            return Ok(Some(sharded_schema.shard().into()));
+            return Some(sharded_schema.shard().into());
         }
 
-        Ok(None)
+        None
     }
 }
 

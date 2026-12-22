@@ -41,7 +41,7 @@ pub(crate) async fn scan() -> Vec<ReshardingScan> {
     let mut results = vec![];
     let mut by_address: BTreeMap<String, (Address, Vec<String>)> = BTreeMap::new();
     for (cluster, address) in clusters.iter().zip(addresses) {
-        let database = cluster.identifier().database.clone();
+        let database = cluster.identifier().database.to_string();
         match address {
             Ok(address) => by_address
                 .entry(address.to_string())

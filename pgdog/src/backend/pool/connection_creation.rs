@@ -33,7 +33,7 @@ impl<'a> ConnectionArgs<'a> {
             delay: pool.config().connect_attempt_delay,
             options: pool.server_options(),
             reason,
-            oids: pool.inner().oids.clone(),
+            oids: Arc::clone(&pool.inner().oids),
             max_age: pool.config().max_age,
             max_age_jitter: pool.config().max_age_jitter,
             pool,
@@ -72,7 +72,7 @@ pub(super) async fn create(args: ConnectionArgs<'_>) -> Result<Server, Error> {
                 address,
                 options.clone(),
                 reason,
-                oids.clone(),
+                Arc::clone(&oids),
             )),
         )
         .await

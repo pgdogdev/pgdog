@@ -11,6 +11,27 @@ pub(crate) struct AggregateTarget {
     column: usize,
     function: AggregateFunction,
     distinct: bool,
+    /// Why the shards' results of this call can't be merged the way
+    /// Postgres computes it, if they can't.
+    unsupported: Option<Unsupported>,
+}
+
+/// Why the shards' results of an aggregate call can't be merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unsupported {
+    Distinct,
+    OrderBy,
+    Delimiter,
+}
+
+impl fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Distinct => "DISTINCT is not yet supported",
+            Self::OrderBy => "ORDER BY inside the call is not yet supported",
+            Self::Delimiter => "the delimiter must be a constant or a parameter",
+        })
+    }
 }
 
 impl AggregateTarget {
@@ -24,6 +45,10 @@ impl AggregateTarget {
 
     pub(crate) fn is_distinct(&self) -> bool {
         self.distinct
+    }
+
+    pub(crate) fn unsupported(&self) -> Option<Unsupported> {
+        self.unsupported
     }
 }
 
@@ -42,6 +67,10 @@ pub(crate) enum AggregateFunction {
     BoolOr,
     BitAnd,
     BitOr,
+    BitXor,
+    ArrayAgg,
+    JsonbAgg,
+    StringAgg,
     Unrecognized(String),
 }
 
@@ -61,6 +90,10 @@ impl AggregateFunction {
             "bool_or" => Self::BoolOr,
             "bit_and" => Self::BitAnd,
             "bit_or" => Self::BitOr,
+            "bit_xor" => Self::BitXor,
+            "array_agg" => Self::ArrayAgg,
+            "jsonb_agg" => Self::JsonbAgg,
+            "string_agg" => Self::StringAgg,
             _ => return None,
         })
     }
@@ -82,6 +115,10 @@ impl fmt::Display for AggregateFunction {
             AggregateFunction::BoolOr => write!(f, "bool_or"),
             AggregateFunction::BitAnd => write!(f, "bit_and"),
             AggregateFunction::BitOr => write!(f, "bit_or"),
+            AggregateFunction::BitXor => write!(f, "bit_xor"),
+            AggregateFunction::ArrayAgg => write!(f, "array_agg"),
+            AggregateFunction::JsonbAgg => write!(f, "jsonb_agg"),
+            AggregateFunction::StringAgg => write!(f, "string_agg"),
             AggregateFunction::Unrecognized(s) => f.write_str(s),
         }
     }
@@ -105,6 +142,15 @@ fn index_of_column(stmt: &nodes::SelectStmt, qualified_column_name: &[&str]) -> 
             .collect::<Vec<_>>();
         columns_match(&selected_column, qualified_column_name)
     })
+}
+
+/// A constant or a parameter, maybe behind casts: the same in every row.
+fn is_constant(node: Node<'_>) -> bool {
+    match node {
+        Node::A_Const(_) | Node::ParamRef(_) => true,
+        Node::TypeCast(cast) => is_constant(cast.arg()),
+        _ => false,
+    }
 }
 
 /// Columns every table has without listing them in its definition.
@@ -333,6 +379,30 @@ fn columns_match(group_by_names: &[&str], select_names: &[&str]) -> bool {
 }
 
 impl AggregateFunction {
+    /// Why PgDog can't merge the shards' results of this call the way
+    /// Postgres computes it, if it can't.
+    ///
+    /// `array_agg`, `jsonb_agg` and `string_agg` join the shards' results,
+    /// like Postgres' combine functions for them do (`aggcombinefn` in
+    /// pg_aggregate.dat). That keeps no order across shards.
+    fn unsupported(&self, call: &nodes::FuncCall) -> Option<Unsupported> {
+        if !matches!(self, Self::ArrayAgg | Self::JsonbAgg | Self::StringAgg) {
+            return None;
+        }
+        if call.agg_distinct {
+            // Postgres sorts the values of a DISTINCT aggregate.
+            Some(Unsupported::Distinct)
+        } else if !call.agg_order().is_empty() {
+            Some(Unsupported::OrderBy)
+        } else if *self == Self::StringAgg && !call.args().iter().nth(1).is_some_and(is_constant) {
+            // Each value comes after its own row's delimiter, so the delimiter
+            // between two shards' results is only known when all are the same.
+            Some(Unsupported::Delimiter)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn from_name(name: &str, schema: &Schema) -> Option<Self> {
         Self::from_builtin_name(name).or_else(|| {
             schema
@@ -374,6 +444,7 @@ impl Aggregate {
 
                 Some(AggregateTarget {
                     column: idx,
+                    unsupported: function.unsupported(call),
                     function,
                     distinct: call.agg_distinct,
                 })
@@ -402,6 +473,7 @@ impl Aggregate {
                 function: AggregateFunction::Count,
                 column,
                 distinct: false,
+                unsupported: None,
             }],
             group_by: vec![],
         }
@@ -414,6 +486,7 @@ impl Aggregate {
                 function: AggregateFunction::Count,
                 column,
                 distinct: false,
+                unsupported: None,
             }],
             group_by: group_by.to_vec(),
         }
@@ -488,7 +561,7 @@ mod test {
     #[test]
     fn test_parse_bool_and_bit_aggregates() {
         let aggr = parse(
-            "SELECT BOOL_AND(open), EVERY(open), BOOL_OR(open), BIT_AND(flags), BIT_OR(flags) FROM menu",
+            "SELECT BOOL_AND(open), EVERY(open), BOOL_OR(open), BIT_AND(flags), BIT_OR(flags), BIT_XOR(flags) FROM menu",
         );
         let functions = aggr
             .targets()
@@ -503,7 +576,38 @@ mod test {
                 AggregateFunction::BoolOr,
                 AggregateFunction::BitAnd,
                 AggregateFunction::BitOr,
+                AggregateFunction::BitXor,
             ]
+        );
+    }
+
+    #[test]
+    fn concatenating_aggregates_reject_what_merging_cannot_keep() {
+        let aggr = parse(
+            "SELECT array_agg(a), jsonb_agg(a), string_agg(a, ', '), string_agg(a, $1::text), \
+             array_agg(DISTINCT a), jsonb_agg(a ORDER BY b), string_agg(a, sep), \
+             count(a ORDER BY b) FROM t",
+        );
+        let found = aggr
+            .targets()
+            .iter()
+            .map(|target| (target.function().to_string(), target.unsupported()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                ("array_agg", None),
+                ("jsonb_agg", None),
+                ("string_agg", None),
+                ("string_agg", None),
+                ("array_agg", Some(Unsupported::Distinct)),
+                ("jsonb_agg", Some(Unsupported::OrderBy)),
+                // A delimiter that can change from row to row.
+                ("string_agg", Some(Unsupported::Delimiter)),
+                // Order doesn't change a count.
+                ("count", None),
+            ]
+            .map(|(function, unsupported)| (function.to_owned(), unsupported))
         );
     }
 

@@ -3,12 +3,13 @@ use std::net::{SocketAddr, ToSocketAddrs};
 
 use pgdog_config::Role;
 use pgdog_config::users::PasswordKind;
+use pgdog_util::SharedStr;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{Password, password::PasswordSource};
 use crate::backend::Error;
-use crate::backend::auth::{azure_workload_identity, rds_iam, vault};
+use crate::backend::auth::{azure_workload_identity, gcp_iam, rds_iam, vault};
 use crate::backend::pool::dns_cache::DnsCache;
 use crate::backend::pool::token_cache::TokenCache;
 use crate::config::{Database, ServerAuth, ServerTls, User, config};
@@ -17,7 +18,7 @@ use crate::config::{Database, ServerAuth, ServerTls, User, config};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, Eq, Hash)]
 pub(crate) struct Address {
     /// Server host.
-    pub(crate) host: String,
+    pub(crate) host: SharedStr,
     /// Server port.
     pub(crate) port: u16,
     /// PostgreSQL database name.
@@ -62,7 +63,7 @@ impl Address {
         let server_auth = user.server_auth;
 
         Address {
-            host: database.host.clone(),
+            host: database.host.as_str().into(),
             port: database.port,
             database_name: if let Some(database_name) = database.database_name.clone() {
                 database_name
@@ -137,6 +138,13 @@ impl Address {
                 vec![Password::new(&token, PasswordSource::AzureIdentity)]
             }
 
+            ServerAuth::GcpIam => {
+                let token = TokenCache::global()
+                    .get_or_fetch(self, gcp_iam::token)
+                    .await?;
+                vec![Password::new(&token, PasswordSource::GcpIam)]
+            }
+
             ServerAuth::VaultDynamic => {
                 let credentials = TokenCache::global()
                     .credentials_or_fetch(self, vault::credentials)
@@ -179,7 +187,7 @@ impl Address {
 
         socket_addrs
             .next()
-            .ok_or_else(|| Error::DnsResolutionFailed(self.host.clone()))
+            .ok_or_else(|| Error::DnsResolutionFailed(self.host.to_string()))
     }
 
     /// A replacement for [`PartialEq`] which accounts for
@@ -253,7 +261,7 @@ impl TryFrom<Url> for Address {
 
     fn try_from(value: Url) -> Result<Self, Self::Error> {
         #[allow(clippy::unnecessary_lazy_evaluations)]
-        let host = value.host().ok_or_else(|| ())?.to_string();
+        let host = value.host().ok_or_else(|| ())?.to_string().into();
         let port = value.port().unwrap_or(5432);
         let user = value.username().to_string();
         #[allow(clippy::unnecessary_lazy_evaluations)]
@@ -406,6 +414,33 @@ mod test {
             "Azure Workload Identity addresses must not carry static passwords"
         );
         assert_eq!(address.server_auth, ServerAuth::AzureWorkloadIdentity);
+    }
+
+    #[test]
+    fn test_gcp_iam_does_not_use_static_password() {
+        let database = Database {
+            name: "pgdog".into(),
+            host: "127.0.0.1".into(),
+            port: 6432,
+            password: Some("db-level-pass".into()),
+            ..Default::default()
+        };
+
+        let user = User {
+            name: "pgdog".into(),
+            password: Some("user-pass".into()),
+            server_password: Some("server-pass".into()),
+            server_auth: ServerAuth::GcpIam,
+            database: "pgdog".into(),
+            ..Default::default()
+        };
+
+        let address = Address::new(&database, &user, 0);
+        assert!(
+            address.passwords.is_empty(),
+            "GCP IAM addresses must not carry static passwords"
+        );
+        assert_eq!(address.server_auth, ServerAuth::GcpIam);
     }
 
     // ── TryFrom<Url> ─────────────────────────────────────────────────────────
@@ -580,6 +615,32 @@ mod test {
         TokenCache::global().evict(&addr);
 
         assert_eq!(secret, "azure-token");
+    }
+
+    #[tokio::test]
+    async fn test_auth_secret_gcp_iam_serves_token_from_cache() {
+        let addr = Address {
+            host: "auth-secrets-gcp.internal".into(),
+            port: 15437,
+            user: "gcp_user".into(),
+            server_auth: ServerAuth::GcpIam,
+            ..Default::default()
+        };
+
+        let expiry = SystemTime::now() + Duration::from_secs(3600);
+        TokenCache::global().set(&addr, "gcp-token".into(), expiry);
+
+        let secret = addr
+            .auth_secrets()
+            .await
+            .unwrap()
+            .first()
+            .unwrap()
+            .to_string();
+
+        TokenCache::global().evict(&addr);
+
+        assert_eq!(secret, "gcp-token");
     }
 
     #[tokio::test]

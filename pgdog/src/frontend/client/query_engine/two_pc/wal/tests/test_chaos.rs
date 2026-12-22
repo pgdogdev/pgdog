@@ -48,7 +48,7 @@ pub(super) async fn recovery_cleans_up_aborted_clients(
 
     let mut handles = Vec::with_capacity(CLIENTS);
     for _ in 0..CLIENTS {
-        let client = client.clone();
+        let client = Arc::clone(&client);
         handles.push(tokio::spawn(async move {
             loop {
                 client.execute().await;

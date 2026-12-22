@@ -103,7 +103,7 @@ impl QueryEngine {
             &*context.params,
             context.transaction,
             context.sticky,
-        )?;
+        );
         let mut result = self.router.query(router_context).map(|_| ());
 
         // Resolve sharding key lookups that missed the cache and route
@@ -124,7 +124,7 @@ impl QueryEngine {
                             &*context.params,
                             context.transaction,
                             context.sticky,
-                        )?
+                        )
                         .with_resolved_lookups(resolved);
                         result = self.router.query(router_context).map(|_| ());
 

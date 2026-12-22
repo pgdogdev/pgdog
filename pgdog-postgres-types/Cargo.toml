@@ -16,5 +16,6 @@ uuid.workspace = true
 serde.workspace = true
 schemars.workspace = true
 pgdog-vector = { path = "../pgdog-vector" }
+pgdog-util = { path = "../pgdog-util" }
 rust_decimal = { version = "1.36", features = ["db-postgres"] }
 postgres-types = "0.2.13"

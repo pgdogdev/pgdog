@@ -4,6 +4,7 @@ use std::fmt::Debug;
 use std::time::Instant;
 
 use once_cell::sync::OnceCell;
+use pgdog_util::SharedStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tracing::warn;
@@ -45,7 +46,7 @@ pub(crate) struct Ast {
     /// only from the AST so Bind values cannot permanently change a cache entry.
     pub(crate) post_route_rewrite: OnceCell<Option<PostRouteRewrite>>,
     /// Original query.
-    pub(crate) query_without_comment: Arc<str>,
+    pub(crate) query_without_comment: SharedStr,
 }
 
 impl Ast {

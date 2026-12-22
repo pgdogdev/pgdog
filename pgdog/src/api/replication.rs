@@ -728,7 +728,7 @@ impl Task for ReplicationShardTask {
     fn definition(&self) -> impl Into<TaskDefinition> {
         ReplicationShardDefinition {
             slot: self.slot.name().to_owned(),
-            host: self.slot.addr().host.clone(),
+            host: self.slot.addr().host.to_string(),
             port: self.slot.addr().port,
             database_name: self.slot.addr().database_name.clone(),
             source_shard: self.source_shard,

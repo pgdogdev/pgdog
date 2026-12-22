@@ -155,7 +155,7 @@ impl CopySubscriber {
         let mut servers = vec![];
         for shard in self.cluster.shards() {
             let server = connect_primary(shard).await?;
-            servers.push(ParallelConnection::new(server)?);
+            servers.push(ParallelConnection::new(server));
         }
 
         self.connections = servers;
@@ -585,7 +585,7 @@ mod test {
         crate::logger();
 
         let server = test_server().await;
-        let mut conn = ParallelConnection::new(server).unwrap();
+        let mut conn = ParallelConnection::new(server);
 
         // RAISE WARNING emits a NoticeResponse ('N') before the statement's
         // CommandComplete. Without async-message skipping this was misread as
@@ -608,7 +608,7 @@ mod test {
         crate::logger();
 
         let server = test_server().await;
-        let mut conn = ParallelConnection::new(server).unwrap();
+        let mut conn = ParallelConnection::new(server);
 
         // A NoticeResponse precedes the ErrorResponse. The notice is skipped, the
         // error is surfaced, and drain_to_ready consumes the trailing ReadyForQuery

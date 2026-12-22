@@ -21,18 +21,19 @@ impl<'a> Rewrite<'a> {
     /// Rewrite a message if needed.
     pub(crate) fn rewrite(&mut self, message: &mut ProtocolMessage) -> Result<(), Error> {
         match message {
-            ProtocolMessage::Bind(bind) => Ok(self.bind(bind)?),
-            ProtocolMessage::Describe(describe) => Ok(self.describe(describe)?),
-            ProtocolMessage::Parse(parse) => Ok(self.parse(parse)?),
-            ProtocolMessage::Close(close) => Ok(self.close(close)?),
-            _ => Ok(()),
+            ProtocolMessage::Bind(bind) => self.bind(bind)?,
+            ProtocolMessage::Describe(describe) => self.describe(describe)?,
+            ProtocolMessage::Parse(parse) => self.parse(parse),
+            ProtocolMessage::Close(close) => self.close(close),
+            _ => (),
         }
+
+        Ok(())
     }
 
     /// Rewrite Parse message.
-    fn parse(&mut self, parse: &mut Parse) -> Result<(), Error> {
+    fn parse(&mut self, parse: &mut Parse) {
         self.statements.insert(parse);
-        Ok(())
     }
 
     /// Rerwrite Bind message.
@@ -66,11 +67,10 @@ impl<'a> Rewrite<'a> {
     ///
     /// Portals have their own name space, so a portal Close can carry the
     /// name of a prepared statement we still need.
-    fn close(&mut self, close: &Close) -> Result<(), Error> {
+    fn close(&mut self, close: &Close) {
         if close.is_statement() {
             self.statements.close(close.name());
         }
-        Ok(())
     }
 }
 
@@ -79,6 +79,7 @@ mod test {
     use crate::net::messages::*;
 
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn test_rewrite() {
@@ -133,7 +134,7 @@ mod test {
     #[test]
     fn test_rewrite_close_portal_keeps_statement() {
         let mut statements = PreparedStatements::default();
-        let global = statements.global.clone();
+        let global = Arc::clone(&statements.global);
 
         let mut parse = ProtocolMessage::from(Parse::named("foo", "SELECT $1"));
         statements.maybe_rewrite(&mut parse).unwrap();

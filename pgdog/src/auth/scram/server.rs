@@ -521,7 +521,7 @@ mod tests {
         // Tick while the handshake runs, recording the longest time
         // the runtime went without scheduling us.
         let max_gap = Arc::new(Mutex::new(Duration::ZERO));
-        let gap = max_gap.clone();
+        let gap = Arc::clone(&max_gap);
         let ticker = tokio::spawn(async move {
             let mut last = Instant::now();
             loop {

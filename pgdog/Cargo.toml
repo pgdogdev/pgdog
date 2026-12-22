@@ -12,10 +12,10 @@ publish = false
 
 [features]
 fips = ["tokio-rustls/fips"]
-bench = ["foldhash"]
+bench = []
 
 [dependencies]
-foldhash = { version = "0.2", default-features = false, optional = true  }
+foldhash = "0.2"
 bon.workspace = true
 pin-project = "1"
 tokio.workspace = true
@@ -54,7 +54,6 @@ memchr = "2"
 semver = "1"
 uuid.workspace = true
 url = "2"
-rmp-serde = "1"
 rust_decimal = { version = "1.36", features = ["db-postgres", "macros", "maths"] }
 chrono = "0.4"
 chrono-tz = "0.10.4"
@@ -79,6 +78,7 @@ azure_identity = "1.0.0"
 azure_core = "1.0.0"
 bit-vec = "0.8"
 smallvec = "1"
+hashbrown = { version = "0.16", default-features = false }
 reqwest.workspace = true
 hex = "0.4"
 x509-parser = "0.18"
@@ -86,6 +86,7 @@ pg_raw_parse.workspace = true
 itertools = "0.15.0"
 dyn-clone = "1.0.20"
 pg_internals = {  git = "https://github.com/pgdogdev/pg-internals", rev = "ce5c26f2501d787cdb84f610176a92880944dbcd" }
+google-cloud-auth = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -57,32 +57,27 @@ async fn test_roles_detected_survives_reload_and_new_targets_remain_unknown() {
     old.redetect_roles();
 
     let same = auto_pool(&["127.0.0.1", "localhost"]);
-    old.move_conns_to(&same).expect("transfer pools");
+    old.move_conns_to(&same);
     assert!(
         same.roles_detected(),
         "known roles survive a reordered reload"
     );
 
     let expanded = auto_pool(&["localhost", "127.0.0.1", "new-replica"]);
-    same.move_conns_to(&expanded)
-        .expect("transfer existing pools");
+    same.move_conns_to(&expanded);
     assert!(!expanded.roles_detected(), "new target needs detection");
     expanded.redetect_roles();
     assert!(!expanded.roles_detected());
 
     let reloaded = auto_pool(&["localhost", "127.0.0.1", "new-replica"]);
-    expanded
-        .move_conns_to(&reloaded)
-        .expect("transfer unknown target too");
+    expanded.move_conns_to(&reloaded);
     assert!(
         !reloaded.roles_detected(),
         "copying a provisional replica does not resolve it"
     );
 
     let reduced = auto_pool(&["localhost", "127.0.0.1"]);
-    reloaded
-        .move_conns_to(&reduced)
-        .expect("remove unknown target");
+    reloaded.move_conns_to(&reduced);
     assert!(reduced.roles_detected());
 
     set_lsn_stats(&reloaded.targets[2], true, 100);

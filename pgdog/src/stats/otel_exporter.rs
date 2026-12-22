@@ -110,7 +110,7 @@ pub(crate) async fn run() {
 mod test {
     use crate::config::{self, ConfigAndUsers};
     use crate::stats::Metric;
-    use crate::stats::open_metric::{Measurement, MeasurementType};
+    use crate::stats::open_metric::{Label, Measurement, MeasurementType, MetricType};
     use crate::stats::otel;
     use crate::stats::pools::PoolMetric;
 
@@ -121,14 +121,14 @@ mod test {
         config::set(ConfigAndUsers::default()).unwrap();
 
         let metric = Metric::new(PoolMetric {
-            name: "sv_idle".into(),
+            name: "sv_idle",
             measurements: vec![Measurement {
-                labels: vec![("user".into(), "test".into())],
+                labels: vec![Label::new("user", "test")],
                 measurement: MeasurementType::Integer(7),
             }],
-            help: "Idle servers".into(),
+            help: "Idle servers",
             unit: None,
-            metric_type: None,
+            metric_type: MetricType::Gauge,
         });
 
         let request = otel::build_request(&[&metric], &otel::now_nanos());

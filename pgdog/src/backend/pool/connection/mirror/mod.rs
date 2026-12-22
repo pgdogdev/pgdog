@@ -194,7 +194,7 @@ mod test {
                 exposure: 1.0,
                 ..Default::default()
             },
-            stats.clone(),
+            Arc::clone(&stats),
         );
 
         for _ in 0..25 {

@@ -40,7 +40,7 @@ impl QueryParser {
                 });
             }
             TRANS_STMT_BEGIN | TRANS_STMT_START => {
-                let transaction_type = Self::transaction_type(stmt.options()).unwrap_or_default();
+                let transaction_type = Self::transaction_type(stmt.options());
                 return Ok(Command::StartTransaction {
                     query: Box::new(context.query()?.clone()),
                     transaction_type,
@@ -66,9 +66,7 @@ impl QueryParser {
         ))
     }
 
-    fn transaction_type<'a>(
-        options: impl IntoIterator<Item = Node<'a>>,
-    ) -> Option<TransactionType> {
+    fn transaction_type<'a>(options: impl IntoIterator<Item = Node<'a>>) -> TransactionType {
         for option in options {
             if let Node::DefElem(def_elem) = option
                 && def_elem.defname() == Some("transaction_read_only")
@@ -76,11 +74,11 @@ impl QueryParser {
                 && let Some(val) = ac.val()
                 && let Some(1) = val.numeric_value::<i32>()
             {
-                return Some(TransactionType::ReadOnly);
+                return TransactionType::ReadOnly;
             }
         }
 
-        Some(TransactionType::ReadWrite)
+        TransactionType::ReadWrite
     }
 }
 
@@ -123,7 +121,7 @@ mod test {
             };
 
             let t = QueryParser::transaction_type(stmt.options());
-            assert_eq!(t, Some(TransactionType::ReadWrite));
+            assert_eq!(t, TransactionType::ReadWrite);
         }
 
         for q in read_only_queries {
@@ -133,7 +131,7 @@ mod test {
             };
 
             let t = QueryParser::transaction_type(stmt.options());
-            assert_eq!(t, Some(TransactionType::ReadOnly));
+            assert_eq!(t, TransactionType::ReadOnly);
         }
     }
 }

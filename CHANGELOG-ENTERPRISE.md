@@ -3,6 +3,21 @@
 This file contains the list of changes made to the Enterprise edition of PgDog. Since it's being developed in a private repository, this seemed like
 the most optimal way to share those changes.
 
+### v2026-12-17
+
+**OS version**: [v0.1.69](CHANGELOG.md#v0169)
+
+| Application   | Docker image                                            |
+| ------------- | ------------------------------------------------------- |
+| PgDog         | `ghcr.io/pgdogdev/pgdog-enterprise:v2026-12-17`         |
+| Control plane | `ghcr.io/pgdogdev/pgdog-enterprise/control:v2026-12-17` |
+
+#### Features
+
+- **Experimental** Support basic query auditing, logging all query executions to a local JSON file. Docs: https://docs.pgdog.dev/enterprise_edition/audits/
+- Add PgDog-side global sequence cache, speeding up global ID generation considerably
+- **Experimental** Support for AWS RDS Blue/Green failover (documentation to follow soon)
+
 ### v2026-12-10
 
 **OS version**: [v0.1.68](CHANGELOG.md#v0168)

@@ -11,6 +11,7 @@ use crate::{
 };
 
 use super::prelude::*;
+use std::sync::Arc;
 
 /// Run a query that returns command tag.
 async fn run_simple(client: &mut TestClient, query: &str) -> ReadyForQuery {
@@ -46,7 +47,7 @@ fn load_single_connection_test_pool() {
     config.config.general.default_pool_size = 1;
     config.config.general.min_pool_size = 0;
     set(config).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
 }
 
 fn startup_params(params: &[(&str, &str)]) -> Parameters {
@@ -71,7 +72,7 @@ async fn test_discard_clears_prepared_statement_cache() {
     expect_message!(client.read().await, ReadyForQuery);
 
     assert_eq!(client.client().prepared_statements.num_statements(), 1);
-    let global = client.client().prepared_statements.global.clone();
+    let global = Arc::clone(&client.client().prepared_statements.global);
     assert_eq!(global.read().statements().iter().next().unwrap().1.used, 1);
 
     client.send_simple(Query::new("DISCARD ALL")).await;
@@ -100,7 +101,7 @@ async fn test_non_all_discard_keeps_prepared_statement_cache() {
         expect_message!(client.read().await, ParseComplete);
         expect_message!(client.read().await, ReadyForQuery);
 
-        let global = client.client().prepared_statements.global.clone();
+        let global = Arc::clone(&client.client().prepared_statements.global);
         assert_eq!(client.client().prepared_statements.num_statements(), 1);
         assert_eq!(global.read().statements().iter().next().unwrap().1.used, 1);
 

@@ -284,3 +284,34 @@ fn test_set_routes_to_shard_from_search_path() {
         &ShardSource::SearchPath("shard_0".into())
     );
 }
+
+/// Test advisory locks with schema sharding
+/// When using schema sharding, clients pick the shard matching the tenant via search_path, SET or query comment annotations
+/// to route to advisory locks (make sure that hashing the internal IDs doesn't go into effect in this case)
+#[test]
+fn test_advisory_lock_goes_to_client_specified_shard() {
+    let lock_with_search_path = QueryParserTest::new()
+        .with_param("search_path", ParameterValue::String("shard_0".into()))
+        .execute(vec![Query::new("SELECT pg_advisory_xact_lock(505)").into()]);
+
+    let lock_with_set_sharding_key = QueryParserTest::new()
+        .with_param(
+            "pgdog.sharding_key",
+            ParameterValue::String("shard_0".into()),
+        )
+        .execute(vec![Query::new("SELECT pg_advisory_xact_lock(505)").into()]);
+
+    let lock_with_comment = QueryParserTest::new().execute(vec![
+        Query::new("/* pgdog_sharding_key: 'shard_0' */ SELECT pg_advisory_xact_lock(505)").into(),
+    ]);
+
+    let dts_lock_attempts = [
+        lock_with_search_path,
+        lock_with_set_sharding_key,
+        lock_with_comment,
+    ];
+
+    for dts_lock_attempt in dts_lock_attempts {
+        assert_eq!(dts_lock_attempt.route().shard(), &Shard::Direct(0));
+    }
+}

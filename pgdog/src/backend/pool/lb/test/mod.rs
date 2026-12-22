@@ -1496,7 +1496,7 @@ async fn test_move_conns_to_with_removed_replica_matches_by_address() {
 
     // Verify [1.1.1.1, 8.8.8.8] moved connections
     // (no actual connections here, but it passed the 'check')
-    assert_eq!(lb_old.move_conns_to(&lb_new).unwrap(), 2);
+    assert_eq!(lb_old.move_conns_to(&lb_new), 2);
 
     // The matching new target [8.8.8.8] should have inherited the role.
     let new_target_for_existing = lb_new
@@ -1531,7 +1531,7 @@ async fn test_move_conns_to_with_added_replica_matches_by_address() {
 
     // Verify [127.0.0.1] moved connections
     // (no actual connections here, but it passed the 'check')
-    assert_eq!(lb_old.move_conns_to(&lb_new).unwrap(), 1);
+    assert_eq!(lb_old.move_conns_to(&lb_new), 1);
 
     // The matching new target (same address) should have inherited the role.
     let new_target_for_existing = lb_new
@@ -1576,7 +1576,7 @@ async fn test_redetect_roles_marks_added_auto_target_replica_when_primary_unchan
         .configs(&[existing_replica_config, added_replica_config])
         .build();
 
-    lb_old.move_conns_to(&lb_new).unwrap();
+    lb_old.move_conns_to(&lb_new);
 
     let added_target = lb_new
         .targets
@@ -2600,7 +2600,7 @@ async fn ban_new_targets_until_health_check() {
         }),
     };
     let new = test_lb().configs(&[new_config]).build();
-    old.move_conns_to(&new).unwrap();
+    old.move_conns_to(&new);
 
     let banned_targets = new
         .targets
@@ -2647,7 +2647,7 @@ async fn existing_targets_not_banned_when_healthcheck_required_on_discovery() {
     let new = test_lb()
         .configs(&[existing[0].clone(), existing[1].clone(), discovered])
         .build();
-    old.move_conns_to(&new).unwrap();
+    old.move_conns_to(&new);
 
     let banned_target = new
         .targets
@@ -2680,7 +2680,7 @@ async fn test_reload_preserves_only_manual_bans() {
     old.targets[0].ban.ban(Error::ManualBan, Duration::MAX);
     old.targets[1].ban.ban(Error::ServerError, Duration::MAX);
 
-    old.move_conns_to(&new).expect("transfer pools on reload");
+    old.move_conns_to(&new);
 
     assert_eq!(new.targets[0].ban.error(), Some(Error::ManualBan));
     assert!(!new.targets[1].ban.banned());
@@ -2712,7 +2712,7 @@ async fn initial_healthcheck_banned_targets_stay_banned_on_reload() {
     let new = test_lb().configs(std::slice::from_ref(&new_config)).build();
     let new_new = test_lb().configs(&[new_config]).build();
 
-    old.move_conns_to(&new).unwrap();
+    old.move_conns_to(&new);
     assert_eq!(
         1,
         new.targets
@@ -2721,7 +2721,7 @@ async fn initial_healthcheck_banned_targets_stay_banned_on_reload() {
             .count(),
         "target was not banned moving to new lb"
     );
-    new.move_conns_to(&new_new).unwrap();
+    new.move_conns_to(&new_new);
 
     let banned_target = new_new
         .targets

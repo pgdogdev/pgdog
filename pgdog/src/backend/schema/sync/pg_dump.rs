@@ -127,7 +127,7 @@ fn build_pg_dump_command(
         .arg("--exclude-table")
         .arg(table_pattern("pgdog", RESHARDING_COPY_TABLE))
         .arg("-h")
-        .arg(&addr.host)
+        .arg(addr.host.as_str())
         .arg("-p")
         .arg(addr.port.to_string())
         .arg("-U")

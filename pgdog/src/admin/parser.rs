@@ -17,7 +17,6 @@ pub(crate) enum ParseResult {
     ShowBans(ShowBans),
     ShowConfig(ShowConfig),
     ShowServers(ShowServers),
-    ShowPeers(ShowPeers),
     ShowQueryCache(ShowQueryCache),
     ResetPrepared(ResetPrepared),
     ResetQueryCache(ResetQueryCache),
@@ -70,7 +69,6 @@ impl ParseResult {
             ShowBans(show_bans) => show_bans.execute().await,
             ShowConfig(show_config) => show_config.execute().await,
             ShowServers(show_servers) => show_servers.execute().await,
-            ShowPeers(show_peers) => show_peers.execute().await,
             ShowQueryCache(show_query_cache) => show_query_cache.execute().await,
             ResetPrepared(cmd) => cmd.execute().await,
             ResetQueryCache(reset_query_cache) => reset_query_cache.execute().await,
@@ -123,7 +121,6 @@ impl ParseResult {
             ShowBans(show_bans) => show_bans.name(),
             ShowConfig(show_config) => show_config.name(),
             ShowServers(show_servers) => show_servers.name(),
-            ShowPeers(show_peers) => show_peers.name(),
             ShowQueryCache(show_query_cache) => show_query_cache.name(),
             ResetPrepared(cmd) => cmd.name(),
             ResetQueryCache(reset_query_cache) => reset_query_cache.name(),
@@ -189,7 +186,6 @@ impl Parser {
                 "bans" => ParseResult::ShowBans(ShowBans::parse(sql)?),
                 "config" => ParseResult::ShowConfig(ShowConfig::parse(sql)?),
                 "servers" => ParseResult::ShowServers(ShowServers::parse(sql)?),
-                "peers" => ParseResult::ShowPeers(ShowPeers::parse(sql)?),
                 "query_cache" => ParseResult::ShowQueryCache(ShowQueryCache::parse(sql)?),
                 "stats" => ParseResult::ShowStats(ShowStats::parse(sql)?),
                 "transactions" => ParseResult::ShowTransactions(ShowTransactions::parse(sql)?),
@@ -327,7 +323,6 @@ mod tests {
         assert_parses!("SHOW BANS", ParseResult::ShowBans(_));
         assert_parses!("SHOW CONFIG", ParseResult::ShowConfig(_));
         assert_parses!("SHOW SERVERS", ParseResult::ShowServers(_));
-        assert_parses!("SHOW PEERS", ParseResult::ShowPeers(_));
         assert_parses!("SHOW QUERY_CACHE", ParseResult::ShowQueryCache(_));
         assert_parses!("SHOW STATS", ParseResult::ShowStats(_));
         assert_parses!("SHOW TRANSACTIONS", ParseResult::ShowTransactions(_));

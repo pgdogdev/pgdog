@@ -1,5 +1,6 @@
 use crate::{Data, Error, Format};
 use bytes::Bytes;
+use pgdog_util::SharedStr;
 
 pub trait FromDataType: Sized + PartialOrd + Ord + PartialEq {
     fn decode(bytes: &[u8], encoding: Format) -> Result<Self, Error>;
@@ -37,6 +38,18 @@ impl ToDataRowColumn for &String {
 }
 
 impl ToDataRowColumn for &str {
+    fn to_data_row_column(&self) -> Data {
+        Bytes::copy_from_slice(self.as_bytes()).into()
+    }
+}
+
+impl ToDataRowColumn for SharedStr {
+    fn to_data_row_column(&self) -> Data {
+        Bytes::copy_from_slice(self.as_bytes()).into()
+    }
+}
+
+impl ToDataRowColumn for &SharedStr {
     fn to_data_row_column(&self) -> Data {
         Bytes::copy_from_slice(self.as_bytes()).into()
     }

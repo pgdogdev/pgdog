@@ -197,7 +197,6 @@ impl<'a> SubqueryMulti<'a> {
                 let old_bind_param = self
                     .current_level_bind
                     .parameter(number as usize - 1)
-                    .unwrap()
                     .unwrap();
 
                 bind.push_param(old_bind_param.parameter().clone(), old_bind_param.format());

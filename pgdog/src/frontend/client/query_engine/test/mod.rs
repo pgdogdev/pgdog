@@ -78,5 +78,5 @@ pub(super) fn change_config(f: impl FnOnce(&mut General)) {
     let mut config = (*config()).clone();
     f(&mut config.config.general);
     set(config).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
 }

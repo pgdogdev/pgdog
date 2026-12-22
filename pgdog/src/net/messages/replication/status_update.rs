@@ -18,10 +18,8 @@ pub(crate) struct StatusUpdate {
 }
 
 impl StatusUpdate {
-    pub(crate) fn wrapped(self) -> Result<CopyData, Error> {
-        Ok(CopyData::new(
-            &ReplicationMeta::StatusUpdate(self).to_bytes(),
-        ))
+    pub(crate) fn wrapped(self) -> CopyData {
+        CopyData::new(&ReplicationMeta::StatusUpdate(self).to_bytes())
     }
 }
 
@@ -85,7 +83,7 @@ mod test {
         assert_eq!(su.last_written, 3);
         assert_eq!(su.system_clock, 4);
 
-        let cd = su.wrapped().unwrap();
+        let cd = su.wrapped();
         let su = cd.replication_meta().unwrap();
         match su {
             ReplicationMeta::StatusUpdate(su) => {

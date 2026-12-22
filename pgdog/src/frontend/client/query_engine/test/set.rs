@@ -651,7 +651,7 @@ async fn test_set_sharding_key_pins_transaction_to_one_shard() {
         .sharded_tables
         .retain(|t| t.name.as_deref() == Some("sharded"));
     set(cfg).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
 
     let mut test_client = TestClient::new(Parameters::default()).await;
     assert!(
@@ -1038,7 +1038,7 @@ async fn test_reset_does_not_leak_transaction_params_to_next_client() {
     config.config.general.default_pool_size = 1;
     config.config.general.min_pool_size = 0;
     set(config).expect("configure a single-connection pool");
-    reload_from_existing().expect("reload test pool");
+    reload_from_existing();
 
     let mut first = TestClient::new(Parameters::default()).await;
     for query in ["BEGIN", "SET statement_timeout = '12345ms'"] {

@@ -173,12 +173,12 @@ impl<'ast> SubqueryMulti<'ast> {
         subquery: &Subquery,
         entire_ast: Node<'ast>,
         insert_column_types: &[Option<(String, String)>],
-    ) -> Result<(Owned<SelectStmt>, Bind), Error> {
+    ) -> (Owned<SelectStmt>, Bind) {
         if let Subquery::JoinFrom(join_fetch) = subquery {
             let table = table_at_location(entire_ast, join_fetch.location)
                 .expect("The parser took `location` from this statement");
 
-            return Ok((
+            return (
                 owned(|mem| {
                     Self::new_select_from_table(
                         mem,
@@ -188,17 +188,17 @@ impl<'ast> SubqueryMulti<'ast> {
                     )
                 }),
                 self.current_level_bind.clone(),
-            ));
+            );
         }
 
         let subquery_ast: Node<'_> = self.parse_out_relevant_query_to_send(subquery, entire_ast);
 
         // We might have to reference earlier statements and perform a re-write. E.g., if we have CTE b referencing CTE a, then we need to include the re-written CTE (w/ unnest) here
-        Ok(self.rewrite_subquery_ast_with_earlier_subquery_responses(
+        self.rewrite_subquery_ast_with_earlier_subquery_responses(
             subquery,
             subquery_ast,
             insert_column_types,
-        ))
+        )
     }
 
     /// Returns the SELECT of `subquery` inside `entire_ast`. E.g.,

@@ -1,6 +1,7 @@
 use lru::LruCache;
 use once_cell::sync::Lazy;
 use pg_raw_parse::normalize::normalize;
+use pgdog_util::SharedStr;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -48,7 +49,7 @@ impl Stats {
 #[derive(Debug)]
 pub(super) struct Inner {
     /// Least-recently-used cache.
-    queries: LruCache<Arc<str>, Arc<Ast>, crate::util::LruHasher>,
+    queries: LruCache<SharedStr, Arc<Ast>, crate::util::LruHasher>,
     /// Cache global stats.
     pub(super) stats: Stats,
     /// Cache hits.
@@ -64,12 +65,12 @@ impl Inner {
     ///
     /// - when the cache is full, used statements at the back of the list move to the front with the mark
     ///   cleared, and when the first **unmarked** statement is found, it's evicted.
-    fn insert(&mut self, query: Arc<str>, ast: Arc<Ast>) {
+    fn insert(&mut self, query: SharedStr, ast: Arc<Ast>) {
         if self.queries.len() == self.queries.cap().get() {
             while let Some((oldest, entry)) = self.queries.peek_lru()
                 && entry.used.swap(false, Ordering::Relaxed)
             {
-                let oldest = Arc::clone(oldest);
+                let oldest = oldest.clone();
                 self.queries.promote(&oldest);
             }
         }
@@ -316,13 +317,13 @@ impl Cache {
     }
 
     /// Get a copy of all queries stored in the cache.
-    pub(crate) fn queries() -> HashMap<Arc<str>, Arc<Ast>> {
+    pub(crate) fn queries() -> HashMap<SharedStr, Arc<Ast>> {
         Self::get()
             .inner
             .read()
             .queries
             .iter()
-            .map(|i| (i.0.clone(), i.1.clone()))
+            .map(|i| (i.0.clone(), Arc::clone(i.1)))
             .collect()
     }
 

@@ -4,6 +4,42 @@ PgDog is released weekly, on Thursdays. Each release includes tagged Docker imag
 
 For the [Enterprise edition](https://docs.pgdog.dev/enterprise_edition/), see [CHANGELOG-ENTERPRISE.md](CHANGELOG-ENTERPRISE.md).
 
+### v0.1.69
+
+| Application | Docker image                     |
+| ----------- | -------------------------------- |
+| PgDog       | `ghcr.io/pgdogdev/pgdog:v0.1.69` |
+
+#### Bugs
+
+- Cross-shard subqueries are now correctly supported in the entire WHERE clause, incl. `OR` and multiple `AND`s @jkaczman
+- Correctly detect sharded tables in cross-shard `INSERT ... SELECT` subquery
+- `DISCARD ALL` now correctly removes temp tables on the client/server connection @murex971
+- `INSERT ... SELECT` subquery didn't cast parameters, causing it to break cross-shard executions where types were ambiguous @jkaczman
+- Subqueries with more than 10 bound parameters wouldn't correctly execute @jkaczman
+- `NULL` passed to `LIMIT` and `OFFSET` parameters would cause a crash @murex971
+
+#### Performance
+
+- Inject unique IDs into subqueries in one step instead of two @jkaczman
+- Cross-shard aggregates now free rows in-flight, reducing memory usage needed for the gather step considerably @murex971
+- Cross-shard aggregates with `LIMIT` and `OFFSET` now correctly apply those limits, improving performance of those queries by 10-20% @murex971
+- Push `LIMIT` predicate down in cross-shard aggregates, improving performance 3-4x on ClickBench @murex971
+- Don't sort groups in cross-shard aggregates on the shards; PgDog already sorts the entire result set at the gather step @murex971
+
+#### Features
+
+- **Experimental** Added support for cross-shard joins (INNER, LEFT, CROSS and NATURAL) @jkaczman
+- Cross-shard queries are now limited to 100MB of data returned / 30 seconds execution time (configurable) @jkaczman
+- Load balancer now supports configuring fallback behavior when database label is not found in the configuration @meskill
+- **Experimental** Crash recovery for most tasks performed during database resharding, making it resumable @meskill
+
+#### Code quality
+
+- Move to Rust 1.100
+- Refactor load balancer logic to clean it up @meskill
+- Updated dependencies @levkk
+
 ### v0.1.68
 
 | Application | Docker image                     |

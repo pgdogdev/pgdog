@@ -128,6 +128,7 @@ fn expires_at(server_auth: ServerAuth) -> SystemTime {
         ServerAuth::AzureWorkloadIdentity => {
             crate::backend::auth::azure_workload_identity::hardcoded_expires_at()
         }
+        ServerAuth::GcpIam => crate::backend::auth::gcp_iam::hardcoded_expires_at(),
         _ => SystemTime::now() + Duration::from_hours(24), // Not expected, but used in tests.
     }
 }
@@ -220,10 +221,10 @@ impl AuthTokenCache {
         let exists = guard.peek(key);
 
         if let Some(exists) = exists {
-            exists.clone()
+            Arc::clone(exists)
         } else {
             let value = Arc::new(Entry::new(expires_at));
-            guard.put(key.clone(), value.clone());
+            guard.put(key.clone(), Arc::clone(&value));
 
             value
         }
@@ -382,7 +383,7 @@ mod test {
             Arc::get_mut(entry)
                 .expect("cache should be the only entry owner")
                 .expires_at = SystemTime::now() - Duration::from_secs(1);
-            entry.clone()
+            Arc::clone(entry)
         };
         assert!(expired.expired());
 

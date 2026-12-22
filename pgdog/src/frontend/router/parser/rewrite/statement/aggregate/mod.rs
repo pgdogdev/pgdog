@@ -17,6 +17,8 @@ pub(crate) enum HelperKind {
     SumSquares,
     /// `ARRAY_AGG(DISTINCT column)`.
     DistinctValues,
+    /// `MIN(delimiter::text)` of a `STRING_AGG`.
+    Delimiter,
 }
 
 impl HelperKind {
@@ -27,6 +29,7 @@ impl HelperKind {
             Self::Sum => "sum",
             Self::SumSquares => "sumsq",
             Self::DistinctValues => "distinct",
+            Self::Delimiter => "delimiter",
         }
     }
 }

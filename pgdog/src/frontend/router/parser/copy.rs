@@ -3,7 +3,7 @@
 use pg_raw_parse::nodes;
 
 use pgdog_config::LookupResult;
-use std::sync::Arc;
+use pgdog_util::SharedStr;
 
 use crate::{
     backend::{Cluster, ShardingSchema, schema::StatsRelation},
@@ -241,7 +241,7 @@ impl CopyParser {
         schema: &ShardingSchema,
         table: &ShardedTable,
         key: &str,
-    ) -> Result<Arc<str>, Error> {
+    ) -> Result<SharedStr, Error> {
         if table.lookup_query.is_none() {
             return Err(Error::NoShardingColumn);
         }

@@ -2,7 +2,6 @@
 
 use once_cell::sync::OnceCell;
 use pgdog_config::{Config, LogFormat};
-use pgdog_plugin::libloading;
 use pgdog_plugin::libloading::Library;
 use pgdog_plugin::{Config as PdConfig, PdStr, PluginVtable};
 use semver::Version;
@@ -30,9 +29,9 @@ fn same_major_minor(a: &str, b: &str) -> bool {
 ///
 /// This should be run before Tokio is loaded since this is not thread-safe.
 ///
-pub(crate) fn load(config: &Config) -> Result<(), libloading::Error> {
+pub(crate) fn load(config: &Config) {
     if LIBS.get().is_some() {
-        return Ok(());
+        return;
     };
 
     let plugins = &config.plugins;
@@ -125,8 +124,6 @@ pub(crate) fn load(config: &Config) -> Result<(), libloading::Error> {
     }).collect();
 
     let _ = PLUGINS.set(plugin_libs);
-
-    Ok(())
 }
 
 /// Shutdown plugins.
@@ -144,7 +141,7 @@ pub(crate) fn plugins() -> Option<&'static HashMap<String, &'static PluginVtable
 }
 
 /// Load plugins from config.
-pub(crate) fn load_from_config() -> Result<(), libloading::Error> {
+pub(crate) fn load_from_config() {
     let config = crate::config::config();
 
     load(&config.config)

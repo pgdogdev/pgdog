@@ -20,7 +20,7 @@ fn load_single_connection_test_pool() {
     config.config.general.default_pool_size = 1;
     config.config.general.min_pool_size = 0;
     set(config).unwrap();
-    reload_from_existing().unwrap();
+    reload_from_existing();
 }
 
 #[tokio::test]

@@ -84,7 +84,7 @@ impl RegexParser {
             return false;
         }
 
-        let Ok(Some(query)) = request.query() else {
+        let Some(query) = request.query() else {
             return false;
         };
 

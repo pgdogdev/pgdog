@@ -1,3 +1,4 @@
+use pgdog_util::SharedStr;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -5,9 +6,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, PartialEq, Hash, Eq, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct User {
     /// User name.
-    pub user: String,
+    pub user: SharedStr,
     /// Database name.
-    pub database: String,
+    pub database: SharedStr,
 }
 
 impl std::fmt::Display for User {

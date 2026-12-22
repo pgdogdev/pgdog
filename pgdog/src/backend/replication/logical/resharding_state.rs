@@ -145,8 +145,8 @@ impl ReshardingState {
 
     pub(crate) fn databases(&self) -> Databases {
         Databases {
-            source: self.source.identifier().database.clone(),
-            destination: self.destination.identifier().database.clone(),
+            source: self.source.identifier().database.to_string(),
+            destination: self.destination.identifier().database.to_string(),
         }
     }
 
@@ -546,7 +546,7 @@ impl ReshardingState {
 
     pub(crate) async fn set_stage(&self, stage: Stage) -> Result<(), Error> {
         let (store, id) = match &self.inner.lock().run {
-            Some(run) if stage > run.record.stage => (run.store.clone(), run.record.id),
+            Some(run) if stage > run.record.stage => (Arc::clone(&run.store), run.record.id),
             _ => return Ok(()),
         };
         store.set_stage(id, stage).await?;
@@ -589,12 +589,13 @@ impl ReshardingState {
     }
 
     pub(crate) async fn finish_run(&self) -> Result<(), Error> {
-        let run = self
-            .inner
-            .lock()
-            .run
-            .as_ref()
-            .map(|run| (run.store.clone(), run.record.id, run.destination.clone()));
+        let run = self.inner.lock().run.as_ref().map(|run| {
+            (
+                Arc::clone(&run.store),
+                run.record.id,
+                run.destination.clone(),
+            )
+        });
         let Some((store, id, destination)) = run else {
             return Ok(());
         };

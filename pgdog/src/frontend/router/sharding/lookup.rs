@@ -27,6 +27,7 @@ use crate::net::bind::Parameter;
 use crate::net::messages::ErrorResponse;
 use crate::util::safe_timeout;
 use pgdog_config::LookupResult;
+use pgdog_util::SharedStr;
 
 /// How much memory the cache is allowed to use, approximately,
 /// unless configured with `sharding_lookup_cache_size`.
@@ -188,21 +189,21 @@ pub(crate) enum ShardOrLookup {
 /// retaining anything.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ResolvedLookups {
-    map: HashMap<CacheKey, Arc<str>>,
+    map: HashMap<CacheKey, SharedStr>,
 }
 
 impl ResolvedLookups {
     /// Get the translation resolved for a sharding key value.
-    pub(crate) fn get(&self, table: &LookupTable, value: &str) -> Option<Arc<str>> {
+    pub(crate) fn get(&self, table: &LookupTable, value: &str) -> Option<SharedStr> {
         self.get_view(&(table, value))
     }
 
     /// Like [`Self::get`], keyed straight off the sharded table.
-    pub(crate) fn get_for_table(&self, table: &ShardedTable, value: &str) -> Option<Arc<str>> {
+    pub(crate) fn get_for_table(&self, table: &ShardedTable, value: &str) -> Option<SharedStr> {
         self.get_view(&(table, value))
     }
 
-    fn get_view(&self, key: &dyn KeyView) -> Option<Arc<str>> {
+    fn get_view(&self, key: &dyn KeyView) -> Option<SharedStr> {
         // The first routing pass always runs with an empty map: only
         // its misses fill it for the second pass.
         if self.map.is_empty() {
@@ -211,7 +212,7 @@ impl ResolvedLookups {
         self.map.get(key).cloned()
     }
 
-    pub(crate) fn insert(&mut self, table: LookupTable, value: String, translated: Arc<str>) {
+    pub(crate) fn insert(&mut self, table: LookupTable, value: String, translated: SharedStr) {
         self.map.insert(CacheKey { table, value }, translated);
     }
 }
@@ -347,7 +348,7 @@ impl LookupStats {
 #[derive(Debug, Clone)]
 pub(crate) struct LookupCache {
     // (Sharded table, sharding key value) => translated value.
-    cache: Cache<CacheKey, Arc<str>>,
+    cache: Cache<CacheKey, SharedStr>,
     stats: Arc<LookupStats>,
 }
 
@@ -362,10 +363,10 @@ impl LookupCache {
     /// The least recently used translations are evicted when full.
     pub(crate) fn new(max_bytes: u64) -> Self {
         let stats = Arc::new(LookupStats::default());
-        let evictions = stats.clone();
+        let evictions = Arc::clone(&stats);
         Self {
             cache: Cache::builder()
-                .weigher(|key: &CacheKey, translated: &Arc<str>| {
+                .weigher(|key: &CacheKey, translated: &SharedStr| {
                     let table = key.schema().map(str::len).unwrap_or(0)
                         + key.name().map(str::len).unwrap_or(0)
                         + key.column().len();
@@ -386,17 +387,17 @@ impl LookupCache {
 
     /// Get the cached translation for a sharding key value.
     /// `None` means the value hasn't been translated yet.
-    pub(crate) fn get(&self, table: &LookupTable, value: &str) -> Option<Arc<str>> {
+    pub(crate) fn get(&self, table: &LookupTable, value: &str) -> Option<SharedStr> {
         self.get_view(&(table, value))
     }
 
     /// Like [`Self::get`], keyed straight off the sharded table: the
     /// hit path allocates nothing.
-    pub(crate) fn get_for_table(&self, table: &ShardedTable, value: &str) -> Option<Arc<str>> {
+    pub(crate) fn get_for_table(&self, table: &ShardedTable, value: &str) -> Option<SharedStr> {
         self.get_view(&(table, value))
     }
 
-    fn get_view(&self, key: &dyn KeyView) -> Option<Arc<str>> {
+    fn get_view(&self, key: &dyn KeyView) -> Option<SharedStr> {
         let translated = self.cache.get(key);
         match translated {
             Some(_) => self.stats.hits.fetch_add(1, Ordering::Relaxed),
@@ -406,7 +407,7 @@ impl LookupCache {
     }
 
     /// Cache the result of a lookup query.
-    pub(crate) fn insert(&self, table: LookupTable, value: String, translated: Arc<str>) {
+    pub(crate) fn insert(&self, table: LookupTable, value: String, translated: SharedStr) {
         self.cache.insert(CacheKey { table, value }, translated);
     }
 
@@ -479,7 +480,7 @@ pub(crate) async fn resolve_one(
     cluster: &Cluster,
     cache: &LookupCache,
     lookup: &PendingLookup,
-) -> Result<Arc<str>, Box<ErrorResponse>> {
+) -> Result<SharedStr, Box<ErrorResponse>> {
     // Another statement could have resolved it in the meantime.
     if let Some(translated) = cache.get(&lookup.table, &lookup.value) {
         return Ok(translated);
@@ -495,7 +496,7 @@ pub(crate) async fn resolve_for_table(
     cache: &LookupCache,
     table: &ShardedTable,
     value: &str,
-) -> Result<Arc<str>, Box<ErrorResponse>> {
+) -> Result<SharedStr, Box<ErrorResponse>> {
     let query = table
         .lookup_query
         .as_deref()
@@ -515,7 +516,7 @@ async fn run_lookup(
     table: &LookupTable,
     query: &str,
     value: &str,
-) -> Result<Arc<str>, Box<ErrorResponse>> {
+) -> Result<SharedStr, Box<ErrorResponse>> {
     let params = [Parameter::new(value.as_bytes())];
     let start = Instant::now();
     let rows = safe_timeout(
@@ -536,7 +537,7 @@ async fn run_lookup(
 
     match rows.into_iter().next() {
         Some(row) => {
-            let translated: Arc<str> = Arc::from(row.as_str());
+            let translated: SharedStr = row.as_str().into();
             cache.insert(table.clone(), value.to_owned(), translated.clone());
             Ok(translated)
         }
@@ -572,10 +573,10 @@ mod test {
         let cache = LookupCache::default();
         let resolved = {
             let mut resolved = ResolvedLookups::default();
-            resolved.insert(table(), "k1".into(), Arc::from("v1"));
+            resolved.insert(table(), "k1".into(), "v1".into());
             resolved
         };
-        cache.insert(table(), "k1".into(), Arc::from("v1"));
+        cache.insert(table(), "k1".into(), "v1".into());
 
         let sharded = ShardedTable {
             schema: table().schema,
@@ -605,7 +606,7 @@ mod test {
             name: None,
             column: "c".into(),
         };
-        cache.insert(bare.clone(), "k2".into(), Arc::from("v2"));
+        cache.insert(bare.clone(), "k2".into(), "v2".into());
         let bare_sharded = ShardedTable {
             column: "c".into(),
             ..Default::default()
@@ -684,12 +685,7 @@ mod stats_test {
     fn test_cluster_metrics_share_lookup_stats() {
         let cluster = Cluster::new_test(&crate::config::config());
         let stats = cluster.stats();
-        let cache_stats = cluster
-            .sharding_schema()
-            .tables
-            .lookup_cache()
-            .stats()
-            .clone();
+        let cache_stats = Arc::clone(cluster.sharding_schema().tables.lookup_cache().stats());
         assert!(Arc::ptr_eq(&stats.lock().lookup, &cache_stats));
     }
 }
