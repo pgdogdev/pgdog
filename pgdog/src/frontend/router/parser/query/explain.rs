@@ -84,7 +84,7 @@ mod tests {
 
         let ctx = RouterContext::new(&buffer, &cluster, &params, None, Sticky::new()).unwrap();
 
-        match QueryParser::default().parse(ctx).unwrap().clone() {
+        match QueryParser::default().parse(ctx).unwrap() {
             Command::Query(route) => route,
             _ => panic!("expected Query command"),
         }
@@ -118,7 +118,7 @@ mod tests {
 
         let ctx = RouterContext::new(&buffer, &cluster, &params, None, Sticky::new()).unwrap();
 
-        match QueryParser::default().parse(ctx).unwrap().clone() {
+        match QueryParser::default().parse(ctx).unwrap() {
             Command::Query(route) => route,
             _ => panic!("expected Query command"),
         }

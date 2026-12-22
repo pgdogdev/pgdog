@@ -508,9 +508,7 @@ impl QueryParser {
             // Since this query isn't executable and we decided
             // to route it to any shard, we can early return here.
             return Ok(Command::Query(
-                query
-                    .clone()
-                    .with_shard(context.shards_calculator.shard().clone()),
+                query.clone().with_shard(context.shards_calculator.shard()),
             ));
         }
 
@@ -723,7 +721,7 @@ impl QueryParser {
         context.pending_lookups.extend(pending_lookups);
 
         context.shards_calculator.push(if is_sharded {
-            ShardWithPriority::new_table(shard.clone())
+            ShardWithPriority::new_table(shard)
         } else {
             ShardWithPriority::new_table_omni(shard)
         });

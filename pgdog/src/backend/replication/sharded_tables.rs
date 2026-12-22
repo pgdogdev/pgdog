@@ -280,6 +280,10 @@ mod test {
     use pgdog_config::SystemCatalogsBehavior;
 
     #[test]
+    #[expect(
+        clippy::redundant_clone,
+        reason = "tests that clones share the lookup cache"
+    )]
     fn test_lookup_cache_is_per_instance() {
         let build = || ShardedTables::new(vec![], vec![], false, SystemCatalogsBehavior::default());
 

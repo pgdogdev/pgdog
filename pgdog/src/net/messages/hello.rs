@@ -360,9 +360,9 @@ mod test {
             unrecognized_options: vec![],
         };
 
-        let bytes = startup.to_bytes();
+        let mut bytes = startup.to_bytes();
 
-        assert_eq!(bytes.clone().get_i32(), 41);
+        assert_eq!(bytes.get_i32(), 41);
     }
 
     #[tokio::test]

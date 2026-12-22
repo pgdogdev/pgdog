@@ -4,6 +4,7 @@
 #![allow(clippy::enum_variant_names)]
 #![warn(clippy::large_futures)]
 #![warn(clippy::clone_on_ref_ptr)]
+#![warn(clippy::redundant_clone)]
 
 //! pgDog, modern PostgreSQL proxy, pooler and query router.
 

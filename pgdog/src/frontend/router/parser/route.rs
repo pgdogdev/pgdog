@@ -771,7 +771,7 @@ mod test {
         );
         assert!(
             ShardWithPriority::new_comment(shard.clone())
-                < ShardWithPriority::new_override_dry_run(shard.clone())
+                < ShardWithPriority::new_override_dry_run(shard)
         );
     }
 

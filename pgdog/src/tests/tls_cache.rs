@@ -17,8 +17,8 @@ async fn tls_acceptor_reuse_is_fast() {
     let key = base.join("key.pem");
 
     let mut cfg = crate::config::ConfigAndUsers::default();
-    cfg.config.general.tls_certificate = Some(cert.clone());
-    cfg.config.general.tls_private_key = Some(key.clone());
+    cfg.config.general.tls_certificate = Some(cert);
+    cfg.config.general.tls_private_key = Some(key);
     crate::config::set(cfg).unwrap();
 
     let build_start = Instant::now();

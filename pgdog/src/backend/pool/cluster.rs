@@ -385,7 +385,7 @@ impl Cluster {
         let failover_signal = ClusterFailoverSignalWatcher::new(&shard_pools);
 
         Self {
-            identifier: Arc::clone(&identifier),
+            identifier,
             shards: shard_pools,
             passwords,
             pooler_mode,
@@ -992,7 +992,7 @@ mod test {
                         address: Address::new_test(),
                         config: Config::default(),
                     }),
-                    identifier: Arc::clone(&identifier),
+                    identifier,
                     ..Default::default()
                 })],
                 prepared_statements: config.config.general.prepared_statements,

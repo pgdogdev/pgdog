@@ -9,6 +9,10 @@ fn auto_pool(hosts: &[&str]) -> LoadBalancer {
 }
 
 #[test]
+#[expect(
+    clippy::redundant_clone,
+    reason = "tests that clones share detection state"
+)]
 fn test_roles_detected_waits_for_all_replicas() {
     let lb = auto_pool(&["localhost", "127.0.0.1"]);
     assert!(lb.has_replicas(), "reads can start before role detection");

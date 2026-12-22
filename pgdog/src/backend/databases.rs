@@ -254,7 +254,7 @@ impl Databases {
         if let Some(cluster) = self.databases.get(&user) {
             Ok(cluster.clone())
         } else {
-            Err(Error::NoDatabase(user.clone()))
+            Err(Error::NoDatabase(user))
         }
     }
 
@@ -301,7 +301,7 @@ impl Databases {
         if self.databases.contains_key(&user) {
             Ok(self.mirrors.get(&user).map(|m| m.as_slice()))
         } else {
-            Err(Error::NoDatabase(user.clone()))
+            Err(Error::NoDatabase(user))
         }
     }
 

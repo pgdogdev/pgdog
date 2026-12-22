@@ -72,9 +72,9 @@ mod tests {
         };
 
         for meta in [
-            ReplicationMeta::HotStandbyFeedback(feedback.clone()),
-            ReplicationMeta::KeepAlive(keepalive.clone()),
-            ReplicationMeta::StatusUpdate(status.clone()),
+            ReplicationMeta::HotStandbyFeedback(feedback),
+            ReplicationMeta::KeepAlive(keepalive),
+            ReplicationMeta::StatusUpdate(status),
         ] {
             let bytes = meta.to_bytes();
             let decoded = ReplicationMeta::from_bytes(bytes).expect("decode replication meta");
