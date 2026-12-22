@@ -6,7 +6,7 @@ impl QueryParser {
     /// If the function arguments are a form we cannot handle, we warn and
     /// pass through
     pub(super) fn set_config(
-        &mut self,
+        &self,
         fcall: &nodes::FuncCall,
         context: &QueryParserContext,
     ) -> Command {

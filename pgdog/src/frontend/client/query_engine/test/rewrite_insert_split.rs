@@ -14,7 +14,7 @@ async fn run_test(messages: Vec<ProtocolMessage>) -> Vec<ClientRequest> {
 
     client.client_request = ClientRequest::from(messages);
 
-    let mut engine = QueryEngine::from_client(&client).unwrap();
+    let engine = QueryEngine::from_client(&client).unwrap();
     let (mut context, client_request) = QueryEngineContext::new(&mut client);
 
     engine

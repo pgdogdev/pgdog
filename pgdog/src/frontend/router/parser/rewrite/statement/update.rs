@@ -228,7 +228,7 @@ impl<'a> StatementRewrite<'a> {
     /// Create a plan for shardking key updates, if we suspect there is one
     /// in the query.
     pub(super) fn sharding_key_update(
-        &mut self,
+        &self,
         stmt: &nodes::UpdateStmt,
         plan: &mut RewritePlan,
     ) -> Result<(), Error> {

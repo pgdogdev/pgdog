@@ -19,7 +19,7 @@ impl QueryParser {
     pub(super) fn prepare(
         &self,
         stmt: &PrepareStmt,
-        context: &mut QueryParserContext<'_>,
+        context: &QueryParserContext<'_>,
     ) -> Result<Command, Error> {
         let query = stmt.query();
 
@@ -39,7 +39,7 @@ impl QueryParser {
     pub(super) fn execute(
         &mut self,
         stmt: &ExecuteStmt,
-        context: &mut QueryParserContext<'_>,
+        context: &QueryParserContext<'_>,
     ) -> Result<Command, Error> {
         // Extract parameters from `EXECUTE` statement.
         let params = ExecuteParams::new(stmt);

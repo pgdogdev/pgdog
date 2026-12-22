@@ -636,6 +636,10 @@ impl Task for ReplicationClusterTask {
 impl ReplicationClusterTask {
     /// Create [`ReplicationShardTask`] for every source shard in the cluster
     /// and track its status.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "we add tasks to `streams` here, but clippy doesn't count `streams.push()` as a mutation"
+    )]
     async fn create_replication_shard_tasks(
         ctx: &TaskContext<Self>,
         state: &ReshardingState,

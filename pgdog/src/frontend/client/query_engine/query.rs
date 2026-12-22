@@ -26,9 +26,7 @@ impl QueryEngine {
     pub(super) async fn execute(
         &mut self,
         context: &mut QueryEngineContext<'_>,
-        // FIXME(sage): `mut` only used to set the route on same shard insert split. Should be done
-        // earlier
-        client_request: &mut ClientRequest,
+        client_request: &ClientRequest,
         query_planner: Option<RewriteResult>,
     ) -> Result<(), Error> {
         // Check that we're not in a transaction error state.
@@ -127,7 +125,7 @@ impl QueryEngine {
     async fn client_server_exchange(
         &mut self,
         context: &mut QueryEngineContext<'_>,
-        client_request: &mut ClientRequest,
+        client_request: &ClientRequest,
         rewrite_result: Option<RewriteResult>,
     ) -> Result<(), Error> {
         match rewrite_result {
@@ -607,7 +605,7 @@ impl QueryEngine {
 
     fn two_pc_check(
         &mut self,
-        context: &mut QueryEngineContext<'_>,
+        context: &QueryEngineContext<'_>,
         client_request: &ClientRequest,
     ) -> Result<(), Error> {
         let enabled = self

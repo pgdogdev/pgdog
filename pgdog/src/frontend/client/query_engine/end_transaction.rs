@@ -43,8 +43,7 @@ impl QueryEngine {
     pub(super) async fn end_connected(
         &mut self,
         context: &mut QueryEngineContext<'_>,
-        // FIXME(sage): Remove mut
-        client_request: &mut ClientRequest,
+        client_request: &ClientRequest,
         rollback: bool,
     ) -> Result<(), Error> {
         self.backend.transaction_complete(rollback);

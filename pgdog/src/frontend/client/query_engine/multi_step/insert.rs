@@ -73,7 +73,7 @@ impl<'a> InsertMulti<'a> {
     pub(crate) async fn execute(
         &'a mut self,
         context: &mut QueryEngineContext<'_>,
-        client_request: &mut ClientRequest,
+        client_request: &ClientRequest,
     ) -> Result<bool, Error> {
         let cluster = self.engine.backend.cluster()?;
         // TODO(lev): This is a no-op since we route requests in [`QueryEngine::parse_and_rewrite`].

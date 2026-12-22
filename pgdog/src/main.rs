@@ -4,6 +4,7 @@
 #![allow(clippy::enum_variant_names)]
 #![warn(clippy::large_futures)]
 #![warn(clippy::clone_on_ref_ptr)]
+#![warn(clippy::needless_pass_by_ref_mut)]
 
 //! pgDog, modern PostgreSQL proxy, pooler and query router.
 
@@ -224,7 +225,7 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
                     }
                 }
 
-                let mut listener = Listener::new(format!("{}:{}", general.host, general.port));
+                let listener = Listener::new(format!("{}:{}", general.host, general.port));
                 listener.listen().await?;
             }
 

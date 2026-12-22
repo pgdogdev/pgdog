@@ -7,7 +7,7 @@ use crate::parameters::KnownParameter;
 impl QueryEngine {
     /// Rewrite extended protocol messages.
     pub(super) fn rewrite_extended(
-        &mut self,
+        &self,
         context: &mut QueryEngineContext<'_>,
         client_messages: &mut [ProtocolMessage],
     ) -> Result<(), PreparedStatementError> {

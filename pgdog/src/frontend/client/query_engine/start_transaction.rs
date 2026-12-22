@@ -8,8 +8,7 @@ impl QueryEngine {
     pub(super) async fn start_transaction(
         &mut self,
         context: &mut QueryEngineContext<'_>,
-        // FIXME(sage): Remove mut
-        client_request: &mut ClientRequest,
+        client_request: &ClientRequest,
         begin: BufferedQuery,
         transaction_type: TransactionType,
     ) -> Result<(), Error> {

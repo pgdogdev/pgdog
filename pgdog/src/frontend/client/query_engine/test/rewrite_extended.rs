@@ -11,7 +11,7 @@ async fn run_test(messages: Vec<ProtocolMessage>) -> Vec<ProtocolMessage> {
     for mut client in [test_client(), test_sharded_client()] {
         client.client_request = messages.clone().into();
 
-        let mut engine = QueryEngine::from_client(&client).unwrap();
+        let engine = QueryEngine::from_client(&client).unwrap();
         let (mut context, client_request) = QueryEngineContext::new(&mut client);
 
         engine

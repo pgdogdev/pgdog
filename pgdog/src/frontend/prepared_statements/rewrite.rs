@@ -36,7 +36,7 @@ impl<'a> Rewrite<'a> {
     }
 
     /// Rerwrite Bind message.
-    fn bind(&mut self, bind: &mut Bind) -> Result<(), Error> {
+    fn bind(&self, bind: &mut Bind) -> Result<(), Error> {
         let name = self.statements.name(bind.statement());
         if let Some(name) = name {
             bind.rename(name);
@@ -48,7 +48,7 @@ impl<'a> Rewrite<'a> {
     }
 
     /// Rewrite Describe message.
-    fn describe(&mut self, describe: &mut Describe) -> Result<(), Error> {
+    fn describe(&self, describe: &mut Describe) -> Result<(), Error> {
         if describe.is_portal() {
             Ok(())
         } else {

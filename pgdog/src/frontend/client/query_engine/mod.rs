@@ -353,7 +353,7 @@ impl QueryEngine {
         Ok(QueryEngineResult::Done(context.transaction()))
     }
 
-    fn update_stats(&mut self, context: &mut QueryEngineContext<'_>) {
+    fn update_stats(&mut self, context: &QueryEngineContext<'_>) {
         let state = if self.backend.has_more_messages() {
             State::Active
         } else {

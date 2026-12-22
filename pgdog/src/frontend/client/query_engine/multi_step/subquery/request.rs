@@ -147,7 +147,7 @@ impl<'a> SubqueryMulti<'a> {
             // enabled, then INSERTs will still fail with
             // INSERT SELECT FROM. Maybe we override INSERT split
             // if subqueries are enabled in that case
-            Box::pin(engine.execute(context, &mut client_request, rewrite_result))
+            Box::pin(engine.execute(context, &client_request, rewrite_result))
                 .await
                 .unwrap();
 
@@ -157,7 +157,7 @@ impl<'a> SubqueryMulti<'a> {
 
     async fn form_client_request(
         &self,
-        engine: &mut QueryEngine,
+        engine: &QueryEngine,
         statement: StatementToSend,
         context: &mut QueryEngineContext<'_>,
         is_subquery: bool,

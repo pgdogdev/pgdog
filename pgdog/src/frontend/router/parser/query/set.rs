@@ -10,7 +10,7 @@ impl QueryParser {
     /// All other SETs change the params on the client and are eventually sent to the server
     /// when the client is connected to the server.
     pub(super) fn set(
-        &mut self,
+        &self,
         stmt: &nodes::VariableSetStmt,
         context: &QueryParserContext,
     ) -> Result<Command, Error> {

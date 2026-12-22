@@ -156,7 +156,7 @@ impl StatementRewrite<'_> {
 
     /// Replace SetToDefault nodes at the specified column positions with generated IDs.
     fn replace_set_to_default_at_positions<'a, 'b>(
-        &mut self,
+        &self,
         insert: &mut nodes::InsertStmtMut<'a, 'b>,
         mem: make::MemoryToken<'a>,
         positions: &[(usize, &str)],
@@ -185,7 +185,7 @@ impl StatementRewrite<'_> {
 
     /// Inject a column with a generated ID as the value.
     fn inject_column_with_auto_id<'a>(
-        &mut self,
+        &self,
         insert: &mut nodes::InsertStmtMut<'a, '_>,
         mem: make::MemoryToken<'a>,
         column_name: &str,

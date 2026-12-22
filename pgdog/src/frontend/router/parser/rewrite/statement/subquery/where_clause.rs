@@ -18,7 +18,7 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     /// E.g., for SELECT * FROM users WHERE id > 0 AND status = 'VIP' AND id IN (SELECT user_id FROM orders), we return the subquery ref to orders
     /// We'll be able to process the second subquery when the statement goes through the parser again with that first subquery re-written
     /// with the rows that we fetched for it.
-    pub(crate) fn handle_subquery_in_where(&mut self) -> Result<Option<Subquery>, Error> {
+    pub(crate) fn handle_subquery_in_where(&self) -> Result<Option<Subquery>, Error> {
         for sub_link in sub_links_in_where(self.outer_stmt) {
             // Impossible to run subqueries by themselves that are dependent on outer query context
             // Therefore, we leave these subqueries in the statement as-is
@@ -40,7 +40,7 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     /// E.g., we return true for .. WHERE id = 1 AND id IN (SELECT user_id FROM orders WHERE state = 'CA') (as the orders from CA are present on all shards)
     /// We return false for .. IN (SELECT user_id FROM orders WHERE user_id = 1) (as both go to shard corresponding to the user id 1)
     fn has_rows_on_other_shards_than_outer_statement(
-        &mut self,
+        &self,
         sub_link: &SubLink,
     ) -> Result<bool, Error> {
         let subselect = sub_link.subselect();

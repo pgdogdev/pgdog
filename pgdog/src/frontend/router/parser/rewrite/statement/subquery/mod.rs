@@ -18,10 +18,10 @@ pub(crate) mod with_clause;
 impl<'a> StatementRewrite<'a> {
     /// Handle planning Subqueries to later be executed and re-written by the multi step code.
     pub(crate) fn plan_subquery<'mem>(
-        &mut self,
+        &self,
         outer_stmt: Node<'mem>,
     ) -> Result<Vec<Subquery>, Error> {
-        let mut subquery_rewrite = SubqueryRewrite::new(outer_stmt, self);
+        let subquery_rewrite = SubqueryRewrite::new(outer_stmt, self);
 
         subquery_rewrite.plan_subquery()
     }
@@ -52,7 +52,7 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
         }
     }
 
-    fn plan_subquery(&mut self) -> Result<Vec<Subquery>, Error> {
+    fn plan_subquery(&self) -> Result<Vec<Subquery>, Error> {
         // Determine if the statement has a CTE.
         // e.g., WITH c AS (..) SELECT .. WHERE <col> IN (SELECT .. FROM c)
         if let Some(list_of_subqueries) = self.handle_subquery_in_with_clause()
@@ -95,7 +95,7 @@ impl<'a, 'mem> SubqueryRewrite<'a, 'mem> {
     /// Returns the outer statement's Shard.
     /// If previously computed, immediately returns.
     /// If not previously computed, uses the `StatementParser` to compute, and then store it.
-    pub(crate) fn get_outer_statement_shard(&mut self) -> Option<&Shard> {
+    pub(crate) fn get_outer_statement_shard(&self) -> Option<&Shard> {
         self.outer_shard
             .get_or_init(|| {
                 // We skip the columns belonging to fetched rows (`StatementParser::aliases_of_fetched_rows`)

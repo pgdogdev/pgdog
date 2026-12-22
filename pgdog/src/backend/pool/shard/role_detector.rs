@@ -18,7 +18,7 @@ impl RoleDetector {
     }
 
     /// Detect role change in the shard.
-    pub(super) fn changed(&mut self) -> bool {
+    pub(super) fn changed(&self) -> bool {
         if self.enabled() {
             let changed = self.shard.redetect_roles();
             if changed {
@@ -107,7 +107,7 @@ mod test {
         let replicas = [create_test_pool_config("localhost", 5432, true)];
         let shard = create_test_shard(primary.as_ref(), &replicas);
 
-        let mut detector = RoleDetector::new(&shard);
+        let detector = RoleDetector::new(&shard);
 
         assert!(detector.enabled());
         assert!(!detector.changed());
@@ -122,7 +122,7 @@ mod test {
         set_lsn_stats(&shard, 0, true, 100);
         set_lsn_stats(&shard, 1, false, 200);
 
-        let mut detector = RoleDetector::new(&shard);
+        let detector = RoleDetector::new(&shard);
 
         assert!(detector.enabled());
         assert!(!detector.changed());
@@ -137,7 +137,7 @@ mod test {
         set_lsn_stats(&shard, 0, true, 100);
         set_lsn_stats(&shard, 1, false, 200);
 
-        let mut detector = RoleDetector::new(&shard);
+        let detector = RoleDetector::new(&shard);
 
         assert!(detector.enabled());
         assert!(!detector.changed());
@@ -157,7 +157,7 @@ mod test {
         set_lsn_stats(&shard, 0, true, 100);
         set_lsn_stats(&shard, 1, false, 200);
 
-        let mut detector = RoleDetector::new(&shard);
+        let detector = RoleDetector::new(&shard);
         assert!(detector.enabled());
         assert!(!detector.changed());
 
@@ -178,7 +178,7 @@ mod test {
         set_lsn_stats(&shard, 0, true, 100);
         set_lsn_stats(&shard, 1, false, 200);
 
-        let mut detector = RoleDetector::new(&shard);
+        let detector = RoleDetector::new(&shard);
 
         assert!(!detector.enabled());
         assert!(!detector.changed());
