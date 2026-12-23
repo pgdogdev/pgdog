@@ -11,7 +11,7 @@ use pgdog_stats::CommandKind;
 
 use super::options::Options;
 use super::prelude::*;
-use super::reshard::check_abort;
+use super::reshard::abort_if_requested;
 
 pub(crate) struct Replicate {
     pub(crate) from_database: String,
@@ -68,9 +68,9 @@ impl Command for Replicate {
             .maybe_replication_slot(self.replication_slot.clone())
             .mode(self.mode)
             .build()?;
-        check_abort!(self, state, CommandKind::Replicate);
+        abort_if_requested!(self, state, CommandKind::Replicate);
         let resumed = state
-            .check_resume(CommandKind::Replicate, self.replication_slot.as_deref())
+            .validate_resumed_run(CommandKind::Replicate, self.replication_slot.as_deref())
             .await?;
         info!(
             r#"replicate "{}" to "{}", publication="{}""#,

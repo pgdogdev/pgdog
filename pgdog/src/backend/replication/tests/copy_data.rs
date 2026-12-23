@@ -13,8 +13,8 @@ use crate::backend::replication::publisher::Lsn;
 
 enum Ending {
     Abort,
-    Complete,
-    Finish,
+    DropSlots,
+    KeepSlots,
 }
 
 #[tokio::test]
@@ -23,13 +23,13 @@ async fn abort_cleans_up_the_copy() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn complete_run_cleans_up_the_copy() -> Result<(), Box<dyn std::error::Error>> {
-    copy_cleaned_up_by(Ending::Complete, "copy_clean_up_complete").await
+async fn close_run_dropping_slots_cleans_up_the_copy() -> Result<(), Box<dyn std::error::Error>> {
+    copy_cleaned_up_by(Ending::DropSlots, "copy_clean_up_drop_slots").await
 }
 
 #[tokio::test]
-async fn finish_run_cleans_up_the_copy() -> Result<(), Box<dyn std::error::Error>> {
-    copy_cleaned_up_by(Ending::Finish, "copy_clean_up_finish").await
+async fn close_run_keeping_slots_cleans_up_the_copy() -> Result<(), Box<dyn std::error::Error>> {
+    copy_cleaned_up_by(Ending::KeepSlots, "copy_clean_up_keep_slots").await
 }
 
 async fn copy_cleaned_up_by(
@@ -86,7 +86,7 @@ async fn copy_cleaned_up_by(
 
         match ending {
             Ending::Abort => {
-                state.cancel_run().await?;
+                state.stop_run().await?;
                 assert_eq!(
                     copy_left(&mut dest_server, run).await?,
                     before,
@@ -94,8 +94,11 @@ async fn copy_cleaned_up_by(
                 );
                 state.abort_run(CommandKind::Reshard, None).await?;
             }
-            Ending::Complete => state.complete_run().await?,
-            Ending::Finish => state.finish_run().await?,
+            Ending::DropSlots => state.close_run().await?,
+            Ending::KeepSlots => {
+                state.forget_slots();
+                state.close_run().await?
+            }
         }
 
         let after = copy_left(&mut dest_server, run).await?;
@@ -190,15 +193,15 @@ async fn resume_finishes_prepared_copy_transactions() -> Result<(), Box<dyn std:
                 marker.prepared_name(0)
             ))
             .await?;
-        paused.cancel_run().await?;
+        paused.stop_run().await?;
         let before = copy_left(&mut dest_server, run).await?;
 
         let mut resumed = state(RunMode::Resume)?;
-        resumed.check_resume(CommandKind::Reshard, None).await?;
+        resumed.validate_resumed_run(CommandKind::Reshard, None).await?;
         open_copy_run(&resumed).await?;
         let after = copy_left(&mut dest_server, run).await?;
         let main_rows = count(&mut dest_server, &format!("FROM {schema}.main")).await?;
-        resumed.complete_run().await?;
+        resumed.close_run().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((before, after, main_rows))
     }
@@ -265,7 +268,7 @@ async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()
         })
         .await?;
         let states = subtree_progress(id);
-        state.cancel_run().await?;
+        state.stop_run().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((outcome, states))
     }
@@ -323,7 +326,7 @@ async fn copy_into_non_empty_destination_is_refused() -> Result<(), Box<dyn std:
         )
         .await;
         let slots = source_slots(&mut server, schema).await?;
-        state.complete_run().await?;
+        state.close_run().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((outcome, slots))
     }
@@ -400,7 +403,7 @@ async fn copy_skips_parts_with_markers() -> Result<(), Box<dyn std::error::Error
         let main_rows: Option<i64> = dest_server
             .fetch_one(format!("SELECT COUNT(*)::BIGINT FROM {schema}.main"))
             .await?;
-        state.complete_run().await?;
+        state.close_run().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((small_lsn, small_rows, main_rows, marker.lsn))
     }
@@ -463,7 +466,7 @@ async fn copy_ignores_a_copied_part_outside_the_publication()
         let mut copy = CopyState::load(&state).await?;
         let pending = copy.take_pending(0).len();
         let done = copy.done_count(0);
-        state.complete_run().await?;
+        state.close_run().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((pending, done))
     }
@@ -518,7 +521,7 @@ async fn copy_refuses_a_renamed_copied_part() -> Result<(), Box<dyn std::error::
             .await?;
 
         let loaded = CopyState::load(&state).await;
-        state.complete_run().await?;
+        state.close_run().await?;
 
         Ok::<_, Box<dyn std::error::Error>>(loaded)
     }

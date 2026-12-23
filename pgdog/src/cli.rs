@@ -284,7 +284,7 @@ pub(crate) async fn data_sync(commands: Commands) -> Result<(), Box<dyn std::err
 
         if abort {
             run_task(
-                Box::pin(AbortReshardingTask::checked(
+                Box::pin(AbortReshardingTask::with_stopped_run(
                     state,
                     CommandKind::Reshard,
                     replication_slot,
@@ -296,7 +296,7 @@ pub(crate) async fn data_sync(commands: Commands) -> Result<(), Box<dyn std::err
         }
 
         let resumed =
-            Box::pin(state.check_resume(CommandKind::Reshard, replication_slot.as_deref())).await?;
+            Box::pin(state.validate_resumed_run(CommandKind::Reshard, replication_slot.as_deref())).await?;
         let result = run_task(
             ReshardTask::builder()
                 .state(state)

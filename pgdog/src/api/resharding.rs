@@ -73,7 +73,7 @@ impl Task for ReshardTask {
         let cutover = self.cutover_mode();
         let command = self.command();
         let mut state = self.state;
-        state.open_run(command, ctx.root_id()).await?;
+        state.resume_or_start_run(command, ctx.root_id()).await?;
         let schema_sync = SchemaSyncTask::builder()
             .publication_tables_only(self.tables_only)
             .databases(state.databases())
@@ -174,15 +174,15 @@ impl Task for ReshardTask {
             // With cleanup_on_cancel true, drop the slots this run created and
             // all its origins, then delete the row. With false, keep them and
             // pause the run. A live run keeps the slots that existed before it.
-            if let Err(err) = state.cancel_run().await {
+            if let Err(err) = state.stop_run().await {
                 warn!("failed to clean up the resharding run: {err}");
             }
         } else {
-            // on success we either already removed slots on replication,
-            // or replication was not called and we should leave the
-            // slots for the future calls
-            state.detach_slots();
-            if let Err(err) = state.finish_run().await {
+            // Without replication, a later run need these slots to stay.
+            if self.sync_only {
+                state.forget_slots();
+            }
+            if let Err(err) = state.close_run().await {
                 result = Err(err.into());
             }
         }

@@ -347,7 +347,7 @@ completion or abort via their own `AbortSignal`, but their results are ignored o
 is dropped.
 
 On a failed or stopped migration, `ReshardTask::run` ([`api/resharding.rs`](../pgdog/src/api/resharding.rs))
-calls `ReshardingState::cancel_run()`. With `cleanup_on_cancel true`, it drops the permanent slots that
+calls `ReshardingState::stop_run()`. With `cleanup_on_cancel true`, it drops the permanent slots that
 the run created via `DROP_REPLICATION_SLOT "name" WAIT` and all origins of the run, then deletes the
 row. Slots that existed before the run stay. With `cleanup_on_cancel false`, the run pauses and keeps
 them. At cutover the forward slots are dropped and reverse slots are created, so reverse replication

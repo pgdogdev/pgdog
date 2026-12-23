@@ -14,12 +14,12 @@ pub(crate) struct AbortReshardingTask {
 }
 
 impl AbortReshardingTask {
-    pub(crate) async fn checked(
+    pub(crate) async fn with_stopped_run(
         state: ReshardingState,
         command: CommandKind,
         slot: Option<String>,
     ) -> Result<Self, Error> {
-        state.check_record(command, slot.as_deref()).await?;
+        state.stopped_run_record(command, slot.as_deref()).await?;
         Ok(Self {
             state,
             command,

@@ -105,7 +105,7 @@ async fn replication_refuses_a_table_without_copy() -> Result<(), Box<dyn std::e
 
         let prepared = prepare_replication(&state, &CancellationToken::new()).await;
         let stage = state.record()?.stage;
-        state.complete_run().await?;
+        state.close_run().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((prepared, stage))
     }

@@ -141,7 +141,7 @@ async fn open_copy_run(state: &ReshardingState) -> Result<(), Error> {
         auto_cutover: false,
         tables_only: false,
     };
-    Box::pin(state.open_run(command, pgdog_stats::TaskId::new(1))).await
+    Box::pin(state.resume_or_start_run(command, pgdog_stats::TaskId::new(1))).await
 }
 
 async fn copy_table(
@@ -1076,7 +1076,7 @@ async fn post_data_fails_when_index_rejects_copied_rows() -> Result<(), Box<dyn 
         )
         .await?;
         let post_data = run_task(schema_sync.phase(SchemaSyncPhase::Post).build()).await;
-        state.complete_run().await?;
+        state.close_run().await?;
 
         let mut server = state.destination.primary(0, &LbRequest::default()).await?;
         let rows: Vec<i64> = server

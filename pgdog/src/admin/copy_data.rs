@@ -10,7 +10,7 @@ use pgdog_stats::CommandKind;
 
 use super::options::Options;
 use super::prelude::*;
-use super::reshard::check_abort;
+use super::reshard::abort_if_requested;
 
 pub(crate) struct CopyData {
     pub(crate) from_database: String,
@@ -79,9 +79,9 @@ impl Command for CopyData {
             .maybe_replication_slot(self.replication_slot.clone())
             .mode(self.mode)
             .build()?;
-        check_abort!(self, state, CommandKind::Reshard);
+        abort_if_requested!(self, state, CommandKind::Reshard);
         let resumed = state
-            .check_resume(CommandKind::Reshard, self.replication_slot.as_deref())
+            .validate_resumed_run(CommandKind::Reshard, self.replication_slot.as_deref())
             .await?;
         info!(
             r#"copy_data "{}" to "{}", publication="{}", tables_only={}"#,

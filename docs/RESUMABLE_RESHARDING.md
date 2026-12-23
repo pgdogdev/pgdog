@@ -686,9 +686,7 @@ The copy and the run end:
 
 - A stop or a crash leaves the prepared transactions and the markers on the destination. The next retry, resume, abort or cleanup resolves them.
 - Abort, and a cleanup on stop with `cleanup_on_cancel true`, resolve the prepared transactions of the run and delete its markers first. On an error, they keep the slots, origins and row, so that a later abort can finish.
-- The run end has two paths:
-  - `finish_run` (cutover, the end of COPY_DATA, the end of a RESHARD run without replication) deletes the row first, then resolves the prepared transactions and deletes the markers. A failure there only logs a warning. Markers and prepared transactions can then stay with no row, and `WITH (abort)` fails with `NoResharding`. Remove them by hand: `DELETE FROM pgdog.resharding_copy WHERE resharding_id = '<run>'` and `ROLLBACK PREPARED` for each `__pgdog_rsh_<run>_*` transaction, on every destination shard.
-  - `complete_run` (the end of a REPLICATE run) releases the copy first. A failure there keeps the slots, the origins and the row, so a later abort can finish.
+- `close_run` ends a run on success: at the cutover, at the end of COPY_DATA, RESHARD and REPLICATE. It releases the copy first, then drops the slots and origins, then deletes the row. A failure keeps the row, so a later abort can finish. A RESHARD run without replication (`--sync-only`) forgets its slots before `close_run`, so a later run replicates from them.
 
 ### Tests
 
@@ -745,8 +743,8 @@ Goal: a stop, an error or a crash at any cutover step does not lose the run, and
 
 ### Today
 
-- The cutover first runs `finish_run`: it deletes the row, cleans up the copy and releases the lock. Then it drops the forward slots and origins, creates the reverse slots, swaps the config in memory and resumes traffic.
-- A stop or an error after `finish_run` loses the run. The row and the forward slots are gone, so `WITH (resume)` and `WITH (abort)` fail with `NoResharding`. A new run is refused while the destination tables hold rows.
+- The cutover first runs `close_run`: it cleans up the copy, drops the forward slots and origins, deletes the row and releases the lock. Then it creates the reverse slots, swaps the config in memory and resumes traffic.
+- A stop or an error after `close_run` loses the run. The row and the forward slots are gone, so `WITH (resume)` and `WITH (abort)` fail with `NoResharding`. A new run is refused while the destination tables hold rows.
 - Most cutover steps do not check the cancel token. After `cancel_timeout` (60 s), the task framework drops the task at any await point.
 - The swap is in memory only. A restart reads the config files. If the operator did not change them, traffic goes to the old source, which does not have the writes made after the cutover. No doc and no log tells the operator to change the files.
 

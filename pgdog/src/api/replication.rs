@@ -179,7 +179,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
             let command = ReshardingCommand::Replicate {
                 auto_cutover: self.cutover == CutoverMode::Auto,
             };
-            self.state.open_run(command, ctx.root_id()).await?;
+            self.state.resume_or_start_run(command, ctx.root_id()).await?;
         }
         let state = self.state.clone();
         let result = self.replicate_loop(ctx, self.cutover).await;
@@ -192,9 +192,9 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         let completed = result.is_ok() || stopped_in_rollback_window;
 
         let cleanup = if completed {
-            state.complete_run().await
+            state.close_run().await
         } else {
-            state.cancel_run().await
+            state.stop_run().await
         };
 
         if let Err(err) = cleanup {
