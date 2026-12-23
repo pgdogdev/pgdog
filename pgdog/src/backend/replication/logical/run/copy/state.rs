@@ -23,8 +23,8 @@ pub(crate) struct CopyState {
 
 impl CopyState {
     pub(crate) async fn load(state: &ReshardingState) -> Result<Self, Error> {
-        let record = state.record()?;
-        let mut markers = CopyMarkers::new(&state.destination, record.id).await?;
+        let record = state.run().record()?;
+        let mut markers = CopyMarkers::new(&state.clusters().destination, record.id).await?;
 
         markers
             .require_prepared_transactions(parallel_copies(state))
@@ -57,7 +57,8 @@ impl CopyState {
                 record.key
             );
         }
-        copy.is_destination_clean(&state.destination).await?;
+        copy.is_destination_clean(&state.clusters().destination)
+            .await?;
 
         Ok(copy)
     }
@@ -134,8 +135,9 @@ impl CopyState {
 }
 
 fn parallel_copies(state: &ReshardingState) -> usize {
-    let per_replica = state.destination.resharding_parallel_copies().max(1);
-    state
+    let clusters = state.clusters();
+    let per_replica = clusters.destination.resharding_parallel_copies().max(1);
+    clusters
         .source
         .shards()
         .iter()

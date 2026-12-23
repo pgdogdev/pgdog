@@ -10,12 +10,12 @@ use std::time::Duration;
 use tracing::warn;
 
 use crate::api::copy_data::CopyDataTask;
-use crate::api::replication::ReplicationTask;
+use crate::api::replication::{ReplicationOptions, ReplicationTask};
 use crate::api::schema_sync::{SchemaSyncPhase, SchemaSyncTask};
 use crate::api::synchronize_tables::SynchronizeTablesTask;
 use crate::api::task::TaskContext;
 use crate::api::{ReshardingError, Task, run_task};
-use crate::backend::replication::logical::resharding_state::ReshardingState;
+use crate::backend::replication::logical::controller::ReshardingController;
 use crate::backend::replication::logical::run::ReshardOptions;
 use crate::config::config;
 use pgdog_stats::{ReshardDefinition, ReshardStatus, TaskDefinition};
@@ -25,7 +25,7 @@ use pgdog_stats::{ReshardDefinition, ReshardStatus, TaskDefinition};
 /// With `auto_cutover`, also perform the cutover.
 #[derive(Debug, bon::Builder)]
 pub(crate) struct ReshardTask {
-    pub(crate) state: ReshardingState,
+    pub(crate) run: ReshardingController,
     pub(crate) options: ReshardOptions,
 }
 
@@ -40,14 +40,14 @@ impl Task for ReshardTask {
 
     fn definition(&self) -> impl Into<TaskDefinition> {
         ReshardDefinition {
-            databases: self.state.databases(),
+            databases: self.run.state().databases(),
             skip_schema_sync: self.options.skip_schema_sync,
             replicate_only: self.options.replicate_only,
             sync_only: self.options.sync_only,
             auto_cutover: self.options.auto_cutover,
-            cleanup_on_cancel: self.state.cleanup_on_cancel(),
-            run: self.state.run_id(),
-            resume: self.state.resumed(),
+            cleanup_on_cancel: self.run.state().cleanup_on_cancel(),
+            run: Some(self.run.state().run().id()),
+            resume: self.run.state().resumed(),
         }
     }
 
@@ -55,15 +55,17 @@ impl Task for ReshardTask {
         let cancel = ctx.cancellation_token();
         let options = self.options;
         let cutover = options.cutover_mode();
-        let mut state = self.state;
+        let run = self.run;
+        let state = run.state().clone();
         let schema_sync = SchemaSyncTask::builder()
             .publication_tables_only(options.tables_only)
             .databases(state.databases())
-            .publication(state.publication.clone());
+            .publication(state.publication().to_owned());
 
         let mut copied = false;
+        let mut replicated = false;
         let mut result: Result<(), ReshardingError> = Box::pin(async {
-            state.claim_run(ctx.root_id()).await?;
+            run.claim(ctx.root_id()).await?;
 
             // Pre-data schema sync, unless skipped. It runs inside the cleanup
             // guard below, so a failure here also reaches the cleanup.
@@ -137,36 +139,40 @@ impl Task for ReshardTask {
                 // `Err(ReplicationAborted)` and runs the cleanup below; a stop
                 // in a reverse phase resolves to `Ok`, because the migration
                 // is already complete.
-                Box::pin(
-                    ReplicationTask::builder()
-                        .state(state.clone())
+                let replication = Box::pin(ReplicationTask::run_inline(
+                    &run,
+                    ReplicationOptions::builder()
                         .cutover(cutover)
                         .schema_sync(schema_sync.clone())
                         .validate(!options.skip_schema_sync && !options.replicate_only)
-                        .build()
-                        .run_inline(&ctx),
-                )
-                .await?;
+                        .build(),
+                    &ctx,
+                ))
+                .await;
+                replicated = true;
+                replication?;
             }
 
             Ok(())
         })
         .await;
 
-        let stopped = result.is_err() || cancel.is_cancelled();
-        if stopped {
+        let stopped = result.is_err() || (!replicated && cancel.is_cancelled());
+        let ended = if stopped {
             // With cleanup_on_cancel true, drop the slots this run created and
             // all its origins, then delete the row. With false, keep them and
             // pause the run. A live run keeps the slots that existed before it.
-            if let Err(err) = state.stop_run().await {
-                warn!("failed to clean up the resharding run: {err}");
-            }
-        } else {
+            run.stop().await
+        } else if options.sync_only {
             // Without replication, a later run need these slots to stay.
-            if options.sync_only {
-                state.forget_slots();
-            }
-            if let Err(err) = state.close_run().await {
+            run.close_keeping_slots().await
+        } else {
+            run.close().await
+        };
+        if let Err(err) = ended {
+            if stopped {
+                warn!("failed to clean up the resharding run: {err}");
+            } else {
                 result = Err(err.into());
             }
         }

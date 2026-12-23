@@ -19,9 +19,11 @@ mod queries;
 pub(crate) mod replication;
 pub(crate) mod scan;
 pub(crate) mod snapshot;
+mod state;
 mod store;
 
 pub(crate) use snapshot::ConfigSnapshot;
+pub(crate) use state::ReshardingRunState;
 pub(crate) use store::ReshardingStore;
 
 pub(crate) async fn state_address(destination: &Cluster) -> Result<Address, Error> {
@@ -330,7 +332,11 @@ mod test {
             (RecordCluster::Destination, Stage::CopyTables, None),
             (RecordCluster::Destination, Stage::Replication, None),
             (RecordCluster::Destination, Stage::Cutover, None),
-            (RecordCluster::Destination, Stage::ReverseReplication, not_swapped),
+            (
+                RecordCluster::Destination,
+                Stage::ReverseReplication,
+                not_swapped,
+            ),
             (RecordCluster::Source, Stage::Initializing, on_source),
             (RecordCluster::Source, Stage::CopyTables, on_source),
             (RecordCluster::Source, Stage::Replication, on_source),

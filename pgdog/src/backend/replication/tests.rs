@@ -9,12 +9,13 @@ use pgdog_config::{ConfigAndUsers, Database, ShardedTableConfig, User};
 use tokio_util::sync::CancellationToken;
 
 use super::logical::Error;
+use super::logical::controller::{Raw, ReshardingController};
 use super::logical::publisher::Table;
 use super::logical::publisher::replication_progress::ReplicationProgress;
 use super::logical::resharding_state::ReshardingState;
-use super::logical::run::{ReshardOptions, ReshardingCommand};
 use super::logical::run::copy::CopyMarkers;
 use super::logical::run::replication::prepare_replication;
+use super::logical::run::{ReplicateOptions, ReshardOptions, ReshardingCommand, RunMode};
 use crate::{
     api::{
         ReshardingError,
@@ -78,7 +79,7 @@ async fn setup_replication_test(
 }
 
 fn start_replication(state: &ReshardingState) -> (TaskWaiter<(), Error>, ReplicationClusterStop) {
-    let progress = ReplicationProgress::new(state.source.shards().len());
+    let progress = ReplicationProgress::new(state.clusters().source.shards().len());
     let (cluster, stop) = ReplicationClusterTask::new(state.clone(), progress);
 
     (run_task(cluster), stop)
@@ -116,31 +117,56 @@ async fn wait_for_slot(
 }
 
 async fn replicate_until_caught_up(
-    state: &ReshardingState,
+    run: ReshardingController,
     slot_name: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut server = state.source.primary(0, &LbRequest::default()).await?;
-    let (task, stop) = start_replication(state);
+    let mut server = run
+        .state()
+        .clusters()
+        .source
+        .primary(0, &LbRequest::default())
+        .await?;
+    let (task, stop) = start_replication(run.state());
 
     let caught_up = wait_for_slot(&mut server, &format!("{slot_name}_0")).await;
 
     stop.stop(None);
     let drained = drain_replication(task).await;
-    let cleaned = state.drop_slots().await;
+    let cleaned = run.close().await;
     drained?;
     caught_up?;
     cleaned?;
     Ok(())
 }
 
-async fn open_copy_run(state: &ReshardingState) -> Result<(), Error> {
+fn reshard_controller(
+    schema: &str,
+    destination: &str,
+    mode: RunMode,
+) -> Result<ReshardingController<Raw>, Error> {
+    ReshardingController::builder()
+        .source(schema)
+        .destination(destination)
+        .publication(schema)
+        .maybe_replication_slot(Some(schema.into()))
+        .mode(mode)
+        .build()
+}
+
+async fn open_copy_run(
+    schema: &str,
+    destination: &str,
+    mode: RunMode,
+) -> Result<ReshardingController, Error> {
     let command = ReshardingCommand::Reshard(ReshardOptions {
         skip_schema_sync: true,
         ..Default::default()
     });
-    let mut state = state.clone();
-    Box::pin(state.resume_or_start_run(command, None)).await?;
-    state.claim_run(pgdog_stats::TaskId::new(1)).await
+    let run = reshard_controller(schema, destination, mode)?
+        .lock(command)
+        .await?;
+    run.claim(pgdog_stats::TaskId::new(1)).await?;
+    Ok(run)
 }
 
 async fn copy_table(
@@ -390,16 +416,14 @@ async fn wait_for_replication_finishes_with_unrelated_writes()
             ))
             .await?;
 
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
-        state.create_slots(&CancellationToken::new()).await?;
-        prepare_replication(&state, &CancellationToken::new())
+        let run = reshard_controller(schema, destination, RunMode::default())?
+            .lock(ReshardingCommand::Replicate(ReplicateOptions::default()))
             .await?;
-        let (task, stop) = start_replication(&state);
+        let state = run.state();
+        state.create_slots(&CancellationToken::new()).await?;
+        prepare_replication(state, &CancellationToken::new())
+            .await?;
+        let (task, stop) = start_replication(state);
         let result = async {
             server
                 .execute(format!(
@@ -415,7 +439,7 @@ async fn wait_for_replication_finishes_with_unrelated_writes()
 
         stop.stop(None);
         let drained = drain_replication(task).await;
-        let cleaned = state.drop_slots().await;
+        let cleaned = run.close().await;
         drained?;
         result?;
         cleaned?;
@@ -476,12 +500,10 @@ async fn test_replication_fk_conflicts_after_delete_during_copy()
         let source = databases::databases().schema_owner(&schema)?;
         let dest = databases::databases().schema_owner(&destination)?;
         let cancel = CancellationToken::new();
-        let state = ReshardingState::builder()
-            .source(&schema)
-            .destination(&destination)
-            .publication(&schema)
-            .maybe_replication_slot(Some(schema.clone()))
-            .build()?;
+        let run = reshard_controller(&schema, &destination, RunMode::default())?
+            .lock(ReshardingCommand::Replicate(ReplicateOptions::default()))
+            .await?;
+        let state = run.state();
         let (child_table, parent_table) = {
             state.sync_tables().await?;
             state.create_slots(&cancel).await?;
@@ -540,7 +562,7 @@ async fn test_replication_fk_conflicts_after_delete_during_copy()
         drop(source_server);
         run_task(schema_sync.clone().phase(SchemaSyncPhase::Post).build()).await?;
         // run the replication and wait for all data to be copied
-        replicate_until_caught_up(&state, &schema).await?;
+        replicate_until_caught_up(run, &schema).await?;
         run_task(schema_sync.phase(SchemaSyncPhase::Cutover).build()).await?;
         Ok::<_, Box<dyn std::error::Error>>(dest)
     }
@@ -611,12 +633,10 @@ async fn test_replication_fk_constraints_after_copy_child_before_parent()
         let source = databases::databases().schema_owner(schema)?;
         let dest = databases::databases().schema_owner(destination)?;
         let cancel = CancellationToken::new();
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
+        let run = reshard_controller(schema, destination, RunMode::default())?
+            .lock(ReshardingCommand::Replicate(ReplicateOptions::default()))
+            .await?;
+        let state = run.state();
         let (child, parent) = {
             state.sync_tables().await?;
             state.create_slots(&cancel).await?;
@@ -654,7 +674,7 @@ async fn test_replication_fk_constraints_after_copy_child_before_parent()
         drop(server);
 
         run_task(schema_sync.clone().phase(SchemaSyncPhase::Post).build()).await?;
-        replicate_until_caught_up(&state, schema).await?;
+        replicate_until_caught_up(run, schema).await?;
         run_task(schema_sync.phase(SchemaSyncPhase::Cutover).build()).await?;
         Ok::<_, Box<dyn std::error::Error>>(dest)
     }
@@ -733,12 +753,10 @@ async fn test_replication_copy_custom_parent_trigger() -> Result<(), Box<dyn std
         let source = databases::databases().schema_owner(schema)?;
         let dest = databases::databases().schema_owner(destination)?;
         let cancel = CancellationToken::new();
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
+        let run = reshard_controller(schema, destination, RunMode::default())?
+            .lock(ReshardingCommand::Replicate(ReplicateOptions::default()))
+            .await?;
+        let state = run.state();
         let (child, parent) = {
             state.sync_tables().await?;
             state.create_slots(&cancel).await?;
@@ -773,7 +791,7 @@ async fn test_replication_copy_custom_parent_trigger() -> Result<(), Box<dyn std
             .await?;
         drop(server);
         run_task(schema_sync.clone().phase(SchemaSyncPhase::Post).build()).await?;
-        replicate_until_caught_up(&state, schema).await?;
+        replicate_until_caught_up(run, schema).await?;
         run_task(schema_sync.phase(SchemaSyncPhase::Cutover).build()).await?;
         Ok::<_, Box<dyn std::error::Error>>(dest)
     }
@@ -917,26 +935,16 @@ async fn copy_data_task(
     schema: &str,
     destination: &str,
 ) -> Result<(TaskWaiter<(), ReshardingError>, ReshardingState), Box<dyn std::error::Error>> {
-    let mut state = ReshardingState::builder()
-        .source(schema)
-        .destination(destination)
-        .publication(schema)
-        .maybe_replication_slot(Some(schema.into()))
-        .build()?;
     let options = ReshardOptions {
         skip_schema_sync: true,
         ..Default::default()
     };
-    state
-        .resume_or_start_run(ReshardingCommand::Reshard(options), None)
+    let run = reshard_controller(schema, destination, RunMode::default())?
+        .lock(ReshardingCommand::Reshard(options))
         .await?;
+    let state = run.state().clone();
 
-    let task = run_task(
-        ReshardTask::builder()
-            .state(state.clone())
-            .options(options)
-            .build(),
-    );
+    let task = run_task(ReshardTask::builder().run(run).options(options).build());
 
     Ok((task, state))
 }
@@ -1050,14 +1058,8 @@ async fn post_data_fails_when_index_rejects_copied_rows() -> Result<(), Box<dyn 
             .await?;
         drop(server);
 
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
         let schema_sync = SchemaSyncTask::builder()
-            .databases(state.databases())
+            .databases(reshard_controller(schema, destination, RunMode::default())?.databases())
             .publication(schema.into());
         run_task(schema_sync.clone().phase(SchemaSyncPhase::Pre).build()).await?;
 
@@ -1071,20 +1073,22 @@ async fn post_data_fails_when_index_rejects_copied_rows() -> Result<(), Box<dyn 
             .await?;
         drop(server);
 
-        let mut state = state;
-        state.reload()?;
-        open_copy_run(&state).await?;
+        let run = open_copy_run(schema, destination, RunMode::default()).await?;
         run_task(
             CopyDataTask::builder()
-                .state(state.clone())
+                .state(run.state().clone())
                 .format(config().config.general.resharding_copy_format)
                 .build(),
         )
         .await?;
         let post_data = run_task(schema_sync.phase(SchemaSyncPhase::Post).build()).await;
-        state.close_run().await?;
+        let clusters = run.state().clusters();
+        run.close().await?;
 
-        let mut server = state.destination.primary(0, &LbRequest::default()).await?;
+        let mut server = clusters
+            .destination
+            .primary(0, &LbRequest::default())
+            .await?;
         let rows: Vec<i64> = server
             .fetch_all(format!("SELECT id FROM {schema}.items ORDER BY id"))
             .await?;
@@ -1130,20 +1134,14 @@ async fn tables_only_copies_and_replicates_one_table() -> Result<(), Box<dyn std
             .await?;
         let mut dest_server = dest.primary(0, &LbRequest::default()).await?;
 
-        let mut state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
         let options = ReshardOptions {
             tables_only: true,
             ..Default::default()
         };
-        state
-            .resume_or_start_run(ReshardingCommand::Reshard(options), None)
+        let run = reshard_controller(schema, destination, RunMode::default())?
+            .lock(ReshardingCommand::Reshard(options))
             .await?;
-        let task = run_task(ReshardTask::builder().state(state).options(options).build());
+        let task = run_task(ReshardTask::builder().run(run).options(options).build());
         let id = task.id();
 
         wait_for_reshard_status(

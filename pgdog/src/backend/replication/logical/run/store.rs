@@ -173,6 +173,12 @@ impl ReshardingStore {
         Ok(())
     }
 
+    pub(in super::super) async fn release(&self) {
+        if let Err(err) = self.unlock().await {
+            warn!("resharding {}: failed to release the lock: {err}", self.key);
+        }
+    }
+
     /// Run `request` on the state connection. When the connection is lost,
     /// open a new one, take the lock again and run `request` again, until
     /// `[resharding] retry_max_attempts` runs out. A SQL error on a
@@ -595,11 +601,7 @@ pub(super) mod test {
 
         store.set_stage(old.id, Stage::Replication).await.unwrap();
         store
-            .resume(
-                old.id,
-                &TaskOwner::current(),
-                now_millis(),
-            )
+            .resume(old.id, &TaskOwner::current(), now_millis())
             .await
             .unwrap();
         store.delete(old.id).await.unwrap();

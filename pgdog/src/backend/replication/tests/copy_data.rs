@@ -43,20 +43,15 @@ async fn copy_cleaned_up_by(
         setup_replication_test(&mut admin, schema, &destination).await?;
         let (_server, mut dest_server) = create_tables(schema, &destination, 10).await?;
 
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(&destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .mode(RunMode::Run {
-                cleanup_on_cancel: false,
-            })
-            .build()?;
-        open_copy_run(&state).await?;
+        let mode = RunMode::Run {
+            cleanup_on_cancel: false,
+        };
+        let opened = open_copy_run(schema, &destination, mode).await?;
+        let state = opened.state();
         state.sync_tables().await?;
-        CopyState::load(&state).await?;
-        let run = state.record()?.id;
-        state.set_stage(Stage::CopyTables).await?;
+        CopyState::load(state).await?;
+        let run = state.run().record()?.id;
+        state.run().set_stage(Stage::CopyTables).await?;
 
         let tables = state.tables().remove(&0).unwrap_or_default();
         let marker = |name: &str| {
@@ -86,19 +81,18 @@ async fn copy_cleaned_up_by(
 
         match ending {
             Ending::Abort => {
-                state.stop_run().await?;
+                opened.stop().await?;
                 assert_eq!(
                     copy_left(&mut dest_server, run).await?,
                     before,
                     "a paused run keeps its copy"
                 );
-                state.abort_run(CommandKind::Reshard, None).await?;
+                reshard_controller(schema, &destination, mode)?
+                    .abort_run(CommandKind::Reshard)
+                    .await?;
             }
-            Ending::DropSlots => state.close_run().await?,
-            Ending::KeepSlots => {
-                state.forget_slots();
-                state.close_run().await?
-            }
+            Ending::DropSlots => opened.close().await?,
+            Ending::KeepSlots => opened.close_keeping_slots().await?,
         }
 
         let after = copy_left(&mut dest_server, run).await?;
@@ -158,26 +152,22 @@ async fn resume_finishes_prepared_copy_transactions() -> Result<(), Box<dyn std:
     let result = async {
         setup_replication_test(&mut admin, schema, &destination).await?;
         let (_server, mut dest_server) = create_tables(schema, &destination, 10).await?;
-        let state = |mode| {
-            ReshardingState::builder()
-                .source(schema)
-                .destination(&destination)
-                .publication(schema)
-                .maybe_replication_slot(Some(schema.into()))
-                .mode(mode)
-                .build()
-        };
 
-        let paused = state(RunMode::Run {
-            cleanup_on_cancel: false,
-        })?;
-        open_copy_run(&paused).await?;
-        paused.sync_tables().await?;
-        CopyState::load(&paused).await?;
-        let run = paused.record()?.id;
-        paused.create_slots(&CancellationToken::new()).await?;
-        paused.set_stage(Stage::CopyTables).await?;
-        let main = paused
+        let paused = open_copy_run(
+            schema,
+            &destination,
+            RunMode::Run {
+                cleanup_on_cancel: false,
+            },
+        )
+        .await?;
+        let state = paused.state();
+        state.sync_tables().await?;
+        CopyState::load(state).await?;
+        let run = state.run().record()?.id;
+        state.create_slots(&CancellationToken::new()).await?;
+        state.run().set_stage(Stage::CopyTables).await?;
+        let main = state
             .tables()
             .remove(&0)
             .and_then(|tables| tables.into_iter().find(|table| table.table.name == "main"))
@@ -193,14 +183,13 @@ async fn resume_finishes_prepared_copy_transactions() -> Result<(), Box<dyn std:
                 marker.prepared_name(0)
             ))
             .await?;
-        paused.stop_run().await?;
+        paused.stop().await?;
         let before = copy_left(&mut dest_server, run).await?;
 
-        let resumed = state(RunMode::Resume)?;
-        open_copy_run(&resumed).await?;
+        let resumed = open_copy_run(schema, &destination, RunMode::Resume).await?;
         let after = copy_left(&mut dest_server, run).await?;
         let main_rows = count(&mut dest_server, &format!("FROM {schema}.main")).await?;
-        resumed.close_run().await?;
+        resumed.close().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((before, after, main_rows))
     }
@@ -239,13 +228,8 @@ async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()
         block_copy(&mut dest_server, schema, "main", 1).await?;
         block_copy(&mut dest_server, schema, "small", 2).await?;
 
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
-        open_copy_run(&state).await?;
+        let opened = open_copy_run(schema, destination, RunMode::default()).await?;
+        let state = opened.state();
         let task = run_task(
             CopyDataTask::builder()
                 .state(state.clone())
@@ -267,7 +251,7 @@ async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()
         })
         .await?;
         let states = subtree_progress(id);
-        state.stop_run().await?;
+        opened.stop().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((outcome, states))
     }
@@ -310,13 +294,8 @@ async fn copy_into_non_empty_destination_is_refused() -> Result<(), Box<dyn std:
             .execute(format!("INSERT INTO {schema}.small VALUES (1)"))
             .await?;
 
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
-        open_copy_run(&state).await?;
+        let opened = open_copy_run(schema, destination, RunMode::default()).await?;
+        let state = opened.state();
         let outcome = run_task(
             CopyDataTask::builder()
                 .state(state.clone())
@@ -325,7 +304,7 @@ async fn copy_into_non_empty_destination_is_refused() -> Result<(), Box<dyn std:
         )
         .await;
         let slots = source_slots(&mut server, schema).await?;
-        state.close_run().await?;
+        opened.close().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((outcome, slots))
     }
@@ -357,16 +336,11 @@ async fn copy_skips_parts_with_markers() -> Result<(), Box<dyn std::error::Error
         setup_replication_test(&mut admin, schema, destination).await?;
         let (_server, mut dest_server) = create_tables(schema, destination, 100).await?;
 
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
-        open_copy_run(&state).await?;
+        let opened = open_copy_run(schema, destination, RunMode::default()).await?;
+        let state = opened.state();
         state.sync_tables().await?;
-        CopyState::load(&state).await?;
-        let run = state.record()?.id;
+        CopyState::load(state).await?;
+        let run = state.run().record()?.id;
         let small = state
             .tables()
             .remove(&0)
@@ -402,7 +376,7 @@ async fn copy_skips_parts_with_markers() -> Result<(), Box<dyn std::error::Error
         let main_rows: Option<i64> = dest_server
             .fetch_one(format!("SELECT COUNT(*)::BIGINT FROM {schema}.main"))
             .await?;
-        state.close_run().await?;
+        opened.close().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((small_lsn, small_rows, main_rows, marker.lsn))
     }
@@ -433,16 +407,11 @@ async fn copy_ignores_a_copied_part_outside_the_publication()
         setup_replication_test(&mut admin, schema, destination).await?;
         let (_server, _dest_server) = create_tables(schema, destination, 10).await?;
 
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
-        open_copy_run(&state).await?;
+        let opened = open_copy_run(schema, destination, RunMode::default()).await?;
+        let state = opened.state();
         state.sync_tables().await?;
-        CopyState::load(&state).await?;
-        let run = state.record()?.id;
+        CopyState::load(state).await?;
+        let run = state.run().record()?.id;
         let gone = CopyMarker {
             run,
             key: CopyMarkerKey {
@@ -462,10 +431,10 @@ async fn copy_ignores_a_copied_part_outside_the_publication()
             .execute(gone.insert())
             .await?;
 
-        let mut copy = CopyState::load(&state).await?;
+        let mut copy = CopyState::load(state).await?;
         let pending = copy.take_pending(0).len();
         let done = copy.done_count(0);
-        state.close_run().await?;
+        opened.close().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((pending, done))
     }
@@ -490,16 +459,11 @@ async fn copy_refuses_a_renamed_copied_part() -> Result<(), Box<dyn std::error::
         setup_replication_test(&mut admin, schema, destination).await?;
         let (_server, _dest_server) = create_tables(schema, destination, 10).await?;
 
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
-        open_copy_run(&state).await?;
+        let opened = open_copy_run(schema, destination, RunMode::default()).await?;
+        let state = opened.state();
         state.sync_tables().await?;
-        CopyState::load(&state).await?;
-        let run = state.record()?.id;
+        CopyState::load(state).await?;
+        let run = state.run().record()?.id;
         let main = state
             .tables()
             .remove(&0)
@@ -519,8 +483,8 @@ async fn copy_refuses_a_renamed_copied_part() -> Result<(), Box<dyn std::error::
             .execute(renamed.insert())
             .await?;
 
-        let loaded = CopyState::load(&state).await;
-        state.close_run().await?;
+        let loaded = CopyState::load(state).await;
+        opened.close().await?;
 
         Ok::<_, Box<dyn std::error::Error>>(loaded)
     }

@@ -4,8 +4,8 @@ use tracing::info;
 
 use crate::api::resharding::ReshardTask;
 use crate::api::run_task;
+use crate::backend::replication::controller::ReshardingController;
 use crate::backend::replication::logical::run::{ReshardOptions, ReshardingCommand, RunMode};
-use crate::backend::replication::resharding_state::ReshardingState;
 use pgdog_stats::CommandKind;
 
 use super::options::Options;
@@ -72,30 +72,25 @@ impl Command for CopyData {
     }
 
     async fn execute(&self) -> Result<Vec<Message>, Error> {
-        let mut state = ReshardingState::builder()
+        let controller = ReshardingController::builder()
             .source(&self.from_database)
             .destination(&self.to_database)
             .publication(&self.publication)
             .maybe_replication_slot(self.replication_slot.clone())
             .mode(self.mode)
             .build()?;
-        abort_if_requested!(self, state, CommandKind::Reshard);
+        abort_if_requested!(self, controller, CommandKind::Reshard);
         let options = ReshardOptions {
             tables_only: self.tables_only,
             ..Default::default()
         };
-        Box::pin(state.resume_or_start_run(
-            ReshardingCommand::Reshard(options),
-            self.replication_slot.as_deref(),
-        ))
-        .await?;
-        let task = ReshardTask::builder().state(state).options(options).build();
+        let run = Box::pin(controller.lock(ReshardingCommand::Reshard(options))).await?;
+        let slot_name = run.state().replication_slot().to_owned();
+        let task = ReshardTask::builder().run(run).options(options).build();
         info!(
             r#"copy_data "{}" to "{}", publication="{}", tables_only={}"#,
             self.from_database, self.to_database, self.publication, self.tables_only
         );
-
-        let slot_name = task.state.replication_slot().to_owned();
 
         let task_id = run_task(task).id();
 

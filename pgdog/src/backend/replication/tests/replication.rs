@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::replication::{CutoverMode, ReplicationTask};
+use crate::api::replication::{CutoverMode, ReplicationOptions, ReplicationTask};
 use crate::backend::replication::logical::run::Stage;
 use pgdog_stats::{ReshardingDirection, SyncState};
 
@@ -13,13 +13,8 @@ async fn stopped_replication_reports_every_stream_as_cancelled()
     let result = async {
         setup_replication_test(&mut admin, schema, destination).await?;
         let (mut server, _dest_server) = create_tables(schema, destination, 10).await?;
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
-        open_copy_run(&state).await?;
+        let run = open_copy_run(schema, destination, RunMode::default()).await?;
+        let state = run.state();
         run_task(
             CopyDataTask::builder()
                 .state(state.clone())
@@ -30,14 +25,18 @@ async fn stopped_replication_reports_every_stream_as_cancelled()
 
         let task = run_task(
             ReplicationTask::builder()
-                .state(state.clone())
-                .schema_sync(
-                    SchemaSyncTask::builder()
-                        .publication_tables_only(false)
-                        .databases(state.databases())
-                        .publication(schema.to_owned()),
+                .options(
+                    ReplicationOptions::builder()
+                        .schema_sync(
+                            SchemaSyncTask::builder()
+                                .publication_tables_only(false)
+                                .databases(state.databases())
+                                .publication(schema.to_owned()),
+                        )
+                        .validate(false)
+                        .build(),
                 )
-                .validate(false)
+                .run(run)
                 .build(),
         );
         let id = task.id();
@@ -80,13 +79,8 @@ async fn replication_refuses_a_table_without_copy() -> Result<(), Box<dyn std::e
     let result = async {
         setup_replication_test(&mut admin, schema, destination).await?;
         let (mut server, _dest_server) = create_tables(schema, destination, 10).await?;
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
-        open_copy_run(&state).await?;
+        let run = open_copy_run(schema, destination, RunMode::default()).await?;
+        let state = run.state();
         run_task(
             CopyDataTask::builder()
                 .state(state.clone())
@@ -102,10 +96,9 @@ async fn replication_refuses_a_table_without_copy() -> Result<(), Box<dyn std::e
                  ALTER PUBLICATION {schema} ADD TABLE {schema}.late"
             ))
             .await?;
-
-        let prepared = prepare_replication(&state, &CancellationToken::new()).await;
-        let stage = state.record()?.stage;
-        state.close_run().await?;
+        let prepared = prepare_replication(state, &CancellationToken::new()).await;
+        let stage = state.run().record()?.stage;
+        run.close().await?;
 
         Ok::<_, Box<dyn std::error::Error>>((prepared, stage))
     }
@@ -141,13 +134,8 @@ async fn cutover_and_rollback_swap_the_direction() -> Result<(), Box<dyn std::er
                 "CREATE PUBLICATION {schema} FOR TABLE {schema}.main, {schema}.small"
             ))
             .await?;
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
-        open_copy_run(&state).await?;
+        let run = open_copy_run(schema, destination, RunMode::default()).await?;
+        let state = run.state();
         run_task(
             CopyDataTask::builder()
                 .state(state.clone())
@@ -158,15 +146,19 @@ async fn cutover_and_rollback_swap_the_direction() -> Result<(), Box<dyn std::er
 
         let task = run_task(
             ReplicationTask::builder()
-                .state(state.clone())
-                .schema_sync(
-                    SchemaSyncTask::builder()
-                        .publication_tables_only(false)
-                        .databases(state.databases())
-                        .publication(schema.to_owned()),
+                .options(
+                    ReplicationOptions::builder()
+                        .schema_sync(
+                            SchemaSyncTask::builder()
+                                .publication_tables_only(false)
+                                .databases(state.databases())
+                                .publication(schema.to_owned()),
+                        )
+                        .validate(false)
+                        .cutover(CutoverMode::Auto)
+                        .build(),
                 )
-                .validate(false)
-                .cutover(CutoverMode::Auto)
+                .run(run)
                 .build(),
         );
         let id = task.id();

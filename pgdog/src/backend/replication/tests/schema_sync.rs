@@ -77,15 +77,9 @@ async fn with_post_data(
             .await?;
         drop(server);
 
-        let state = ReshardingState::builder()
-            .source(schema)
-            .destination(&destination)
-            .publication(schema)
-            .maybe_replication_slot(Some(schema.into()))
-            .build()?;
         let schema_sync = SchemaSyncTask::builder()
             .publication_tables_only(false)
-            .databases(state.databases())
+            .databases(reshard_controller(schema, &destination, RunMode::default())?.databases())
             .publication(schema.into());
         run_task(schema_sync.clone().phase(SchemaSyncPhase::Pre).build()).await?;
 

@@ -20,11 +20,11 @@ pub(crate) async fn prepare_replication(
         state.create_origins().await?;
     }
 
-    state.set_stage(Stage::Replication).await
+    state.run().set_stage(Stage::Replication).await
 }
 
 fn check_copied_tables(state: &ReshardingState) -> Result<(), Error> {
-    let Ok(record) = state.record() else {
+    let Ok(record) = state.run().record() else {
         return Ok(());
     };
     if !record.command.copies_data() {

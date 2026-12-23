@@ -32,7 +32,7 @@ impl Task for SynchronizeTablesTask {
 
     async fn run(self, ctx: TaskContext<Self>) -> Result<(), Error> {
         ctx.set_status(SynchronizeTablesStatus::InitializingReplicationStreams);
-        let mut state = self.state;
+        let state = self.state;
         state.reload()?;
         let mut tables = state.tables();
 
@@ -52,7 +52,7 @@ impl Task for SynchronizeTablesTask {
             return Ok(());
         }
 
-        let progress = ReplicationProgress::new(state.source.shards().len());
+        let progress = ReplicationProgress::new(state.clusters().source.shards().len());
 
         // start the replication to make sure all the tables reach the same lsn on the shards
         let (task, stop) = ReplicationClusterTask::new(state.clone(), progress.clone());

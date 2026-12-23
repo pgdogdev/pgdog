@@ -9,9 +9,9 @@ use crate::api::schema_sync::{SchemaSyncPhase, SchemaSyncTask};
 use crate::api::task::TaskError;
 use crate::api::{ReshardingError, run_task};
 use crate::backend::databases::databases;
+use crate::backend::replication::controller::ReshardingController;
 use crate::backend::replication::logical::Error::ReplicationAborted;
 use crate::backend::replication::logical::run::{ReshardOptions, ReshardingCommand, RunMode};
-use crate::backend::replication::resharding_state::ReshardingState;
 use crate::backend::schema::sync::config::ShardConfig;
 use crate::frontend::comms::comms;
 use crate::frontend::router::cli::RouterCli;
@@ -235,7 +235,7 @@ pub(crate) async fn replicate_and_cutover(
         replication_slot,
     } = commands
     {
-        let mut state = ReshardingState::builder()
+        let controller = ReshardingController::builder()
             .source(&from_database)
             .destination(&to_database)
             .publication(&publication)
@@ -245,9 +245,8 @@ pub(crate) async fn replicate_and_cutover(
             auto_cutover: true,
             ..Default::default()
         };
-        Box::pin(state.resume_or_start_run(ReshardingCommand::Reshard(options), None)).await?;
-
-        let task = ReshardTask::builder().state(state).options(options).build();
+        let run = Box::pin(controller.lock(ReshardingCommand::Reshard(options))).await?;
+        let task = ReshardTask::builder().run(run).options(options).build();
         run_task(task).await?;
     }
 
@@ -274,7 +273,7 @@ pub(crate) async fn data_sync(commands: Commands) -> Result<(), Box<dyn std::err
         } else {
             RunMode::Run { cleanup_on_cancel }
         };
-        let mut state = ReshardingState::builder()
+        let controller = ReshardingController::builder()
             .source(&from_database)
             .destination(&to_database)
             .publication(&publication)
@@ -285,9 +284,8 @@ pub(crate) async fn data_sync(commands: Commands) -> Result<(), Box<dyn std::err
         if abort {
             run_task(
                 Box::pin(AbortReshardingTask::with_stopped_run(
-                    state,
+                    controller,
                     CommandKind::Reshard,
-                    replication_slot,
                 ))
                 .await?,
             )
@@ -302,12 +300,8 @@ pub(crate) async fn data_sync(commands: Commands) -> Result<(), Box<dyn std::err
             auto_cutover: false,
             tables_only,
         };
-        Box::pin(state.resume_or_start_run(
-            ReshardingCommand::Reshard(options),
-            replication_slot.as_deref(),
-        ))
-        .await?;
-        let task = ReshardTask::builder().state(state).options(options).build();
+        let run = Box::pin(controller.lock(ReshardingCommand::Reshard(options))).await?;
+        let task = ReshardTask::builder().run(run).options(options).build();
         let result = run_task(task).await;
 
         if let Err(TaskError::Failed(ReshardingError::Replication(ReplicationAborted))) = result

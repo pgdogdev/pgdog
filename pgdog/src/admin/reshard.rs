@@ -5,8 +5,8 @@ use tracing::info;
 use crate::api::abort_resharding::AbortReshardingTask;
 use crate::api::resharding::ReshardTask;
 use crate::api::run_task;
+use crate::backend::replication::controller::{Raw, ReshardingController};
 use crate::backend::replication::logical::run::{ReshardOptions, ReshardingCommand, RunMode};
-use crate::backend::replication::resharding_state::ReshardingState;
 use pgdog_stats::CommandKind;
 
 use super::options::Options;
@@ -60,24 +60,20 @@ impl Command for Reshard {
     }
 
     async fn execute(&self) -> Result<Vec<Message>, Error> {
-        let mut state = ReshardingState::builder()
+        let controller = ReshardingController::builder()
             .source(&self.from_database)
             .destination(&self.to_database)
             .publication(&self.publication)
             .maybe_replication_slot(self.replication_slot.clone())
             .mode(self.mode)
             .build()?;
-        abort_if_requested!(self, state, CommandKind::Reshard);
+        abort_if_requested!(self, controller, CommandKind::Reshard);
         let options = ReshardOptions {
             auto_cutover: true,
             ..Default::default()
         };
-        Box::pin(state.resume_or_start_run(
-            ReshardingCommand::Reshard(options),
-            self.replication_slot.as_deref(),
-        ))
-        .await?;
-        let task = ReshardTask::builder().state(state).options(options).build();
+        let run = Box::pin(controller.lock(ReshardingCommand::Reshard(options))).await?;
+        let task = ReshardTask::builder().run(run).options(options).build();
         info!(
             r#"resharding "{}" to "{}", publication="{}""#,
             self.from_database, self.to_database, self.publication
@@ -97,21 +93,19 @@ impl Command for Reshard {
 
 /// Return from the command with the abort task's reply when the command runs `WITH (abort)`.
 macro_rules! abort_if_requested {
-    ($command:expr, $state:expr, $kind:expr) => {
+    ($command:expr, $controller:expr, $kind:expr) => {
         if $command.mode == $crate::backend::replication::logical::run::RunMode::Abort {
-            return $crate::admin::reshard::abort($state, $kind, $command.replication_slot.clone())
-                .await;
+            return $crate::admin::reshard::abort($controller, $kind).await;
         }
     };
 }
 pub(super) use abort_if_requested;
 
 pub(super) async fn abort(
-    state: ReshardingState,
+    controller: ReshardingController<Raw>,
     command: CommandKind,
-    slot: Option<String>,
 ) -> Result<Vec<Message>, Error> {
-    let task_id = run_task(AbortReshardingTask::with_stopped_run(state, command, slot).await?).id();
+    let task_id = run_task(AbortReshardingTask::with_stopped_run(controller, command).await?).id();
 
     let mut dr = DataRow::new();
     dr.add(task_id.to_string());

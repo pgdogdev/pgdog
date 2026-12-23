@@ -17,6 +17,7 @@ use crate::api::Task;
 use crate::api::schema_sync::{SchemaSyncBuilder, SchemaSyncPhase, SchemaSyncTask};
 use crate::api::task::{TaskContext, TaskId};
 use crate::backend::replication::logical::Error;
+use crate::backend::replication::logical::controller::ReshardingController;
 use crate::backend::replication::logical::publisher::cutover_policy::CutoverPolicy;
 use crate::backend::replication::logical::publisher::replication_progress::ReplicationProgress;
 use crate::backend::replication::logical::publisher::replication_stream::{
@@ -79,13 +80,18 @@ impl ReplicateOptions {
     }
 }
 
-#[derive(Debug, bon::Builder)]
-pub(crate) struct ReplicationTask {
-    state: ReshardingState,
+#[derive(Debug, Clone, bon::Builder)]
+pub(crate) struct ReplicationOptions {
     #[builder(default)]
     cutover: CutoverMode,
     schema_sync: SchemaSyncBuilder,
     validate: bool,
+}
+
+#[derive(Debug, bon::Builder)]
+pub(crate) struct ReplicationTask {
+    run: ReshardingController,
+    options: ReplicationOptions,
 }
 
 /// Executes the whole replication process. It runs a replication until a cutover,
@@ -109,28 +115,43 @@ impl Task for ReplicationTask {
     }
 
     fn definition(&self) -> impl Into<TaskDefinition> {
+        let state = self.run.state();
         ReplicationDefinition {
-            databases: self.state.databases(),
-            auto_cutover: self.cutover == CutoverMode::Auto,
-            cleanup_on_cancel: self.state.cleanup_on_cancel(),
-            run: self.state.run_id(),
-            resume: self.state.resumed(),
+            databases: state.databases(),
+            auto_cutover: self.options.cutover == CutoverMode::Auto,
+            cleanup_on_cancel: state.cleanup_on_cancel(),
+            run: Some(state.run().id()),
+            resume: state.resumed(),
         }
     }
 
     async fn run(self, ctx: TaskContext<Self>) -> Result<(), Error> {
-        Box::pin(self.run_inline(&ctx)).await
+        let Self { run, options } = self;
+        let result = match run.claim(ctx.root_id()).await {
+            Ok(()) => Box::pin(Self::run_inline(&run, options, &ctx)).await,
+            Err(err) => Err(err),
+        };
+        let ended = if result.is_ok() {
+            run.close().await
+        } else {
+            run.stop().await
+        };
+        if let Err(err) = ended {
+            warn!("failed to clean up the resharding run: {err}");
+        }
+        result
     }
 }
 
 impl ReplicationTask {
     /// Run the replication inside the task of `ctx`: the subtasks attach to
     /// that task and the replication stages become its status.
-    pub(crate) fn run_inline<T: Task<Status: From<ReplicationStatus>>>(
-        self,
-        ctx: &TaskContext<T>,
-    ) -> impl Future<Output = Result<(), Error>> + Send + use<'_, T> {
-        Replication::<T>::new(self).run(ctx)
+    pub(crate) fn run_inline<'a, T: Task<Status: From<ReplicationStatus>>>(
+        run: &ReshardingController,
+        options: ReplicationOptions,
+        ctx: &'a TaskContext<T>,
+    ) -> impl Future<Output = Result<(), Error>> + Send + use<'a, T> {
+        Replication::<T>::new(run.state().clone(), options).run(ctx)
     }
 
     /// Trigger a cutover on a running replication task.
@@ -166,13 +187,12 @@ struct Replication<T> {
 }
 
 impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
-    fn new(task: ReplicationTask) -> Self {
-        let ReplicationTask {
-            state,
+    fn new(state: ReshardingState, options: ReplicationOptions) -> Self {
+        let ReplicationOptions {
             cutover,
             schema_sync,
             validate,
-        } = task;
+        } = options;
         let validation_stage = if validate {
             config().config.resharding.post_data_validation
         } else {
@@ -197,28 +217,13 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
     /// forward phase returns [`Error::ReplicationAborted`].
     async fn run(mut self, ctx: &TaskContext<T>) -> Result<(), Error> {
         let cancel = ctx.cancellation_token();
-        let state = self.state.clone();
-        let result = match self.state.claim_run(ctx.root_id()).await {
-            Ok(()) => self.replicate_loop(ctx, self.cutover).await,
-            Err(err) => Err(err),
-        };
+        let result = self.replicate_loop(ctx, self.cutover).await;
         self.resume_traffic().await;
 
         let cancelled = cancel.is_cancelled();
         let stopped_in_rollback_window = cancelled
             && self.state.direction() == ReshardingDirection::Reverse
             && matches!(result, Err(Error::ReplicationAborted));
-        let completed = result.is_ok() || stopped_in_rollback_window;
-
-        let cleanup = if completed {
-            state.close_run().await
-        } else {
-            state.stop_run().await
-        };
-
-        if let Err(err) = cleanup {
-            warn!("failed to clean up the resharding run: {err}");
-        }
 
         if stopped_in_rollback_window {
             info!("[replication] stopped in the rollback window, migration complete");
@@ -273,7 +278,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
                 ctx,
                 SchemaSyncTask::builder()
                     .databases(self.state.databases())
-                    .publication(self.state.publication.clone())
+                    .publication(self.state.publication().to_owned())
                     .phase(SchemaSyncPhase::Cutover)
                     .ignore_errors(true)
                     .direction(self.state.direction())
@@ -300,7 +305,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         let mut validation = pin!(self.post_data_validation(ctx, stage).fuse());
 
         loop {
-            let progress = ReplicationProgress::new(self.state.source.shards().len());
+            let progress = ReplicationProgress::new(self.state.clusters().source.shards().len());
             let mut tables = self.state.tables();
             let mut cutover_reason = None;
             let (cluster, stop_cluster_replication) =
@@ -438,7 +443,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
                 source: databases.destination,
                 destination: databases.source,
             })
-            .publication(self.state.publication.clone())
+            .publication(self.state.publication().to_owned())
             .phase(SchemaSyncPhase::PostDataValidation)
             .direction(self.state.direction())
             .build()
@@ -473,7 +478,8 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         ctx.set_status(ReplicationStatus::StoppingTraffic.into());
         let result = async {
             maintenance.stop_traffic().await?;
-            let database = &state.source.identifier().database;
+            let clusters = state.clusters();
+            let database = &clusters.source.identifier().database;
             try_join!(
                 super::ee::cancel_queries(database),
                 cancel_all(database).map_err(Error::from)
@@ -504,9 +510,10 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
             }
             .into(),
         );
+        let clusters = self.state.clusters();
         let config = cutover(
-            &self.state.source.identifier().database,
-            &self.state.destination.identifier().database,
+            &clusters.source.identifier().database,
+            &clusters.destination.identifier().database,
         )
         .await?;
         super::ee::sync_config(&config).await?;
@@ -667,14 +674,15 @@ impl ReplicationClusterTask {
         streams: &mut ReplicationStreams,
     ) -> Result<(), Error> {
         prepare_replication(state, &ctx.cancellation_token()).await?;
-        for source_shard in 0..state.source.shards().len() {
+        let clusters = state.clusters();
+        for source_shard in 0..clusters.source.shards().len() {
             let tables = state.pop_tables(source_shard)?;
             let slot = state.slot(source_shard)?;
             let origins = state.origins(source_shard)?;
             let updater = progress.updater_for_shard(source_shard);
             let replication_stream = Arc::new(ReplicationStream::new(
-                &state.source,
-                &state.destination,
+                &clusters.source,
+                &clusters.destination,
                 updater,
             ));
             replication_streams.push(Arc::clone(&replication_stream));

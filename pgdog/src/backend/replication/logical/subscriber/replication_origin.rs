@@ -7,6 +7,7 @@
 //! See [docs](https://www.postgresql.org/docs/current/replication-origins.html)
 //! and [reference](https://www.postgresql.org/docs/current/functions-admin.html#PG-REPLICATION-ORIGIN-XACT-SETUP)
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use tracing::{debug, error, info, warn};
@@ -14,7 +15,7 @@ use tracing::{debug, error, info, warn};
 use super::super::Error;
 use super::connect_address;
 use crate::{
-    backend::{Error as BackendError, Server, pool::Address},
+    backend::{Cluster, Error as BackendError, Server, pool::Address, pool::LbRequest},
     net::{Bind, Format, Parse, messages::bind::Parameter, replication::logical::commit::Commit},
     util::{
         retry::{Retry, RetryConfig},
@@ -29,6 +30,8 @@ const XACT_SETUP_NAME: &str = "__pgdog_repl_origin_xact";
 /// long to wait between attempts.
 const RETRY_ATTEMPTS: usize = 10;
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+pub(in super::super) type Origins = HashMap<usize, Vec<ReplicationOrigin>>;
 
 /// Replication origin tracking one source stream on one destination shard.
 #[derive(Debug, Clone)]
@@ -65,6 +68,35 @@ impl ReplicationOrigin {
             retry_attempts,
             retry_delay,
         }
+    }
+
+    /// The origins on every shard of `destination` for each of the given slots.
+    pub(crate) async fn for_slots(
+        destination: &Cluster,
+        slots: Vec<(usize, String)>,
+    ) -> Result<Origins, Error> {
+        let mut addresses = vec![];
+        for shard in destination.shards() {
+            addresses.push(shard.primary(&LbRequest::default()).await?.addr().clone());
+        }
+
+        Ok(slots
+            .into_iter()
+            .map(|(number, slot_name)| {
+                let origins = addresses
+                    .iter()
+                    .enumerate()
+                    .map(|(shard, address)| {
+                        ReplicationOrigin::builder()
+                            .name(&slot_name)
+                            .address(address)
+                            .shard(shard)
+                            .build()
+                    })
+                    .collect();
+                (number, origins)
+            })
+            .collect())
     }
 
     #[cfg(test)]
