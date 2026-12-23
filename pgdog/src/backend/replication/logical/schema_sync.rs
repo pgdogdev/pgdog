@@ -85,10 +85,15 @@ impl SchemaSync {
 
     /// Take a connection to one destination shard, to apply statements through.
     pub(crate) async fn shard(&self, shard: usize) -> Result<ShardRestore, SchemaSyncError> {
-        let primary = self
+        let mut primary = self
             .destination
             .primary(shard, &LbRequest::default())
             .await?;
+        // set the timeout to stop index creation if pgdog has died already
+        primary
+            .execute("SET client_connection_check_interval TO '10s'")
+            .await?;
+        primary.mark_dirty(true);
 
         info!(
             "syncing schema into shard {} [{}, {}]",

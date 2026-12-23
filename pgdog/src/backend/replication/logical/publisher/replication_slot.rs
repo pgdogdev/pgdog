@@ -141,14 +141,10 @@ impl ReplicationSlot<Permanent> {
             publication: publication.to_string(),
             available: Arc::new(Semaphore::new(1)),
             temporary: false,
-            existing: AtomicBool::new(false),
+            existing: AtomicBool::new(true),
             remove_on_drop: AtomicBool::new(false),
             status: Mutex::default(),
         })
-    }
-
-    pub(crate) async fn create(&self) -> Result<(), Error> {
-        self.create_permanent().await
     }
 
     /// Refresh the tracked LSN from the confirmed flush LSN on the backend.
@@ -165,7 +161,6 @@ impl ReplicationSlot<Permanent> {
             return Err(Error::ReplicationSlotWalLost(self.name.clone()));
         }
         self.inner.update_lsn(&mut server).await?;
-        self.mark_existing();
 
         info!(
             "using existing replication slot \"{}\" at lsn {} [{}]",
@@ -180,14 +175,14 @@ impl ReplicationSlot<Permanent> {
     pub(crate) async fn reuse_or_create(&self) -> Result<(), Error> {
         match self.verify_exists().await {
             Err(Error::MissingReplicationSlot(_)) => {
-                self.mark_owned();
+                self.existing.store(false, Ordering::Release);
                 self.create().await
             }
             result => result,
         }
     }
 
-    async fn create_permanent(&self) -> Result<(), Error> {
+    pub(crate) async fn create(&self) -> Result<(), Error> {
         let _permit = self.acquire()?;
         let mut server = self.connect_for_creation().await?;
 
@@ -383,6 +378,8 @@ pub(crate) struct ReplicationSlotInner {
     publication: String,
     available: Arc<Semaphore>,
     temporary: bool,
+    // TODO: the flag is only used for non-resumable runs when we
+    // cleanup the slots. Remove if all the runs are resumable
     existing: AtomicBool,
     remove_on_drop: AtomicBool,
     status: Mutex<SlotStatus>,
@@ -429,19 +426,9 @@ impl ReplicationSlotInner {
         self.remove_on_drop.store(false, Ordering::Release);
     }
 
-    /// Whether cleanup must keep the slot: it was on the backend before the
-    /// run, so the run does not own it.
+    /// Whether cleanup must keep the slot: it existed before this run.
     pub(crate) fn existing(&self) -> bool {
         self.existing.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn mark_existing(&self) {
-        self.existing.store(true, Ordering::Release);
-    }
-
-    /// This run creates the slot, so cleanup may drop it.
-    pub(crate) fn mark_owned(&self) {
-        self.existing.store(false, Ordering::Release);
     }
 
     fn status_key(&self) -> String {
@@ -456,7 +443,6 @@ impl ReplicationSlotInner {
             name: self.name.clone(),
             lsn: status.lsn,
             temporary: self.temporary,
-            existing: self.existing(),
             lag: status.lag,
             address: pgdog_stats::Address {
                 host: self.address.host.to_string(),
@@ -887,7 +873,6 @@ mod test {
                 .expect("an open slot is reported");
             assert_eq!(reported.lsn, stream.lsn());
             assert!(!reported.temporary);
-            assert!(!reported.existing);
 
             drop(stream);
             slot.drop_slot().await.unwrap();

@@ -82,9 +82,7 @@ impl ReshardingStateInner {
     }
 
     fn keeps_slots(&self) -> bool {
-        self.run
-            .as_ref()
-            .is_some_and(|run| run.record.stage > Stage::Initializing && run.keep_on_stop)
+        self.run.as_ref().is_some_and(|run| run.keep_on_stop)
     }
 }
 
@@ -279,9 +277,7 @@ impl ReshardingState {
                         Some(slot_name.clone()),
                         number,
                     );
-                    slot.mark_existing();
                     self.inner.lock().slots.insert(number, slot.clone());
-
                     slot.reuse_or_create().await?;
                     Ok(())
                 }),
@@ -431,7 +427,6 @@ impl ReshardingState {
             .await?
             .ok_or_else(|| Error::NoResharding(key.to_string()))?;
         record.check_resumed(command, &self.slot_name, &self.config_snapshot()?)?;
-        record.resumable()?;
         let origins = async {
             if record.stage == Stage::Replication {
                 self.load_origins(&record.slot_name).await
@@ -439,7 +434,14 @@ impl ReshardingState {
                 Ok(Origins::default())
             }
         };
-        let (slots, origins) = futures::try_join!(self.load_slots(&record.slot_name), origins)?;
+        let slots = async {
+            if record.stage > Stage::Initializing {
+                self.load_slots(&record.slot_name).await
+            } else {
+                Ok(Slots::default())
+            }
+        };
+        let (slots, origins) = futures::try_join!(slots, origins)?;
         // make sure we finish all the prepared transactions from previous runs
         copy::finish_prepared_transactions(&self.destination, record.id).await?;
         let owner = TaskOwner::current(task_id);
@@ -648,7 +650,6 @@ impl ReshardingState {
             return Ok(None);
         }
         let record = self.check_record(command, slot).await?;
-        record.resumable()?;
         self.slot_name = record.slot_name;
         Ok(Some(record.id))
     }
@@ -1085,7 +1086,7 @@ mod test {
             cleanup_on_cancel: false,
         };
         start(&state, 1).await.unwrap();
-        assert!(!state.keeps_slots());
+        assert!(state.keeps_slots());
         assert_eq!(
             stored_stage(&mut publication.server, name).await,
             Stage::Initializing.to_string()
@@ -1656,7 +1657,6 @@ mod test {
         let resumed = keyed_state(&source, name, false);
         resume(&resumed, REPLICATE, 2).await.unwrap();
         for number in 0..source.shards().len() {
-            assert!(resumed.slot(number).unwrap().existing());
             assert_eq!(
                 resumed.origins(number).unwrap().len(),
                 source.shards().len()
@@ -2021,7 +2021,34 @@ mod test {
     }
 
     #[tokio::test]
-    async fn run_stopped_while_initializing_drops_its_slots_and_row() {
+    async fn run_stopped_while_initializing_keeps_its_slots_and_row() {
+        crate::logger();
+        let mut publication = setup_publication().await;
+        let name = "state_paused_initializing";
+        let source = Cluster::new_test(&config());
+        source.launch();
+        let shards = source.shards().len() as i64;
+        remove_resumable(&mut publication.server, name).await;
+
+        let state = keyed_state(&source, name, false);
+        start(&state, 1).await.unwrap();
+        state.create_slots(&CancellationToken::new()).await.unwrap();
+        assert!(state.keeps_slots());
+        state.cancel_run().await.unwrap();
+        assert_eq!(slot_count(&mut publication.server, name).await, shards);
+        assert_eq!(resharding_rows(&mut publication.server, name).await, 1);
+
+        state.abort_run(CommandKind::Replicate, None).await.unwrap();
+        wait_until_removed(&mut publication.server, name).await;
+        assert_eq!(resharding_rows(&mut publication.server, name).await, 0);
+
+        remove_resumable(&mut publication.server, name).await;
+        source.shutdown();
+        publication.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn non_resumable_run_stopped_while_initializing_drops_its_slots_and_row() {
         crate::logger();
         let mut publication = setup_publication().await;
         let name = "state_stopped_initializing";
@@ -2030,7 +2057,7 @@ mod test {
         let shards = source.shards().len() as i64;
         remove_resumable(&mut publication.server, name).await;
 
-        let state = keyed_state(&source, name, false);
+        let state = keyed_state(&source, name, true);
         start(&state, 1).await.unwrap();
         assert!(state.has_run());
         state.create_slots(&CancellationToken::new()).await.unwrap();
@@ -2041,11 +2068,11 @@ mod test {
         assert_eq!(slot_count(&mut publication.server, name).await, 0);
         assert_eq!(resharding_rows(&mut publication.server, name).await, 0);
 
-        let dropped = keyed_state(&source, name, false);
+        let dropped = keyed_state(&source, name, true);
         start(&dropped, 2).await.unwrap();
         drop(dropped);
 
-        let again = keyed_state(&source, name, false);
+        let again = keyed_state(&source, name, true);
         tokio::time::timeout(Duration::from_secs(10), async {
             while let Err(Error::ReshardingLocked { .. }) = start(&again, 3).await {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2090,6 +2117,59 @@ mod test {
             stored_stage(&mut publication.server, name).await,
             Stage::CopyTables.to_string()
         );
+        resumed.cancel_run().await.unwrap();
+        assert_eq!(slot_count(&mut publication.server, name).await, shards);
+        assert_eq!(resharding_rows(&mut publication.server, name).await, 1);
+
+        state.abort_run(CommandKind::Reshard, None).await.unwrap();
+        wait_until_removed(&mut publication.server, name).await;
+        assert_eq!(resharding_rows(&mut publication.server, name).await, 0);
+
+        remove_resumable(&mut publication.server, name).await;
+        source.shutdown();
+        publication.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn initializing_row_resumes_and_creates_missing_slots() {
+        crate::logger();
+        let mut publication = setup_publication().await;
+        let name = "state_init_resume";
+        let source = Cluster::new_test(&config());
+        source.launch();
+        let shards = source.shards().len() as i64;
+        remove_resumable(&mut publication.server, name).await;
+
+        let state = keyed_state(&source, name, false);
+        let store = state.lock_run().await.unwrap();
+        state
+            .start_new_run(&store, RESHARD, TaskId::new(1))
+            .await
+            .unwrap();
+        unlock(&store).await;
+        publication
+            .server
+            .execute_checked(format!(
+                "SELECT pg_create_logical_replication_slot('{name}_0', 'pgoutput')"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_stage(&mut publication.server, name).await,
+            Stage::Initializing.to_string()
+        );
+
+        let mut resumed = keyed_state(&source, name, false);
+        resumed.mode = RunMode::Resume;
+        resume(&resumed, RESHARD, 2).await.unwrap();
+        assert!(resumed.has_run());
+        assert!(!resumed.has_slots());
+        resumed
+            .create_slots(&CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(slot_count(&mut publication.server, name).await, shards);
+        assert!(resumed.keeps_slots());
         resumed.cancel_run().await.unwrap();
         assert_eq!(slot_count(&mut publication.server, name).await, shards);
         assert_eq!(resharding_rows(&mut publication.server, name).await, 1);

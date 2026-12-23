@@ -214,16 +214,6 @@ impl ReshardingRecord {
             .validate_equal(config)
             .map_err(RecordMismatch::Config)
     }
-
-    pub(crate) fn resumable(&self) -> Result<(), Error> {
-        if self.stage == Stage::Initializing {
-            return Err(Error::ReshardingNotResumable {
-                key: self.key.to_string(),
-                stage: self.stage.to_string(),
-            });
-        }
-        Ok(())
-    }
 }
 
 fn command_text(command: &ReshardingCommand) -> String {

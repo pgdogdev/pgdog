@@ -20,7 +20,6 @@ const SHOW_REPLICATION_SLOTS_LAYOUT: &[(&str, &str)] = &[
     ("lag", "TEXT"),
     ("lag_bytes", "INT8"),
     ("temporary", "BOOL"),
-    ("existing", "BOOL"),
     ("last_transaction", "TEXT"),
     ("last_transaction_ms", "INT8"),
     ("task_id", "INT8"),
@@ -70,7 +69,6 @@ async fn test_show_replication_slots_tracks_named_stream_until_stopped() {
     let row = poll("the named replication slot", || slot_row(&admin)).await;
     assert_eq!(row.get::<String, _>("database_name"), "pgdog");
     assert!(!row.get::<bool, _>("temporary"));
-    assert!(row.get::<bool, _>("existing"));
 
     let before: String = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
         .fetch_one(&direct)
