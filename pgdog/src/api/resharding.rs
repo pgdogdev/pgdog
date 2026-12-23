@@ -10,15 +10,15 @@ use std::time::Duration;
 use tracing::warn;
 
 use crate::api::copy_data::CopyDataTask;
-use crate::api::replication::{CutoverMode, ReplicationTask};
+use crate::api::replication::ReplicationTask;
 use crate::api::schema_sync::{SchemaSyncPhase, SchemaSyncTask};
 use crate::api::synchronize_tables::SynchronizeTablesTask;
 use crate::api::task::TaskContext;
 use crate::api::{ReshardingError, Task, run_task};
 use crate::backend::replication::logical::resharding_state::ReshardingState;
-use crate::backend::replication::logical::run::ReshardingCommand;
+use crate::backend::replication::logical::run::ReshardOptions;
 use crate::config::config;
-use pgdog_stats::{ReshardDefinition, ReshardStatus, ReshardingId, TaskDefinition};
+use pgdog_stats::{ReshardDefinition, ReshardStatus, TaskDefinition};
 
 /// Run the full migration from a source database to a target.
 /// Restore pre-data schema, copy data, restore post-data schema, then synchronize tables.
@@ -26,25 +26,7 @@ use pgdog_stats::{ReshardDefinition, ReshardStatus, ReshardingId, TaskDefinition
 #[derive(Debug, bon::Builder)]
 pub(crate) struct ReshardTask {
     pub(crate) state: ReshardingState,
-    /// Skip the pre- and post-data schema sync.
-    #[builder(default)]
-    pub(crate) skip_schema_sync: bool,
-    /// Only replicate; skip the initial data copy.
-    #[builder(default)]
-    pub(crate) replicate_only: bool,
-    /// Only copy data; skip replication.
-    #[builder(default)]
-    pub(crate) sync_only: bool,
-    /// Cut over automatically once replication has caught up, instead of
-    /// waiting for an operator `CUTOVER`. Set by the reshard flow.
-    #[builder(default)]
-    pub(crate) auto_cutover: bool,
-    /// Copy only the publication's tables instead of the whole database:
-    /// schema sync creates just those tables, referenced tables must exist
-    /// on the destination, and replication never cuts over.
-    #[builder(default)]
-    pub(crate) tables_only: bool,
-    pub(crate) resumed: Option<ReshardingId>,
+    pub(crate) options: ReshardOptions,
 }
 
 impl Task for ReshardTask {
@@ -59,31 +41,33 @@ impl Task for ReshardTask {
     fn definition(&self) -> impl Into<TaskDefinition> {
         ReshardDefinition {
             databases: self.state.databases(),
-            skip_schema_sync: self.skip_schema_sync,
-            replicate_only: self.replicate_only,
-            sync_only: self.sync_only,
-            auto_cutover: self.auto_cutover,
+            skip_schema_sync: self.options.skip_schema_sync,
+            replicate_only: self.options.replicate_only,
+            sync_only: self.options.sync_only,
+            auto_cutover: self.options.auto_cutover,
             cleanup_on_cancel: self.state.cleanup_on_cancel(),
-            resumed: self.resumed,
+            run: self.state.run_id(),
+            resume: self.state.resumed(),
         }
     }
 
     async fn run(self, ctx: TaskContext<Self>) -> Result<(), ReshardingError> {
         let cancel = ctx.cancellation_token();
-        let cutover = self.cutover_mode();
-        let command = self.command();
+        let options = self.options;
+        let cutover = options.cutover_mode();
         let mut state = self.state;
-        state.resume_or_start_run(command, ctx.root_id()).await?;
         let schema_sync = SchemaSyncTask::builder()
-            .publication_tables_only(self.tables_only)
+            .publication_tables_only(options.tables_only)
             .databases(state.databases())
             .publication(state.publication.clone());
 
         let mut copied = false;
         let mut result: Result<(), ReshardingError> = Box::pin(async {
+            state.claim_run(ctx.root_id()).await?;
+
             // Pre-data schema sync, unless skipped. It runs inside the cleanup
             // guard below, so a failure here also reaches the cleanup.
-            if !self.skip_schema_sync {
+            if !options.skip_schema_sync {
                 ctx.set_status(ReshardStatus::SchemaSync);
                 ctx.run(
                     schema_sync
@@ -101,10 +85,10 @@ impl Task for ReshardTask {
             }
 
             // Replicate-only continues an earlier copy.
-            copied = self.replicate_only;
+            copied = options.replicate_only;
 
             // Copy the data, unless replicate-only.
-            if !self.replicate_only {
+            if !options.replicate_only {
                 ctx.set_status(ReshardStatus::SyncingData);
                 ctx.run(
                     CopyDataTask::builder()
@@ -120,19 +104,19 @@ impl Task for ReshardTask {
             // second half of schema sync, after the bulk load.
             // It reuses dump schema from the earlier schema_sync
             // calls if they were executed.
-            if !self.skip_schema_sync {
+            if !options.skip_schema_sync {
                 ctx.set_status(ReshardStatus::FinalizingSchema);
                 ctx.run(
                     schema_sync
                         .clone()
                         .phase(SchemaSyncPhase::Post)
-                        .ignore_errors(self.replicate_only)
+                        .ignore_errors(options.replicate_only)
                         .build(),
                 )
                 .await?;
             }
 
-            if !self.replicate_only {
+            if !options.replicate_only {
                 ctx.set_status(ReshardStatus::SynchronizingTables);
                 ctx.run(SynchronizeTablesTask {
                     state: state.clone(),
@@ -141,7 +125,7 @@ impl Task for ReshardTask {
             }
 
             // Replication, unless sync-only.
-            if !self.sync_only {
+            if !options.sync_only {
                 // data_sync / schema sync can run for hours; pools may have
                 // reloaded. Re-fetch live cluster refs before replicating.
                 state.reload()?;
@@ -158,7 +142,7 @@ impl Task for ReshardTask {
                         .state(state.clone())
                         .cutover(cutover)
                         .schema_sync(schema_sync.clone())
-                        .validate(!self.skip_schema_sync && !self.replicate_only)
+                        .validate(!options.skip_schema_sync && !options.replicate_only)
                         .build()
                         .run_inline(&ctx),
                 )
@@ -179,7 +163,7 @@ impl Task for ReshardTask {
             }
         } else {
             // Without replication, a later run need these slots to stay.
-            if self.sync_only {
+            if options.sync_only {
                 state.forget_slots();
             }
             if let Err(err) = state.close_run().await {
@@ -187,7 +171,7 @@ impl Task for ReshardTask {
             }
         }
 
-        if self.tables_only && copied {
+        if options.tables_only && copied {
             // There's no cutover, so run the cutover phase here to set the
             // tables' sequences. It's a separate task because a stop cancels
             // this one and every subtask.
@@ -204,28 +188,5 @@ impl Task for ReshardTask {
         }
 
         result
-    }
-}
-
-impl ReshardTask {
-    /// Copying only some tables never cuts over: a cutover swaps whole databases.
-    fn cutover_mode(&self) -> CutoverMode {
-        if self.tables_only {
-            CutoverMode::Disabled
-        } else if self.auto_cutover {
-            CutoverMode::Auto
-        } else {
-            CutoverMode::Manual
-        }
-    }
-
-    fn command(&self) -> ReshardingCommand {
-        ReshardingCommand::Reshard {
-            skip_schema_sync: self.skip_schema_sync,
-            replicate_only: self.replicate_only,
-            sync_only: self.sync_only,
-            auto_cutover: self.auto_cutover,
-            tables_only: self.tables_only,
-        }
     }
 }

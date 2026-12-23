@@ -76,7 +76,9 @@ pub struct ReplicationDefinition {
     #[serde(default = "crate::task::reshard::default_cleanup_on_cancel")]
     pub cleanup_on_cancel: bool,
     #[serde(default)]
-    pub resumed: Option<ReshardingId>,
+    pub run: Option<ReshardingId>,
+    #[serde(default)]
+    pub resume: bool,
 }
 
 /// Stages of logical replication, reported as the task's status.

@@ -196,8 +196,7 @@ async fn resume_finishes_prepared_copy_transactions() -> Result<(), Box<dyn std:
         paused.stop_run().await?;
         let before = copy_left(&mut dest_server, run).await?;
 
-        let mut resumed = state(RunMode::Resume)?;
-        resumed.validate_resumed_run(CommandKind::Reshard, None).await?;
+        let resumed = state(RunMode::Resume)?;
         open_copy_run(&resumed).await?;
         let after = copy_left(&mut dest_server, run).await?;
         let main_rows = count(&mut dest_server, &format!("FROM {schema}.main")).await?;

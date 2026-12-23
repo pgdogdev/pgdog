@@ -19,7 +19,9 @@ pub struct ReshardDefinition {
     #[serde(default = "default_cleanup_on_cancel")]
     pub cleanup_on_cancel: bool,
     #[serde(default)]
-    pub resumed: Option<ReshardingId>,
+    pub run: Option<ReshardingId>,
+    #[serde(default)]
+    pub resume: bool,
 }
 
 pub(crate) fn default_cleanup_on_cancel() -> bool {

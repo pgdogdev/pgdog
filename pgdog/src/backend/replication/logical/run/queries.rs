@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 
-use pgdog_stats::ReshardingId;
+use pgdog_stats::{ReshardingId, TaskId};
 
 use super::{ReshardingKey, ReshardingRecord, Stage, TaskOwner};
 use crate::backend::server::ServerRequest;
@@ -222,7 +222,7 @@ impl Query for InsertRow {
             text(&serde_json::to_string(&row.config).expect("config snapshot is valid JSON")),
             text(row.owner.instance_id.as_str()),
             text(&row.owner.run_id.to_string()),
-            text(&row.owner.task_id.to_string()),
+            task_id(row.owner.task_id),
             text(&row.format_version.to_string()),
             text(&row.id.to_string()),
             text(&utc(row.started_at)),
@@ -275,8 +275,31 @@ impl Query for ResumeRow {
             text(&update.id.to_string()),
             text(update.owner.instance_id.as_str()),
             text(&update.owner.run_id.to_string()),
-            text(&update.owner.task_id.to_string()),
+            task_id(update.owner.task_id),
             text(&utc(update.resumed_at)),
+        ]
+    }
+}
+
+pub(super) struct SetTask;
+
+pub(super) struct TaskUpdate {
+    pub(super) id: ReshardingId,
+    pub(super) task_id: TaskId,
+}
+
+impl Query for SetTask {
+    const SQL: &'static str = "
+        UPDATE pgdog.resharding
+        SET task_id = $2::bigint
+        WHERE id = $1::uuid";
+
+    type Params<'a> = TaskUpdate;
+
+    fn params(update: TaskUpdate) -> Vec<Parameter> {
+        vec![
+            text(&update.id.to_string()),
+            text(&update.task_id.to_string()),
         ]
     }
 }
@@ -323,6 +346,10 @@ impl Query for DeleteKey {
 
 pub(super) fn text(value: &str) -> Parameter {
     Parameter::new(value.as_bytes())
+}
+
+fn task_id(task_id: Option<TaskId>) -> Parameter {
+    task_id.map_or_else(Parameter::new_null, |id| text(&id.to_string()))
 }
 
 fn key_params(key: &ReshardingKey) -> [Parameter; 3] {

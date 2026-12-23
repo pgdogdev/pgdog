@@ -12,7 +12,7 @@ use super::logical::Error;
 use super::logical::publisher::Table;
 use super::logical::publisher::replication_progress::ReplicationProgress;
 use super::logical::resharding_state::ReshardingState;
-use super::logical::run::ReshardingCommand;
+use super::logical::run::{ReshardOptions, ReshardingCommand};
 use super::logical::run::copy::CopyMarkers;
 use super::logical::run::replication::prepare_replication;
 use crate::{
@@ -134,14 +134,13 @@ async fn replicate_until_caught_up(
 }
 
 async fn open_copy_run(state: &ReshardingState) -> Result<(), Error> {
-    let command = ReshardingCommand::Reshard {
+    let command = ReshardingCommand::Reshard(ReshardOptions {
         skip_schema_sync: true,
-        replicate_only: false,
-        sync_only: false,
-        auto_cutover: false,
-        tables_only: false,
-    };
-    Box::pin(state.resume_or_start_run(command, pgdog_stats::TaskId::new(1))).await
+        ..Default::default()
+    });
+    let mut state = state.clone();
+    Box::pin(state.resume_or_start_run(command, None)).await?;
+    state.claim_run(pgdog_stats::TaskId::new(1)).await
 }
 
 async fn copy_table(
@@ -918,17 +917,24 @@ async fn copy_data_task(
     schema: &str,
     destination: &str,
 ) -> Result<(TaskWaiter<(), ReshardingError>, ReshardingState), Box<dyn std::error::Error>> {
-    let state = ReshardingState::builder()
+    let mut state = ReshardingState::builder()
         .source(schema)
         .destination(destination)
         .publication(schema)
         .maybe_replication_slot(Some(schema.into()))
         .build()?;
+    let options = ReshardOptions {
+        skip_schema_sync: true,
+        ..Default::default()
+    };
+    state
+        .resume_or_start_run(ReshardingCommand::Reshard(options), None)
+        .await?;
 
     let task = run_task(
         ReshardTask::builder()
             .state(state.clone())
-            .skip_schema_sync(true)
+            .options(options)
             .build(),
     );
 
@@ -1124,13 +1130,20 @@ async fn tables_only_copies_and_replicates_one_table() -> Result<(), Box<dyn std
             .await?;
         let mut dest_server = dest.primary(0, &LbRequest::default()).await?;
 
-        let state = ReshardingState::builder()
+        let mut state = ReshardingState::builder()
             .source(schema)
             .destination(destination)
             .publication(schema)
             .maybe_replication_slot(Some(schema.into()))
             .build()?;
-        let task = run_task(ReshardTask::builder().state(state).tables_only(true).build());
+        let options = ReshardOptions {
+            tables_only: true,
+            ..Default::default()
+        };
+        state
+            .resume_or_start_run(ReshardingCommand::Reshard(options), None)
+            .await?;
+        let task = run_task(ReshardTask::builder().state(state).options(options).build());
         let id = task.id();
 
         wait_for_reshard_status(

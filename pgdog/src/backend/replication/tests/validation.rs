@@ -13,6 +13,7 @@ use crate::api::{
     schema_sync::SchemaSyncBuilder,
 };
 use crate::backend::maintenance_mode;
+use crate::backend::replication::logical::run::ReplicateOptions;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -25,15 +26,22 @@ struct FkValidation {
 }
 
 impl FkValidation {
-    fn start(&self, cutover: CutoverMode) -> TaskWaiter<(), Error> {
-        run_task(
+    async fn start(&self, cutover: CutoverMode) -> Result<TaskWaiter<(), Error>, Error> {
+        let mut state = self.state.clone();
+        let options = ReplicateOptions {
+            auto_cutover: cutover == CutoverMode::Auto,
+        };
+        state
+            .resume_or_start_run(ReshardingCommand::Replicate(options), None)
+            .await?;
+        Ok(run_task(
             ReplicationTask::builder()
-                .state(self.state.clone())
+                .state(state)
+                .cutover(options.cutover_mode())
                 .schema_sync(self.schema_sync.clone())
                 .validate(true)
-                .cutover(cutover)
                 .build(),
-        )
+        ))
     }
 }
 
@@ -249,7 +257,7 @@ async fn test_replication_fk_inconsistent_validation() -> TestResult {
         PostDataValidationStage::DuringReplication,
         true,
         async |fixture| {
-            let outcome = fixture.start(CutoverMode::Manual).await;
+            let outcome = fixture.start(CutoverMode::Manual).await?.await;
             assert!(
                 is_fk_violation(&outcome),
                 "validation did not reject the orphan with a foreign key error: {outcome:?}"
@@ -280,7 +288,7 @@ async fn post_data_validation_off_does_not_validate() -> TestResult {
         PostDataValidationStage::Off,
         true,
         async |fixture| {
-            let task = fixture.start(CutoverMode::Manual);
+            let task = fixture.start(CutoverMode::Manual).await?;
             let id = task.id();
             wait_for_replication_status(id, ReplicationStatus::Replicating).await?;
             assert_eq!(validation_tasks(id), Vec::<TaskProgress>::new());
@@ -307,7 +315,7 @@ async fn post_data_validation_before_cutover_stops_migration() -> TestResult {
         PostDataValidationStage::BeforeCutover,
         true,
         async |fixture| {
-            let task = fixture.start(CutoverMode::Auto);
+            let task = fixture.start(CutoverMode::Auto).await?;
             let id = task.id();
             let outcome = tokio::time::timeout(Duration::from_secs(120), task).await?;
             assert!(
@@ -332,7 +340,7 @@ async fn post_data_validation_after_cutover_keeps_replicating() -> TestResult {
         PostDataValidationStage::AfterCutover,
         true,
         async |fixture| {
-            let task = fixture.start(CutoverMode::Auto);
+            let task = fixture.start(CutoverMode::Auto).await?;
             let id = task.id();
             wait_for_replication_status(id, ReplicationStatus::ReverseReplicating).await?;
             let failed = wait_for_validation(id, |validations| {
@@ -391,7 +399,7 @@ async fn post_data_validation_during_replication_gates_cutover() -> TestResult {
             ))
             .await?;
 
-            let task = fixture.start(CutoverMode::Auto);
+            let task = fixture.start(CutoverMode::Auto).await?;
             let id = task.id();
             wait_for_replication_lag(id).await?;
             tokio::time::sleep(Duration::from_millis(

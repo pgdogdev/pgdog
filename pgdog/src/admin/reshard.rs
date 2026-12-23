@@ -5,7 +5,7 @@ use tracing::info;
 use crate::api::abort_resharding::AbortReshardingTask;
 use crate::api::resharding::ReshardTask;
 use crate::api::run_task;
-use crate::backend::replication::logical::run::RunMode;
+use crate::backend::replication::logical::run::{ReshardOptions, ReshardingCommand, RunMode};
 use crate::backend::replication::resharding_state::ReshardingState;
 use pgdog_stats::CommandKind;
 
@@ -68,22 +68,22 @@ impl Command for Reshard {
             .mode(self.mode)
             .build()?;
         abort_if_requested!(self, state, CommandKind::Reshard);
-        let resumed = state
-            .validate_resumed_run(CommandKind::Reshard, self.replication_slot.as_deref())
-            .await?;
+        let options = ReshardOptions {
+            auto_cutover: true,
+            ..Default::default()
+        };
+        Box::pin(state.resume_or_start_run(
+            ReshardingCommand::Reshard(options),
+            self.replication_slot.as_deref(),
+        ))
+        .await?;
+        let task = ReshardTask::builder().state(state).options(options).build();
         info!(
             r#"resharding "{}" to "{}", publication="{}""#,
             self.from_database, self.to_database, self.publication
         );
 
-        let task_id = run_task(
-            ReshardTask::builder()
-                .state(state)
-                .auto_cutover(true)
-                .maybe_resumed(resumed)
-                .build(),
-        )
-        .id();
+        let task_id = run_task(task).id();
 
         let mut dr = DataRow::new();
         dr.add(task_id.to_string());

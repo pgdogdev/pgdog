@@ -24,8 +24,8 @@ use crate::backend::replication::logical::publisher::replication_stream::{
 };
 use crate::backend::replication::logical::publisher::{Lsn, Permanent, ReplicationSlot, Table};
 use crate::backend::replication::logical::resharding_state::ReshardingState;
-use crate::backend::replication::logical::run::ReshardingCommand;
 use crate::backend::replication::logical::run::replication::prepare_replication;
+use crate::backend::replication::logical::run::{ReplicateOptions, ReshardOptions};
 use crate::backend::replication::logical::subscriber::replication_origin::ReplicationOrigin;
 use crate::backend::schema::sync::SchemaSyncError;
 use crate::backend::{
@@ -39,7 +39,7 @@ use pgdog_config::resharding::PostDataValidationStage;
 use pgdog_stats::{
     Databases, MissedRows, ReplicationClusterDefinition, ReplicationClusterStatus,
     ReplicationCutoverReason, ReplicationDefinition, ReplicationShardDefinition,
-    ReplicationShardStatus, ReplicationStatus, ReshardingDirection, ReshardingId, TaskDefinition,
+    ReplicationShardStatus, ReplicationStatus, ReshardingDirection, TaskDefinition,
 };
 use tracing::{error, info, warn};
 
@@ -56,6 +56,29 @@ pub(crate) enum CutoverMode {
     Disabled,
 }
 
+impl ReshardOptions {
+    /// Copying only some tables never cuts over: a cutover swaps whole databases.
+    pub(crate) fn cutover_mode(&self) -> CutoverMode {
+        if self.tables_only {
+            CutoverMode::Disabled
+        } else if self.auto_cutover {
+            CutoverMode::Auto
+        } else {
+            CutoverMode::Manual
+        }
+    }
+}
+
+impl ReplicateOptions {
+    pub(crate) fn cutover_mode(&self) -> CutoverMode {
+        if self.auto_cutover {
+            CutoverMode::Auto
+        } else {
+            CutoverMode::Manual
+        }
+    }
+}
+
 #[derive(Debug, bon::Builder)]
 pub(crate) struct ReplicationTask {
     state: ReshardingState,
@@ -63,7 +86,6 @@ pub(crate) struct ReplicationTask {
     cutover: CutoverMode,
     schema_sync: SchemaSyncBuilder,
     validate: bool,
-    resumed: Option<ReshardingId>,
 }
 
 /// Executes the whole replication process. It runs a replication until a cutover,
@@ -91,7 +113,8 @@ impl Task for ReplicationTask {
             databases: self.state.databases(),
             auto_cutover: self.cutover == CutoverMode::Auto,
             cleanup_on_cancel: self.state.cleanup_on_cancel(),
-            resumed: self.resumed,
+            run: self.state.run_id(),
+            resume: self.state.resumed(),
         }
     }
 
@@ -149,7 +172,6 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
             cutover,
             schema_sync,
             validate,
-            resumed: _,
         } = task;
         let validation_stage = if validate {
             config().config.resharding.post_data_validation
@@ -175,14 +197,11 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
     /// forward phase returns [`Error::ReplicationAborted`].
     async fn run(mut self, ctx: &TaskContext<T>) -> Result<(), Error> {
         let cancel = ctx.cancellation_token();
-        if !self.state.has_run() {
-            let command = ReshardingCommand::Replicate {
-                auto_cutover: self.cutover == CutoverMode::Auto,
-            };
-            self.state.resume_or_start_run(command, ctx.root_id()).await?;
-        }
         let state = self.state.clone();
-        let result = self.replicate_loop(ctx, self.cutover).await;
+        let result = match self.state.claim_run(ctx.root_id()).await {
+            Ok(()) => self.replicate_loop(ctx, self.cutover).await,
+            Err(err) => Err(err),
+        };
         self.resume_traffic().await;
 
         let cancelled = cancel.is_cancelled();

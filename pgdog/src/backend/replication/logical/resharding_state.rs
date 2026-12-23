@@ -350,15 +350,15 @@ impl ReshardingState {
     }
 
     pub(crate) async fn resume_or_start_run(
-        &self,
+        &mut self,
         command: ReshardingCommand,
-        task_id: TaskId,
+        slot: Option<&str>,
     ) -> Result<(), Error> {
         let resume = self.mode == RunMode::Resume;
         let StoredRunRecord { store, record, .. } = if resume {
-            Box::pin(self.resume_run(command, task_id)).await?
+            Box::pin(self.resume_run(command, slot)).await?
         } else {
-            Box::pin(self.start_new_run(command, task_id)).await?
+            Box::pin(self.start_new_run(command)).await?
         };
         let key = store.key();
         info!(
@@ -368,10 +368,9 @@ impl ReshardingState {
         );
         run::scan::check_other_runs(store.address(), key).await;
 
-        let store = Arc::new(store);
-        store.start_heartbeat(task_id);
+        self.slot_name = record.slot_name.clone();
         self.inner.lock().run = Some(ActiveRun {
-            store,
+            store: Arc::new(store),
             destination: self.destination.clone(),
             keep_on_stop: !self.mode.cleanup_on_cancel(),
             record,
@@ -379,11 +378,29 @@ impl ReshardingState {
         Ok(())
     }
 
-    async fn start_new_run(
-        &self,
-        command: ReshardingCommand,
-        task_id: TaskId,
-    ) -> Result<StoredRunRecord, Error> {
+    pub(crate) async fn claim_run(&self, task_id: TaskId) -> Result<(), Error> {
+        let (store, id) = match &self.inner.lock().run {
+            Some(run) if run.record.owner.task_id == Some(task_id) => return Ok(()),
+            Some(run) => (Arc::clone(&run.store), run.record.id),
+            None => return Err(Error::NoResharding(self.run_key().to_string())),
+        };
+        store.set_task(id, task_id).await?;
+        store.start_heartbeat(task_id);
+        if let Some(run) = &mut self.inner.lock().run {
+            run.record.owner.task_id = Some(task_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_id(&self) -> Option<ReshardingId> {
+        self.inner.lock().run.as_ref().map(|run| run.record.id)
+    }
+
+    pub(crate) fn resumed(&self) -> bool {
+        self.mode == RunMode::Resume
+    }
+
+    async fn start_new_run(&self, command: ReshardingCommand) -> Result<StoredRunRecord, Error> {
         if let Some(stored) = self.locate_run_record().await? {
             unlock(&stored.store).await;
             return Err(Error::ReshardingExists {
@@ -407,7 +424,7 @@ impl ReshardingState {
                 slot_name: self.slot_name.clone(),
                 stage: Stage::Initializing,
                 config: self.config_snapshot()?,
-                owner: TaskOwner::current(task_id),
+                owner: TaskOwner::current(),
                 format_version: FORMAT_VERSION,
                 started_at: std::time::SystemTime::now(),
                 resumed_at: None,
@@ -426,7 +443,7 @@ impl ReshardingState {
     async fn resume_run(
         &self,
         command: ReshardingCommand,
-        task_id: TaskId,
+        slot: Option<&str>,
     ) -> Result<StoredRunRecord, Error> {
         let key = self.run_key();
         let mut stored = self
@@ -439,7 +456,7 @@ impl ReshardingState {
             record.validate_resume(
                 stored.cluster,
                 command,
-                &self.slot_name,
+                slot.unwrap_or(&record.slot_name),
                 &self.config_snapshot()?,
             )?;
             let origins = async {
@@ -459,7 +476,7 @@ impl ReshardingState {
             let (slots, origins) = futures::try_join!(slots, origins)?;
             // make sure we finish all the prepared transactions from previous runs
             copy::finish_prepared_transactions(&self.destination, record.id).await?;
-            let owner = TaskOwner::current(task_id);
+            let owner = TaskOwner::current();
             let resumed_at = std::time::SystemTime::now();
             store.resume(record.id, &owner, resumed_at).await?;
             record.owner = owner;
@@ -625,19 +642,6 @@ impl ReshardingState {
         unlock(&stored.store).await;
         stored.record.matches(command, slot)?;
         Ok(stored.record)
-    }
-
-    pub(crate) async fn validate_resumed_run(
-        &mut self,
-        command: CommandKind,
-        slot: Option<&str>,
-    ) -> Result<Option<ReshardingId>, Error> {
-        if self.mode != RunMode::Resume {
-            return Ok(None);
-        }
-        let record = self.stopped_run_record(command, slot).await?;
-        self.slot_name = record.slot_name;
-        Ok(Some(record.id))
     }
 
     /// Force remove data about the run - entry in tables, slots etc.
@@ -808,6 +812,7 @@ impl Display for ReshardingState {
 #[cfg(test)]
 mod test {
     use super::super::publisher::test::{setup_publication, setup_publication_tables};
+    use super::super::run::{ReplicateOptions, ReshardOptions};
     use super::super::run::replication::prepare_replication;
     use super::*;
     use crate::backend::Server;
@@ -1151,9 +1156,8 @@ mod test {
         publication.cleanup().await;
     }
 
-    const REPLICATE: ReshardingCommand = ReshardingCommand::Replicate {
-        auto_cutover: false,
-    };
+    const REPLICATE: ReshardingCommand =
+        ReshardingCommand::Replicate(ReplicateOptions { auto_cutover: false });
 
     fn keyed_state(source: &Cluster, name: &str, cleanup_on_cancel: bool) -> ReshardingState {
         let mut state = state_with_publication(source, name, &format!("{name}_pub"));
@@ -1195,7 +1199,9 @@ mod test {
     }
 
     async fn start(state: &ReshardingState, task_id: u64) -> Result<(), Error> {
-        state.resume_or_start_run(REPLICATE, TaskId::new(task_id)).await
+        let mut state = state.clone();
+        state.resume_or_start_run(REPLICATE, None).await?;
+        state.claim_run(TaskId::new(task_id)).await
     }
 
     async fn resume(
@@ -1206,8 +1212,8 @@ mod test {
         let mut checked = state.clone();
         checked.mode = RunMode::Resume;
         let slot = checked.slot_name.clone();
-        checked.validate_resumed_run(command.kind(), Some(&slot)).await?;
-        checked.resume_or_start_run(command, TaskId::new(task_id)).await
+        checked.resume_or_start_run(command, Some(&slot)).await?;
+        checked.claim_run(TaskId::new(task_id)).await
     }
 
     async fn recreate_keyed_publication(server: &mut Server, name: &str, create: bool) {
@@ -1516,8 +1522,8 @@ mod test {
         source.launch();
         remove_resumable(&mut publication.server, name).await;
 
-        let state = keyed_state(&source, name, true);
-        state.resume_or_start_run(RESHARD, TaskId::new(1)).await.unwrap();
+        let mut state = keyed_state(&source, name, true);
+        state.resume_or_start_run(RESHARD, None).await.unwrap();
         assert_eq!(
             stored_stage(&mut publication.server, name).await,
             Stage::Initializing.to_string()
@@ -1542,13 +1548,13 @@ mod test {
         publication.cleanup().await;
     }
 
-    const RESHARD: ReshardingCommand = ReshardingCommand::Reshard {
+    const RESHARD: ReshardingCommand = ReshardingCommand::Reshard(ReshardOptions {
         skip_schema_sync: false,
         replicate_only: false,
         sync_only: false,
         auto_cutover: false,
         tables_only: false,
-    };
+    });
 
     async fn origin_progress(server: &mut Server, origin: &str) -> String {
         server
@@ -1584,7 +1590,7 @@ mod test {
 
         let other_command = resume(
             &keyed_state(&source, name, false),
-            ReshardingCommand::Replicate { auto_cutover: true },
+            ReshardingCommand::Replicate(ReplicateOptions { auto_cutover: true }),
             2,
         )
         .await;
@@ -1645,7 +1651,7 @@ mod test {
         let mut wrong_slot = keyed_state(&source, name, false);
         wrong_slot.mode = RunMode::Resume;
         let mismatch = wrong_slot
-            .validate_resumed_run(CommandKind::Replicate, Some("other"))
+            .resume_or_start_run(REPLICATE, Some("other"))
             .await;
         assert!(
             matches!(
@@ -1654,16 +1660,13 @@ mod test {
             ),
             "{mismatch:?}"
         );
+        assert!(!wrong_slot.has_run());
 
         let mut checked = keyed_state(&source, name, false);
         checked.slot_name = "other".into();
         checked.mode = RunMode::Resume;
-        checked
-            .validate_resumed_run(CommandKind::Replicate, None)
-            .await
-            .unwrap();
+        checked.resume_or_start_run(REPLICATE, None).await.unwrap();
         assert_eq!(checked.replication_slot(), name);
-        checked.resume_or_start_run(REPLICATE, TaskId::new(2)).await.unwrap();
         assert!(checked.has_run());
         checked.stop_run().await.unwrap();
         assert_eq!(resharding_rows(&mut publication.server, name).await, 1);
@@ -2141,8 +2144,8 @@ mod test {
         let shards = source.shards().len() as i64;
         remove_resumable(&mut publication.server, name).await;
 
-        let state = keyed_state(&source, name, false);
-        state.resume_or_start_run(RESHARD, TaskId::new(1)).await.unwrap();
+        let mut state = keyed_state(&source, name, false);
+        state.resume_or_start_run(RESHARD, None).await.unwrap();
         state.create_slots(&CancellationToken::new()).await.unwrap();
         state.set_stage(Stage::CopyTables).await.unwrap();
         state.stop_run().await.unwrap();
@@ -2183,7 +2186,7 @@ mod test {
 
         let state = keyed_state(&source, name, false);
         let StoredRunRecord { store, .. } = state
-            .start_new_run(RESHARD, TaskId::new(1))
+            .start_new_run(RESHARD)
             .await
             .unwrap();
         unlock(&store).await;

@@ -4,7 +4,7 @@ use tracing::info;
 
 use crate::api::resharding::ReshardTask;
 use crate::api::run_task;
-use crate::backend::replication::logical::run::RunMode;
+use crate::backend::replication::logical::run::{ReshardOptions, ReshardingCommand, RunMode};
 use crate::backend::replication::resharding_state::ReshardingState;
 use pgdog_stats::CommandKind;
 
@@ -80,24 +80,24 @@ impl Command for CopyData {
             .mode(self.mode)
             .build()?;
         abort_if_requested!(self, state, CommandKind::Reshard);
-        let resumed = state
-            .validate_resumed_run(CommandKind::Reshard, self.replication_slot.as_deref())
-            .await?;
+        let options = ReshardOptions {
+            tables_only: self.tables_only,
+            ..Default::default()
+        };
+        Box::pin(state.resume_or_start_run(
+            ReshardingCommand::Reshard(options),
+            self.replication_slot.as_deref(),
+        ))
+        .await?;
+        let task = ReshardTask::builder().state(state).options(options).build();
         info!(
             r#"copy_data "{}" to "{}", publication="{}", tables_only={}"#,
             self.from_database, self.to_database, self.publication, self.tables_only
         );
 
-        let slot_name = state.replication_slot().to_owned();
+        let slot_name = task.state.replication_slot().to_owned();
 
-        let task_id = run_task(
-            ReshardTask::builder()
-                .state(state)
-                .tables_only(self.tables_only)
-                .maybe_resumed(resumed)
-                .build(),
-        )
-        .id();
+        let task_id = run_task(task).id();
 
         let mut dr = DataRow::new();
         dr.add(task_id.to_string()).add(slot_name);

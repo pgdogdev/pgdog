@@ -89,38 +89,52 @@ impl ReshardingKey {
     }
 }
 
+/// The options of a `RESHARD`, `COPY_DATA` or `data-sync` run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReshardOptions {
+    /// Skip the pre- and post-data schema sync.
+    pub(crate) skip_schema_sync: bool,
+    /// Only replicate; skip the initial data copy.
+    pub(crate) replicate_only: bool,
+    /// Only copy data; skip replication.
+    pub(crate) sync_only: bool,
+    /// Cut over automatically once replication has caught up, instead of
+    /// waiting for an operator `CUTOVER`.
+    pub(crate) auto_cutover: bool,
+    /// Copy only the publication's tables instead of the whole database:
+    /// schema sync creates just those tables, referenced tables must exist
+    /// on the destination, and replication never cuts over.
+    pub(crate) tables_only: bool,
+}
+
+/// The options of a `REPLICATE` run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReplicateOptions {
+    /// Cut over automatically once replication has caught up, instead of
+    /// waiting for an operator `CUTOVER`.
+    pub(crate) auto_cutover: bool,
+}
+
 /// The command that started the run, with its options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Display, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum ReshardingCommand {
     #[display("reshard")]
-    Reshard {
-        skip_schema_sync: bool,
-        replicate_only: bool,
-        sync_only: bool,
-        auto_cutover: bool,
-        tables_only: bool,
-    },
+    Reshard(ReshardOptions),
     #[display("replicate")]
-    Replicate { auto_cutover: bool },
+    Replicate(ReplicateOptions),
 }
 
 impl ReshardingCommand {
     pub(crate) fn kind(&self) -> CommandKind {
         match self {
-            Self::Reshard { .. } => CommandKind::Reshard,
-            Self::Replicate { .. } => CommandKind::Replicate,
+            Self::Reshard(_) => CommandKind::Reshard,
+            Self::Replicate(_) => CommandKind::Replicate,
         }
     }
 
     pub(crate) fn copies_data(&self) -> bool {
-        matches!(
-            self,
-            Self::Reshard {
-                replicate_only: false,
-                ..
-            }
-        )
+        matches!(self, Self::Reshard(options) if !options.replicate_only)
     }
 }
 
@@ -148,20 +162,20 @@ pub(crate) enum RecordCluster {
     Source,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Display)]
-#[display("task {task_id} on {instance_id} (run {run_id})")]
+/// The pgdog process that owns the run, and its task once the task starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TaskOwner {
     pub(crate) instance_id: InstanceId,
     pub(crate) run_id: RunId,
-    pub(crate) task_id: TaskId,
+    pub(crate) task_id: Option<TaskId>,
 }
 
 impl TaskOwner {
-    pub(crate) fn current(task_id: TaskId) -> Self {
+    pub(crate) fn current() -> Self {
         Self {
             instance_id: InstanceId::from(crate::util::instance_id().to_owned()),
             run_id: run_id(),
-            task_id,
+            task_id: None,
         }
     }
 }

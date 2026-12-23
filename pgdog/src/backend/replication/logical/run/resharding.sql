@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS pgdog.resharding (
     config JSONB NOT NULL,
     instance_id TEXT NOT NULL,
     run_id UUID NOT NULL,
-    task_id BIGINT NOT NULL,
+    task_id BIGINT,
     format_version INTEGER NOT NULL,
     started_at TIMESTAMP NOT NULL,
     resumed_at TIMESTAMP,

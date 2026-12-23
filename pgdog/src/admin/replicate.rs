@@ -5,7 +5,7 @@ use tracing::info;
 use crate::api::replication::ReplicationTask;
 use crate::api::run_task;
 use crate::api::schema_sync::SchemaSyncTask;
-use crate::backend::replication::logical::run::RunMode;
+use crate::backend::replication::logical::run::{ReplicateOptions, ReshardingCommand, RunMode};
 use crate::backend::replication::resharding_state::ReshardingState;
 use pgdog_stats::CommandKind;
 
@@ -69,9 +69,12 @@ impl Command for Replicate {
             .mode(self.mode)
             .build()?;
         abort_if_requested!(self, state, CommandKind::Replicate);
-        let resumed = state
-            .validate_resumed_run(CommandKind::Replicate, self.replication_slot.as_deref())
-            .await?;
+        let options = ReplicateOptions::default();
+        Box::pin(state.resume_or_start_run(
+            ReshardingCommand::Replicate(options),
+            self.replication_slot.as_deref(),
+        ))
+        .await?;
         info!(
             r#"replicate "{}" to "{}", publication="{}""#,
             self.from_database, self.to_database, self.publication
@@ -85,9 +88,9 @@ impl Command for Replicate {
         let task_id = run_task(
             ReplicationTask::builder()
                 .state(state)
+                .cutover(options.cutover_mode())
                 .schema_sync(schema_sync)
                 .validate(false)
-                .maybe_resumed(resumed)
                 .build(),
         )
         .id();
