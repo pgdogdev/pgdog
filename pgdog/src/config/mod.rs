@@ -48,6 +48,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use once_cell::sync::Lazy;
+use pgdog_stats::histogram::Bounds;
 
 static CONFIG: Lazy<ArcSwap<ConfigAndUsers>> = Lazy::new(|| {
     #[cfg(not(test))]
@@ -83,9 +84,16 @@ pub(crate) fn set(mut config: ConfigAndUsers) -> Result<ConfigAndUsers, Error> {
         // And also moved outside the configuration to the place of
         table.load_centroids()?;
     }
+    query_time_bounds(&config)?;
     CONFIG.store(Arc::new(config.clone()));
     changed::notify(CONFIG.load_full());
     Ok(config)
+}
+
+/// Histogram bounds from `query_time_buckets`; they are latched once at startup.
+pub(crate) fn query_time_bounds(config: &ConfigAndUsers) -> Result<Bounds, Error> {
+    Bounds::try_from_millis(&config.config.general.query_time_buckets)
+        .map_err(|err| Error::ParseError(format!("\"query_time_buckets\" {err}")))
 }
 
 /// Validate sharding key lookup queries with the SQL parser:
@@ -639,5 +647,31 @@ pool_size_primary = 5
         let strict = parse_toml::<Users>(&users).unwrap();
         assert_eq!(strict.value, usual);
         assert_eq!(strict.unknown_fields, ["users.0.unknown_user"]);
+    }
+}
+
+#[cfg(test)]
+mod histogram_bounds_tests {
+    use super::*;
+
+    fn config_from(source: &str) -> ConfigAndUsers {
+        ConfigAndUsers {
+            config: toml::from_str(source).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn rejection(buckets: &str) -> String {
+        let config = config_from(&format!("[general]\nquery_time_buckets = {buckets}\n"));
+        query_time_bounds(&config)
+            .expect_err("should have been rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn test_error_names_the_setting_so_an_operator_can_find_it() {
+        let err = rejection("[1.0, -3.0]");
+        assert!(err.contains("query_time_buckets"), "{err}");
+        assert!(err.contains("-3"), "{err}");
     }
 }

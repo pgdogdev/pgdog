@@ -1,6 +1,10 @@
 //! Open metrics.
 
-use std::ops::Deref;
+use std::{
+    fmt::{self, Write},
+    ops::Deref,
+    sync::Arc,
+};
 
 use crate::config::config;
 use pgdog_config::Role;
@@ -12,6 +16,8 @@ pub(crate) enum MetricType {
     #[default]
     Gauge,
     Counter,
+    /// Renders as `_bucket`/`_sum`/`_count`; carries `MeasurementType::Histogram`.
+    Histogram,
 }
 
 impl std::fmt::Display for MetricType {
@@ -19,6 +25,7 @@ impl std::fmt::Display for MetricType {
         match self {
             Self::Gauge => write!(f, "gauge"),
             Self::Counter => write!(f, "counter"),
+            Self::Histogram => write!(f, "histogram"),
         }
     }
 }
@@ -65,6 +72,43 @@ pub(crate) enum MeasurementType {
     Float(f64),
     Integer(i64),
     Millis(u128),
+    /// Boxed to keep the scalar variants small.
+    Histogram(Box<HistogramMeasurement>),
+}
+
+/// Histogram in seconds. `buckets` are per-bucket; `buckets.len() == bounds.len() + 1`.
+#[derive(Debug, Clone)]
+pub(crate) struct HistogramMeasurement {
+    /// Upper bounds in seconds, ascending. Shared across pools.
+    pub(crate) bounds: Arc<[f64]>,
+    /// Per-bucket (non-cumulative) counts, with the `+Inf` bucket last.
+    pub(crate) buckets: Vec<u64>,
+    /// Sum of all observations, in seconds.
+    pub(crate) sum: f64,
+    /// Total number of observations.
+    pub(crate) count: u64,
+}
+
+impl HistogramMeasurement {
+    pub(crate) fn new(
+        bounds: impl Into<Arc<[f64]>>,
+        per_bucket: impl Into<Vec<u64>>,
+        sum: f64,
+        count: u64,
+    ) -> Self {
+        Self {
+            bounds: bounds.into(),
+            buckets: per_bucket.into(),
+            sum,
+            count,
+        }
+    }
+}
+
+impl From<HistogramMeasurement> for MeasurementType {
+    fn from(value: HistogramMeasurement) -> Self {
+        Self::Histogram(Box::new(value))
+    }
 }
 
 impl From<f64> for MeasurementType {
@@ -181,27 +225,87 @@ impl Measurement {
         }
     }
 
-    pub(crate) fn render(&self, name: &str) -> String {
-        let labels = if self.labels.is_empty() {
-            "".into()
-        } else {
-            let labels = self
-                .labels
-                .iter()
-                .map(|label| format!("{}=\"{}\"", label.key, label.value))
-                .collect::<Vec<_>>();
-            format!("{{{}}}", labels.join(","))
-        };
-        format!(
-            "{}{} {}",
-            name,
-            labels,
-            match self.measurement {
-                MeasurementType::Float(f) => format!("{:.3}", f),
-                MeasurementType::Integer(i) => i.to_string(),
-                MeasurementType::Millis(i) => i.to_string(),
+    /// Write every line of this measurement, each starting with `prefix`.
+    pub(crate) fn render(&self, f: &mut impl Write, prefix: &str, name: &str) -> fmt::Result {
+        let value = match &self.measurement {
+            MeasurementType::Histogram(histogram) => {
+                return self.render_histogram(f, prefix, name, histogram);
             }
-        )
+            MeasurementType::Float(v) => format!("{:.3}", v),
+            MeasurementType::Integer(i) => i.to_string(),
+            MeasurementType::Millis(i) => i.to_string(),
+        };
+
+        write!(f, "{}{}", prefix, name)?;
+        self.render_labels(f, None)?;
+        writeln!(f, " {}", value)
+    }
+
+    /// Render labels, with `extra` appended.
+    fn render_labels(
+        &self,
+        f: &mut impl Write,
+        extra: Option<(&str, &dyn fmt::Display)>,
+    ) -> fmt::Result {
+        if self.labels.is_empty() && extra.is_none() {
+            return Ok(());
+        }
+
+        f.write_char('{')?;
+        let labels = self
+            .labels
+            .iter()
+            .map(|l| (l.key, &l.value as &dyn fmt::Display));
+        for (i, (key, value)) in labels.chain(extra).enumerate() {
+            if i > 0 {
+                f.write_char(',')?;
+            }
+            write!(f, "{}=\"{}\"", key, value)?;
+        }
+        f.write_char('}')
+    }
+
+    /// Render `_bucket` (cumulative, ending `le="+Inf"`), `_sum` and `_count`.
+    fn render_histogram(
+        &self,
+        f: &mut impl Write,
+        prefix: &str,
+        name: &str,
+        histogram: &HistogramMeasurement,
+    ) -> fmt::Result {
+        let mut running = 0u64;
+
+        // zip skips the +Inf bucket; it's written below.
+        for (bound, count) in histogram.bounds.iter().zip(&histogram.buckets) {
+            running = running.saturating_add(*count);
+            write!(f, "{}{}_bucket", prefix, name)?;
+            self.render_labels(f, Some(("le", &format_bound(*bound))))?;
+            writeln!(f, " {}", running)?;
+        }
+
+        write!(f, "{}{}_bucket", prefix, name)?;
+        self.render_labels(f, Some(("le", &"+Inf")))?;
+        writeln!(f, " {}", histogram.count)?;
+
+        write!(f, "{}{}_sum", prefix, name)?;
+        self.render_labels(f, None)?;
+        writeln!(f, " {:.6}", histogram.sum)?;
+
+        write!(f, "{}{}_count", prefix, name)?;
+        self.render_labels(f, None)?;
+        writeln!(f, " {}", histogram.count)
+    }
+}
+
+/// Format a bound with nanosecond precision and no scientific notation.
+fn format_bound(bound: f64) -> String {
+    let formatted = format!("{:.9}", bound);
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+
+    if trimmed.is_empty() {
+        "0".into()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -244,7 +348,7 @@ impl std::fmt::Display for Metric {
         }
 
         for measurement in self.measurements() {
-            writeln!(f, "{}{}", prefix, measurement.render(name))?;
+            measurement.render(f, prefix, name)?;
         }
         Ok(())
     }
@@ -288,6 +392,36 @@ mod test {
         let render = Metric::new(metric).to_string();
         assert_eq!(render.lines().next().unwrap(), "# TYPE pgdog.test gauge");
         assert_eq!(render.lines().last().unwrap(), "pgdog.test 5");
+
+        // Histogram lines need the prefix too. Here because the namespace is global.
+        struct TestHistogram(Measurement);
+
+        impl OpenMetric for TestHistogram {
+            fn name(&self) -> &'static str {
+                "query_time_seconds"
+            }
+
+            fn metric_type(&self) -> MetricType {
+                MetricType::Histogram
+            }
+
+            fn measurements(&self) -> &[Measurement] {
+                std::slice::from_ref(&self.0)
+            }
+        }
+
+        let render = Metric::new(TestHistogram(Measurement::new(test_histogram()))).to_string();
+        assert_eq!(
+            render.lines().next().unwrap(),
+            "# TYPE pgdog.query_time_seconds histogram"
+        );
+        for line in render.lines().filter(|line| !line.starts_with('#')) {
+            assert!(
+                line.starts_with("pgdog.query_time_seconds"),
+                "missing prefix: {}",
+                line
+            );
+        }
     }
 
     #[test]
@@ -300,7 +434,7 @@ mod test {
             measurement: MeasurementType::Integer(42),
         };
 
-        let rendered = measurement.render("pool_clients");
+        let rendered = render(&measurement, "pool_clients");
         assert_eq!(rendered, "pool_clients{role=\"primary\",shard=\"0\"} 42");
     }
 
@@ -311,7 +445,50 @@ mod test {
             measurement: MeasurementType::Float(1.23456),
         };
 
-        let rendered = measurement.render("query_latency_seconds");
+        let rendered = render(&measurement, "query_latency_seconds");
         assert_eq!(rendered, "query_latency_seconds 1.235");
+    }
+
+    fn render(measurement: &Measurement, name: &str) -> String {
+        let mut out = String::new();
+        measurement.render(&mut out, "", name).unwrap();
+        out.trim_end().to_owned()
+    }
+
+    fn test_histogram() -> HistogramMeasurement {
+        // Per-bucket counts 1/2/0, plus 1 in the +Inf bucket.
+        HistogramMeasurement::new(vec![0.001, 0.01, 0.1], [1, 2, 0, 1], 1.5, 4)
+    }
+
+    #[test]
+    fn histogram_render_emits_buckets_sum_and_count() {
+        let measurement = Measurement {
+            labels: vec![Label::new("database", "app")],
+            measurement: test_histogram().into(),
+        };
+
+        let rendered = render(&measurement, "query_time_seconds");
+        let lines: Vec<&str> = rendered.lines().collect();
+
+        assert_eq!(
+            lines,
+            vec![
+                r#"query_time_seconds_bucket{database="app",le="0.001"} 1"#,
+                r#"query_time_seconds_bucket{database="app",le="0.01"} 3"#,
+                r#"query_time_seconds_bucket{database="app",le="0.1"} 3"#,
+                r#"query_time_seconds_bucket{database="app",le="+Inf"} 4"#,
+                r#"query_time_seconds_sum{database="app"} 1.500000"#,
+                r#"query_time_seconds_count{database="app"} 4"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn bound_formatting_avoids_scientific_notation() {
+        assert_eq!(format_bound(0.0001), "0.0001");
+        assert_eq!(format_bound(0.001), "0.001");
+        assert_eq!(format_bound(1.0), "1");
+        assert_eq!(format_bound(30.0), "30");
+        assert_eq!(format_bound(1.1e-6), "0.0000011");
     }
 }

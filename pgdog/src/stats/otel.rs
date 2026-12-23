@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::Lazy;
@@ -14,7 +15,9 @@ use serde::Serialize;
 use crate::util::hostname;
 use pgdog_config::OtelTemporality;
 
-use super::open_metric::{Label, MeasurementType, Metric, MetricType};
+use super::open_metric::{
+    HistogramMeasurement, Label, Measurement, MeasurementType, Metric, MetricType,
+};
 
 static RESOURCE_ATTRIBUTES: Lazy<Vec<KeyValue>> = Lazy::new(resource_attributes);
 
@@ -31,6 +34,43 @@ struct CounterKey {
 /// Previous cumulative values for delta computation.
 static PREV_COUNTERS: Lazy<Mutex<HashMap<CounterKey, f64>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Previous cumulative histograms for delta computation.
+static PREV_HISTOGRAMS: Lazy<Mutex<HashMap<CounterKey, HistogramState>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// One histogram data point (cumulative or delta). Buckets are per-bucket, as OTLP expects.
+#[derive(Clone, Debug, PartialEq)]
+struct HistogramState {
+    buckets: Vec<u64>,
+    sum: f64,
+    count: u64,
+}
+
+impl HistogramState {
+    /// The change since `previous`, or `None` if anything went backwards
+    /// (pool recreated) or the bucket layout differs.
+    fn since(&self, previous: &HistogramState) -> Option<HistogramState> {
+        if self.buckets.len() != previous.buckets.len() {
+            return None;
+        }
+
+        let buckets = self
+            .buckets
+            .iter()
+            .zip(&previous.buckets)
+            .map(|(current, previous)| current.checked_sub(*previous))
+            .collect::<Option<Vec<u64>>>()?;
+        let count = self.count.checked_sub(previous.count)?;
+        let sum = self.sum - previous.sum;
+
+        (sum >= 0.0).then_some(HistogramState {
+            buckets,
+            sum,
+            count,
+        })
+    }
+}
 
 pub(crate) static COUNTERS_START_TIME: Lazy<String> = Lazy::new(now_nanos);
 
@@ -84,6 +124,8 @@ pub(crate) struct OtelMetric {
     pub(crate) gauge: Option<Gauge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sum: Option<Sum>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) histogram: Option<Histogram>,
 }
 
 #[derive(Serialize)]
@@ -109,6 +151,41 @@ pub(crate) struct NumberDataPoint {
     pub(crate) time_unix_nano: String,
     pub(crate) as_double: f64,
     pub(crate) attributes: Vec<KeyValue>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Histogram {
+    /// 1 = DELTA, 2 = CUMULATIVE
+    pub(crate) aggregation_temporality: u32,
+    pub(crate) data_points: Vec<HistogramDataPoint>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HistogramDataPoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) start_time_unix_nano: Option<String>,
+    pub(crate) time_unix_nano: String,
+    #[serde(serialize_with = "u64_to_string")]
+    pub(crate) count: u64,
+    pub(crate) sum: f64,
+    /// Per-bucket counts; one longer than `explicit_bounds`.
+    #[serde(serialize_with = "u64s_to_strings")]
+    pub(crate) bucket_counts: Vec<u64>,
+    /// Upper bounds, excluding `+Inf`.
+    pub(crate) explicit_bounds: Arc<[f64]>,
+    pub(crate) attributes: Vec<KeyValue>,
+}
+
+/// OTLP/JSON encodes 64-bit integers as decimal strings.
+fn u64_to_string<S: serde::Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
+/// Same, for a sequence of 64-bit integers.
+fn u64s_to_strings<S: serde::Serializer>(values: &[u64], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(values.iter().map(u64::to_string))
 }
 
 #[derive(Serialize, Clone)]
@@ -197,12 +274,78 @@ fn percent_decode(s: &str) -> String {
     result
 }
 
-fn measurement_to_f64(m: &MeasurementType) -> f64 {
+/// The scalar value, or `None` for a histogram.
+fn measurement_to_f64(m: &MeasurementType) -> Option<f64> {
     match m {
-        MeasurementType::Float(f) => *f,
-        MeasurementType::Integer(i) => *i as f64,
-        MeasurementType::Millis(ms) => *ms as f64,
+        MeasurementType::Float(f) => Some(*f),
+        MeasurementType::Integer(i) => Some(*i as f64),
+        MeasurementType::Millis(ms) => Some(*ms as f64),
+        MeasurementType::Histogram(_) => None,
     }
+}
+
+/// OTLP's `AggregationTemporality` wire value.
+fn aggregation_temporality(temporality: OtelTemporality) -> u32 {
+    match temporality {
+        OtelTemporality::Delta => 1,
+        OtelTemporality::Cumulative => 2,
+    }
+}
+
+/// A data point's attributes: its own labels, then the resource attributes.
+fn data_point_attributes(labels: &[Label], common_attrs: &[KeyValue]) -> Vec<KeyValue> {
+    labels
+        .iter()
+        .map(|label| KeyValue {
+            key: label.key.to_owned(),
+            value: AttributeValue {
+                string_value: label.value.to_string(),
+            },
+        })
+        .chain(common_attrs.iter().cloned())
+        .collect()
+}
+
+/// Build an OTLP histogram data point. In delta mode, a reset sends nothing.
+fn histogram_data_point(
+    metric_name: &str,
+    measurement: &Measurement,
+    histogram: &HistogramMeasurement,
+    temporality: OtelTemporality,
+    now: &str,
+    common_attrs: &[KeyValue],
+) -> Option<HistogramDataPoint> {
+    let current = HistogramState {
+        buckets: histogram.buckets.clone(),
+        sum: histogram.sum,
+        count: histogram.count,
+    };
+
+    let (state, start_time_unix_nano) = match temporality {
+        OtelTemporality::Cumulative => (current, Some(COUNTERS_START_TIME.clone())),
+        OtelTemporality::Delta => {
+            let key = CounterKey {
+                metric: metric_name.to_owned(),
+                labels: measurement.labels.clone(),
+            };
+            // Like counters, a new series sends its full running total.
+            let state = match PREV_HISTOGRAMS.lock().insert(key, current.clone()) {
+                Some(previous) => current.since(&previous)?,
+                None => current,
+            };
+            (state, None)
+        }
+    };
+
+    Some(HistogramDataPoint {
+        start_time_unix_nano,
+        time_unix_nano: now.to_owned(),
+        count: state.count,
+        sum: state.sum,
+        bucket_counts: state.buckets,
+        explicit_bounds: Arc::clone(&histogram.bounds),
+        attributes: data_point_attributes(&measurement.labels, common_attrs),
+    })
 }
 
 /// Build an `ExportMetricsServiceRequest` from a collection of `Metric` objects.
@@ -228,6 +371,35 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
         .iter()
         .map(|metric| {
             let name = format!("{}.{}", namespace, metric.name());
+
+            // Histograms use `HistogramDataPoint`.
+            if metric.metric_type() == MetricType::Histogram {
+                let data_points = metric
+                    .measurements()
+                    .iter()
+                    .filter_map(|m| {
+                        let MeasurementType::Histogram(ref histogram) = m.measurement else {
+                            return None;
+                        };
+                        histogram_data_point(&name, m, histogram, temporality, now, common_attrs)
+                    })
+                    .collect();
+
+                return OtelMetric {
+                    description: metric.help().map(str::to_owned),
+                    unit: metric
+                        .unit()
+                        .map_or_else(|| "1".into(), |unit| unit.to_string()),
+                    name,
+                    gauge: None,
+                    sum: None,
+                    histogram: Some(Histogram {
+                        aggregation_temporality: aggregation_temporality(temporality),
+                        data_points,
+                    }),
+                };
+            }
+
             let is_counter = metric.metric_type() == MetricType::Counter;
             let is_delta_counter = is_counter && temporality == OtelTemporality::Delta;
             let is_cumulative_counter = is_counter && temporality == OtelTemporality::Cumulative;
@@ -236,7 +408,7 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
                 .measurements()
                 .iter()
                 .filter_map(|m| {
-                    let running_total = measurement_to_f64(&m.measurement);
+                    let running_total = measurement_to_f64(&m.measurement)?;
 
                     let as_double = if is_delta_counter {
                         let key = CounterKey {
@@ -256,30 +428,12 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
                         running_total
                     };
 
-                    let mut attributes: Vec<KeyValue> = m
-                        .labels
-                        .iter()
-                        .map(|label| KeyValue {
-                            key: label.key.to_owned(),
-                            value: AttributeValue {
-                                string_value: label.value.to_string(),
-                            },
-                        })
-                        .collect();
-
-                    attributes.extend(common_attrs.iter().map(|a| KeyValue {
-                        key: a.key.clone(),
-                        value: AttributeValue {
-                            string_value: a.value.string_value.clone(),
-                        },
-                    }));
-
                     Some(NumberDataPoint {
                         start_time_unix_nano: is_cumulative_counter
                             .then(|| COUNTERS_START_TIME.clone()),
                         time_unix_nano: now.to_owned(),
                         as_double,
-                        attributes,
+                        attributes: data_point_attributes(&m.labels, common_attrs),
                     })
                 })
                 .collect();
@@ -288,10 +442,7 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
                 (
                     None,
                     Some(Sum {
-                        aggregation_temporality: match temporality {
-                            OtelTemporality::Delta => 1,
-                            OtelTemporality::Cumulative => 2,
-                        },
+                        aggregation_temporality: aggregation_temporality(temporality),
                         is_monotonic: true,
                         data_points,
                     }),
@@ -308,6 +459,7 @@ pub(crate) fn build_request(metrics: &[&Metric], now: &str) -> ExportMetricsServ
                     .map_or_else(|| "1".into(), |unit| unit.to_string()),
                 gauge,
                 sum,
+                histogram: None,
             }
         })
         .collect();
@@ -647,6 +799,124 @@ mod test {
             let svc = attrs.iter().find(|a| a.key == "service.name").unwrap();
             assert_eq!(svc.value.string_value, "from-svc-name");
         }
+    }
+
+    fn histogram_with(name: &'static str, per_bucket: &[u64], sum: f64, count: u64) -> Metric {
+        Metric::new(PoolMetric {
+            name,
+            measurements: vec![Measurement {
+                labels: vec![Label::new("database", "app")],
+                measurement: HistogramMeasurement::new(vec![0.001, 0.01], per_bucket, sum, count)
+                    .into(),
+            }],
+            help: "Query time",
+            unit: Some(MetricUnit::Seconds),
+            metric_type: MetricType::Histogram,
+        })
+    }
+
+    fn first_histogram_as_json(request: &ExportMetricsServiceRequest) -> serde_json::Value {
+        let metric = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+        assert!(metric.gauge.is_none() && metric.sum.is_none());
+
+        serde_json::to_value(metric.histogram.as_ref().expect("histogram")).expect("serialize")
+    }
+
+    fn histogram_attributes() -> Vec<KeyValue> {
+        data_point_attributes(&[Label::new("database", "app")], &RESOURCE_ATTRIBUTES)
+    }
+
+    #[test]
+    fn cumulative_histogram_sends_running_totals_and_start_time() {
+        let _test_lock = TEST_LOCK.lock();
+
+        use crate::config::{self, ConfigAndUsers};
+
+        let mut cfg = ConfigAndUsers::default();
+        cfg.config.otel.temporality = OtelTemporality::Cumulative;
+        config::set(cfg).expect("set config");
+
+        build_request(
+            &[&histogram_with("cumulative_hist", &[1, 1, 1], 0.5, 3)],
+            "20",
+        );
+        let request = build_request(
+            &[&histogram_with("cumulative_hist", &[2, 1, 2], 1.5, 5)],
+            "30",
+        );
+
+        config::set(ConfigAndUsers::default()).expect("set config");
+
+        assert_eq!(
+            first_histogram_as_json(&request),
+            json!({
+                "aggregationTemporality": 2,
+                "dataPoints": [{
+                    "startTimeUnixNano": *COUNTERS_START_TIME,
+                    "timeUnixNano": "30",
+                    "count": "5",
+                    "sum": 1.5,
+                    "bucketCounts": ["2", "1", "2"],
+                    "explicitBounds": [0.001, 0.01],
+                    "attributes": histogram_attributes(),
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn delta_histogram_sends_change_without_start_time() {
+        let _test_lock = TEST_LOCK.lock();
+
+        use crate::config::{self, ConfigAndUsers};
+
+        config::set(ConfigAndUsers::default()).expect("set config");
+
+        // Like counters, a new series sends its full running total.
+        let first = build_request(&[&histogram_with("delta_hist", &[1, 1, 1], 0.5, 3)], "20");
+        assert_eq!(
+            first_histogram_as_json(&first)["dataPoints"][0]["count"],
+            "3"
+        );
+
+        let request = build_request(&[&histogram_with("delta_hist", &[2, 1, 2], 1.5, 5)], "30");
+
+        assert_eq!(
+            first_histogram_as_json(&request),
+            json!({
+                "aggregationTemporality": 1,
+                "dataPoints": [{
+                    "timeUnixNano": "30",
+                    "count": "2",
+                    "sum": 1.0,
+                    "bucketCounts": ["1", "0", "1"],
+                    "explicitBounds": [0.001, 0.01],
+                    "attributes": histogram_attributes(),
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn delta_histogram_skips_reset_then_resumes() {
+        let _test_lock = TEST_LOCK.lock();
+
+        use crate::config::{self, ConfigAndUsers};
+
+        config::set(ConfigAndUsers::default()).expect("set config");
+
+        build_request(&[&histogram_with("delta_reset", &[2, 1, 2], 1.5, 5)], "20");
+
+        // Counts went backwards (pool recreated): skip.
+        let request = build_request(&[&histogram_with("delta_reset", &[1, 0, 0], 0.25, 1)], "30");
+        assert_eq!(first_histogram_as_json(&request)["dataPoints"], json!([]));
+
+        // The next export diffs against the post-reset snapshot.
+        let request = build_request(&[&histogram_with("delta_reset", &[1, 1, 0], 0.75, 2)], "40");
+        let point = &first_histogram_as_json(&request)["dataPoints"][0];
+        assert_eq!(point["count"], "1");
+        assert_eq!(point["sum"], 0.5);
+        assert_eq!(point["bucketCounts"], json!(["0", "1", "0"]));
     }
 
     #[test]

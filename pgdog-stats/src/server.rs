@@ -1,3 +1,4 @@
+use crate::histogram::Histogram;
 use crate::memory::MemoryStats;
 use crate::pool::Counts as PoolCounts;
 use crate::state::State;
@@ -119,6 +120,13 @@ impl Add for Counts {
             dml_commands: self.dml_commands.saturating_add(rhs.dml_commands),
         }
     }
+}
+
+/// What a server hands to its pool on check-in.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CheckIn {
+    pub counts: Counts,
+    pub query_time_histogram: Histogram,
 }
 
 /// Server statistics.

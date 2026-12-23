@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub use pgdog_config::pool::{PoolConfig, RoleSpecificConfig};
 
-use crate::{LsnStats, ReplicaLag};
+use crate::{Histogram, LsnStats, ReplicaLag, server::CheckIn};
 
 /// Pool statistics.
 ///
@@ -236,9 +236,17 @@ pub struct Stats {
     last_counts: Counts,
     // Average counts.
     pub averages: Counts,
+    /// Query duration histogram for the pool's lifetime. Never reset.
+    pub query_time_histogram: Histogram,
 }
 
 impl Stats {
+    /// Fold a checked-in server's stats into the pool totals.
+    pub fn check_in(&mut self, stats: CheckIn) {
+        self.counts = self.counts + stats.counts;
+        self.query_time_histogram += stats.query_time_histogram;
+    }
+
     /// Calculate averages.
     pub fn calc_averages(&mut self, time: Duration) {
         let secs = time.as_secs() as usize;
