@@ -7,6 +7,8 @@ use crate::util::sync::worker_pool;
 use crate::{backend::replication::publisher::PublicationTable, net::ErrorResponse};
 
 use super::run::snapshot::ConfigMismatch;
+use super::run::{ReshardingKey, Stage};
+use pgdog_stats::Databases;
 
 #[derive(Debug, Display, Error)]
 pub(crate) enum RecordMismatch {
@@ -19,6 +21,36 @@ pub(crate) enum RecordMismatch {
         _0.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
     )]
     Config(#[error(ignore)] Vec<ConfigMismatch>),
+}
+
+/// Why a resume is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
+pub(crate) enum ResumeRefusal {
+    #[display("the config is not swapped")]
+    ConfigNotSwapped,
+    #[display("the reverse phase cannot resume")]
+    ReversePhase,
+    #[display("the record is on the source before the cutover")]
+    RecordOnSource,
+}
+
+impl ResumeRefusal {
+    /// What the operator must do to continue the run.
+    pub(crate) fn help(&self, databases: &Databases) -> String {
+        let Databases {
+            source,
+            destination,
+        } = databases;
+        match self {
+            Self::ConfigNotSwapped => format!(
+                "swap the [[databases]] entries of \"{source}\" and \"{destination}\" in pgdog.toml and the database names of their users in users.toml"
+            ),
+            Self::ReversePhase => "abort it with WITH (abort)".to_owned(),
+            Self::RecordOnSource => format!(
+                "check that \"{source}\" and \"{destination}\" in pgdog.toml point to the clusters of the run"
+            ),
+        }
+    }
 }
 
 /// The kind of validation failure, decoupled from which table it occurred on.
@@ -295,6 +327,16 @@ pub(crate) enum Error {
 
     #[error("no unfinished resharding {0}")]
     NoResharding(String),
+
+    #[error("resharding {key} cannot resume at stage {stage}: {reason}")]
+    ReshardingNotResumable {
+        key: ReshardingKey,
+        stage: Stage,
+        reason: ResumeRefusal,
+    },
+
+    #[error("resharding {0} has a record on both clusters; delete the stale record by hand")]
+    ReshardingRecordOnBothClusters(ReshardingKey),
 
     #[error(
         "destination shard {shard} has max_prepared_transactions = {max}; the table copy needs at least {required}"

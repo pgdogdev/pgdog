@@ -5,9 +5,10 @@ use derive_more::{Display, FromStr, FromStrError};
 
 use pgdog_stats::{CommandKind, Databases, InstanceId, ReshardingId, RunId, TaskId, run_id};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use super::publisher::{Permanent, ReplicationSlot};
-use super::{Error, RecordMismatch};
+use super::{Error, RecordMismatch, ResumeRefusal};
 use crate::backend::{
     Cluster,
     pool::{Address, LbRequest},
@@ -132,10 +133,19 @@ pub(crate) enum Stage {
     Initializing,
     CopyTables,
     Replication,
+    Cutover,
+    ReverseReplication,
 }
 
 fn format_error(err: FromStrError) -> Error {
     Error::ReshardingFormat(err.to_string())
+}
+
+/// The cluster that holds the record of a run, by the names in the current config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordCluster {
+    Destination,
+    Source,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Display)]
@@ -192,27 +202,55 @@ impl ReshardingRecord {
         }
     }
 
-    pub(crate) fn check_resumed(
+    /// Refuse a resume of this record, found on `cluster`, by `command` with
+    /// `slot_name` and `config`. A refusal by stage logs what the operator must do.
+    pub(crate) fn validate_resume(
         &self,
+        cluster: RecordCluster,
         command: ReshardingCommand,
         slot_name: &str,
         config: &ConfigSnapshot,
-    ) -> Result<(), RecordMismatch> {
+    ) -> Result<(), Error> {
+        let refusal = match (cluster, self.stage) {
+            (RecordCluster::Destination, Stage::ReverseReplication) => {
+                Some(ResumeRefusal::ConfigNotSwapped)
+            }
+            (RecordCluster::Destination, _) => None,
+            (RecordCluster::Source, Stage::Cutover | Stage::ReverseReplication) => {
+                Some(ResumeRefusal::ReversePhase)
+            }
+            (RecordCluster::Source, _) => Some(ResumeRefusal::RecordOnSource),
+        };
+        if let Some(reason) = refusal {
+            warn!(
+                "resharding {} cannot resume at stage {}: {reason}; {}",
+                self.key,
+                self.stage,
+                reason.help(&self.key.databases)
+            );
+            return Err(Error::ReshardingNotResumable {
+                key: self.key.clone(),
+                stage: self.stage,
+                reason,
+            });
+        }
         if self.command != command {
             return Err(RecordMismatch::Command {
                 stored: command_text(&self.command),
                 given: command_text(&command),
-            });
+            }
+            .into());
         }
         if self.slot_name != slot_name {
             return Err(RecordMismatch::Slot {
                 stored: self.slot_name.clone(),
                 given: slot_name.to_owned(),
-            });
+            }
+            .into());
         }
         self.config
             .validate_equal(config)
-            .map_err(RecordMismatch::Config)
+            .map_err(|err| RecordMismatch::Config(err).into())
     }
 }
 
@@ -251,6 +289,8 @@ mod test {
             (Stage::Initializing, "initializing"),
             (Stage::CopyTables, "copy_tables"),
             (Stage::Replication, "replication"),
+            (Stage::Cutover, "cutover"),
+            (Stage::ReverseReplication, "reverse_replication"),
         ];
         for (stage, text) in stages {
             assert_eq!(stage.to_string(), text);
@@ -263,5 +303,42 @@ mod test {
             "new_stage".parse::<Stage>(),
             Err(Error::ReshardingFormat(_))
         ));
+    }
+
+    #[test]
+    fn resume_depends_on_the_record_cluster_and_stage() {
+        let record = super::store::test::row(super::store::test::key("resume"));
+        let not_swapped = Some(ResumeRefusal::ConfigNotSwapped);
+        let reverse = Some(ResumeRefusal::ReversePhase);
+        let on_source = Some(ResumeRefusal::RecordOnSource);
+        let cases = [
+            (RecordCluster::Destination, Stage::Initializing, None),
+            (RecordCluster::Destination, Stage::CopyTables, None),
+            (RecordCluster::Destination, Stage::Replication, None),
+            (RecordCluster::Destination, Stage::Cutover, None),
+            (RecordCluster::Destination, Stage::ReverseReplication, not_swapped),
+            (RecordCluster::Source, Stage::Initializing, on_source),
+            (RecordCluster::Source, Stage::CopyTables, on_source),
+            (RecordCluster::Source, Stage::Replication, on_source),
+            (RecordCluster::Source, Stage::Cutover, reverse),
+            (RecordCluster::Source, Stage::ReverseReplication, reverse),
+        ];
+        for (cluster, stage, expected) in cases {
+            let record = ReshardingRecord {
+                stage,
+                ..record.clone()
+            };
+            let reason = match record.validate_resume(
+                cluster,
+                record.command,
+                &record.slot_name,
+                &record.config,
+            ) {
+                Ok(()) => None,
+                Err(Error::ReshardingNotResumable { reason, .. }) => Some(reason),
+                Err(err) => panic!("{cluster:?} {stage}: {err}"),
+            };
+            assert_eq!(reason, expected, "{cluster:?} {stage}");
+        }
     }
 }

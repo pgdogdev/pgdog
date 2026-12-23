@@ -209,22 +209,6 @@ impl ReshardingStore {
         Ok(server)
     }
 
-    pub(in super::super) async fn read(
-        server: &mut Server,
-        key: &ReshardingKey,
-    ) -> Result<Option<ReshardingRecord>, Error> {
-        let exists = server.fetch_one::<i32>(TableExists::request(())).await?;
-        if exists != Some(1) {
-            return Ok(None);
-        }
-
-        server
-            .fetch_one::<DataRow>(SelectRow::request(key))
-            .await?
-            .map(|row| parse_record(&row, key.clone()))
-            .transpose()
-    }
-
     pub(super) async fn list(
         server: &mut Server,
     ) -> Result<Vec<Result<ReshardingRecord, UnreadableRecord>>, Error> {
