@@ -234,9 +234,10 @@ impl ReshardingController<Raw> {
     }
 
     async fn load_origins(&self, slot_name: &str) -> Result<Origins, Error> {
+        let clusters = self.target.clusters();
         let origins = ReplicationOrigin::for_slots(
-            &self.target.clusters().destination,
-            self.slot_names(slot_name),
+            &clusters.destination,
+            slot_names(&clusters.source, slot_name),
         )
         .await?;
         try_join_all(
@@ -247,13 +248,6 @@ impl ReshardingController<Raw> {
         )
         .await?;
         Ok(origins)
-    }
-
-    /// The slot name of every source shard.
-    fn slot_names(&self, slot_name: &str) -> Vec<(usize, String)> {
-        (0..self.target.clusters().source.shards().len())
-            .map(|number| (number, permanent_slot_name(slot_name, number)))
-            .collect()
     }
 
     /// Find the record of this run on shard 0 of the destination and of the source,
@@ -313,18 +307,13 @@ impl ReshardingController<Raw> {
         let result = async {
             record.matches(command, self.inner.replication_slot.as_deref())?;
             copy::clean_up(record_cluster, record.id).await?;
-            let slots = existing_slots(
-                &clusters.source,
-                &self.target.publication,
-                &record.slot_name,
-            )
-            .await?;
-            let origins = ReplicationOrigin::for_slots(
-                &clusters.destination,
-                self.slot_names(&record.slot_name),
-            )
-            .await?;
-            remove_objects(slots, origins).await?;
+            let publication = &self.target.publication;
+            for (slots_on, origins_on) in [
+                (&clusters.source, &clusters.destination),
+                (&clusters.destination, &clusters.source),
+            ] {
+                remove_direction(slots_on, origins_on, publication, &record.slot_name).await?;
+            }
             store.delete(record.id).await?;
             Ok(record)
         }
@@ -333,6 +322,24 @@ impl ReshardingController<Raw> {
 
         result
     }
+}
+
+/// The slot name of every shard of the cluster that holds the slots.
+fn slot_names(slots_on: &Cluster, slot_name: &str) -> Vec<(usize, String)> {
+    (0..slots_on.shards().len())
+        .map(|number| (number, permanent_slot_name(slot_name, number)))
+        .collect()
+}
+
+async fn remove_direction(
+    slots_on: &Cluster,
+    origins_on: &Cluster,
+    publication: &str,
+    slot_name: &str,
+) -> Result<(), Error> {
+    let slots = existing_slots(slots_on, publication, slot_name).await?;
+    let origins = ReplicationOrigin::for_slots(origins_on, slot_names(slots_on, slot_name)).await?;
+    remove_objects(slots, origins).await
 }
 
 impl ReshardingController<Locked> {
@@ -457,7 +464,10 @@ pub(crate) mod test {
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
-    use super::{OpenedRun, Raw, ReshardingController};
+    use super::{
+        LbRequest, OpenedRun, Raw, ReplicationOrigin, ReplicationSlot, ReshardingController,
+        permanent_slot_name,
+    };
     use crate::backend::replication::logical::publisher::test::{
         PublicationTest, setup_publication, setup_publication_tables,
     };
@@ -497,10 +507,19 @@ pub(crate) mod test {
         publication: &str,
         mode: RunMode,
     ) -> Arc<ReshardingTarget> {
+        target_between(source, source, publication, mode)
+    }
+
+    fn target_between(
+        source: &Cluster,
+        destination: &Cluster,
+        publication: &str,
+        mode: RunMode,
+    ) -> Arc<ReshardingTarget> {
         Arc::new(ReshardingTarget {
             clusters: Mutex::new(Arc::new(Clusters {
                 source: source.clone(),
-                destination: source.clone(),
+                destination: destination.clone(),
             })),
             publication: publication.into(),
             mode,
@@ -575,8 +594,18 @@ pub(crate) mod test {
         mode: RunMode,
         slot: Option<&str>,
     ) -> ReshardingController<Raw> {
+        controller_between(source, source, name, mode, slot)
+    }
+
+    fn controller_between(
+        source: &Cluster,
+        destination: &Cluster,
+        name: &str,
+        mode: RunMode,
+        slot: Option<&str>,
+    ) -> ReshardingController<Raw> {
         ReshardingController {
-            target: target(source, &format!("{name}_pub"), mode),
+            target: target_between(source, destination, &format!("{name}_pub"), mode),
             inner: Raw {
                 replication_slot: slot.map(str::to_owned),
             },
@@ -773,6 +802,73 @@ pub(crate) mod test {
 
         remove_resumable(&mut publication.server, name).await;
         source.shutdown();
+        publication.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn abort_drops_the_objects_of_both_directions() {
+        crate::logger();
+        let name = "state_abort_both";
+        let mut publication =
+            setup_publication_tables(&format!("{name}_pub"), &["state_abort_both_one"]).await;
+        let source = Cluster::new_test_single_shard(&config());
+        let destination = Cluster::new_test(&config());
+        source.launch();
+        destination.launch();
+        remove_resumable(&mut publication.server, name).await;
+
+        let run = start(
+            controller_between(
+                &source,
+                &destination,
+                name,
+                RunMode::Run {
+                    cleanup_on_cancel: false,
+                },
+                Some(name),
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+        prepare_replication(run.state(), &CancellationToken::new())
+            .await
+            .unwrap();
+        run.stop().await.unwrap();
+        assert_eq!(slot_count(&mut publication.server, name).await, 1);
+        assert_eq!(origin_count(&mut publication.server, name).await, 2);
+
+        let address = destination.shards()[1]
+            .primary(&LbRequest::default())
+            .await
+            .unwrap()
+            .addr()
+            .clone();
+        ReplicationSlot::new_permanent(&format!("{name}_pub"), &address, Some(name.into()), 1)
+            .create()
+            .await
+            .unwrap();
+        let reverse =
+            ReplicationOrigin::for_slots(&source, vec![(1, permanent_slot_name(name, 1))])
+                .await
+                .unwrap();
+        for origin in reverse.values().flatten() {
+            origin.recreate().await.unwrap();
+        }
+        assert_eq!(slot_count(&mut publication.server, name).await, 2);
+        assert_eq!(origin_count(&mut publication.server, name).await, 3);
+
+        controller_between(&source, &destination, name, RunMode::Abort, Some(name))
+            .abort_run(CommandKind::Replicate)
+            .await
+            .unwrap();
+        wait_until_removed(&mut publication.server, name).await;
+        assert_eq!(origin_count(&mut publication.server, name).await, 0);
+        assert_eq!(resharding_rows(&mut publication.server, name).await, 0);
+
+        remove_resumable(&mut publication.server, name).await;
+        source.shutdown();
+        destination.shutdown();
         publication.cleanup().await;
     }
 
