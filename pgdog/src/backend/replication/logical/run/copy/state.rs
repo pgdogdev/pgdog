@@ -23,7 +23,7 @@ pub(crate) struct CopyState {
 
 impl CopyState {
     pub(crate) async fn load(state: &ReshardingState) -> Result<Self, Error> {
-        let record = state.run().record()?;
+        let record = state.run().record();
         let mut markers = CopyMarkers::new(&state.clusters().destination, record.id).await?;
 
         markers

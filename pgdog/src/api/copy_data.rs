@@ -72,13 +72,15 @@ impl Task for CopyDataTask {
         ctx.set_status(CopyDataStage::ValidatingTables.into());
         validate_replica_identity(&state.tables())?;
         let mut copy = CopyState::load(state).await?;
-        let run = state.run().record()?.id;
+        let run = state.run().record().id;
 
         ctx.set_status(CopyDataStage::CreatingSlots.into());
         if !state.has_slots() {
             state.create_slots(&cancel).await?;
         }
-        state.run().set_stage(Stage::CopyTables).await?;
+        if state.run().record().stage < Stage::CopyTables {
+            state.run().set_stage(Stage::CopyTables).await?;
+        }
 
         ctx.set_status(CopyDataStatus {
             stage: CopyDataStage::CopyingTables,

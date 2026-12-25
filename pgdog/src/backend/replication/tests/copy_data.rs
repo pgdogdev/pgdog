@@ -50,7 +50,7 @@ async fn copy_cleaned_up_by(
         let state = opened.state();
         state.sync_tables().await?;
         CopyState::load(state).await?;
-        let run = state.run().record()?.id;
+        let run = state.run().record().id;
         state.run().set_stage(Stage::CopyTables).await?;
 
         let tables = state.tables().remove(&0).unwrap_or_default();
@@ -164,7 +164,7 @@ async fn resume_finishes_prepared_copy_transactions() -> Result<(), Box<dyn std:
         let state = paused.state();
         state.sync_tables().await?;
         CopyState::load(state).await?;
-        let run = state.run().record()?.id;
+        let run = state.run().record().id;
         state.create_slots(&CancellationToken::new()).await?;
         state.run().set_stage(Stage::CopyTables).await?;
         let main = state
@@ -340,7 +340,7 @@ async fn copy_skips_parts_with_markers() -> Result<(), Box<dyn std::error::Error
         let state = opened.state();
         state.sync_tables().await?;
         CopyState::load(state).await?;
-        let run = state.run().record()?.id;
+        let run = state.run().record().id;
         let small = state
             .tables()
             .remove(&0)
@@ -411,7 +411,7 @@ async fn copy_ignores_a_copied_part_outside_the_publication()
         let state = opened.state();
         state.sync_tables().await?;
         CopyState::load(state).await?;
-        let run = state.run().record()?.id;
+        let run = state.run().record().id;
         let gone = CopyMarker {
             run,
             key: CopyMarkerKey {
@@ -463,7 +463,7 @@ async fn copy_refuses_a_renamed_copied_part() -> Result<(), Box<dyn std::error::
         let state = opened.state();
         state.sync_tables().await?;
         CopyState::load(state).await?;
-        let run = state.run().record()?.id;
+        let run = state.run().record().id;
         let main = state
             .tables()
             .remove(&0)

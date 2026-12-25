@@ -198,6 +198,27 @@ pub(crate) struct ReshardingRecord {
 }
 
 impl ReshardingRecord {
+    /// The record of a new run, before its first stage.
+    pub(crate) fn new(
+        key: ReshardingKey,
+        command: ReshardingCommand,
+        slot_name: String,
+        config: ConfigSnapshot,
+    ) -> Self {
+        Self {
+            id: ReshardingId::generate(),
+            key,
+            command,
+            slot_name,
+            stage: Stage::Initializing,
+            config,
+            owner: TaskOwner::current(),
+            format_version: FORMAT_VERSION,
+            started_at: SystemTime::now(),
+            resumed_at: None,
+        }
+    }
+
     pub(crate) fn matches(
         &self,
         command: CommandKind,

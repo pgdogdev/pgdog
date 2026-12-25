@@ -20,14 +20,14 @@ pub(crate) async fn prepare_replication(
         state.create_origins().await?;
     }
 
-    state.run().set_stage(Stage::Replication).await
+    state.run().set_stage(state.replication_stage()).await
 }
 
+/// Verifies that we have the tables data after CopyData before
+/// starting the replication.
 fn check_copied_tables(state: &ReshardingState) -> Result<(), Error> {
-    let Ok(record) = state.run().record() else {
-        return Ok(());
-    };
-    if !record.command.copies_data() {
+    let record = state.run().record();
+    if !record.command.copies_data() || record.stage >= Stage::Replication {
         return Ok(());
     }
 

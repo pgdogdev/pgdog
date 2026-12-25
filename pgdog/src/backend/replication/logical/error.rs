@@ -275,6 +275,9 @@ pub(crate) enum Error {
     #[error("replication did not apply the source WAL written before the traffic stop in time")]
     CatchUpTimeout,
 
+    #[error("the cutover did not finish in time")]
+    CutoverTimeout,
+
     #[error("task is not a replication task")]
     NotReplication,
 

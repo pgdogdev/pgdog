@@ -124,6 +124,10 @@ pub(crate) fn permanent_slot_name(base: &str, shard: usize) -> String {
     format!("{base}_{shard}")
 }
 
+pub(crate) fn reverse_slot_name(base: &str) -> String {
+    format!("{base}_reverse")
+}
+
 impl ReplicationSlot<Permanent> {
     /// Create new [`Permanent`] slot that should be managed explicitly.
     pub(crate) fn new_permanent(

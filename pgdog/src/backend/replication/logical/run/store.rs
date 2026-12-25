@@ -174,6 +174,7 @@ impl ReshardingStore {
     }
 
     pub(in super::super) async fn release(&self) {
+        self.heartbeat.lock().take();
         if let Err(err) = self.unlock().await {
             warn!("resharding {}: failed to release the lock: {err}", self.key);
         }

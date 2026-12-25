@@ -92,7 +92,7 @@ stop_in_cutover() {
     echo "=== $1 in the cutover ==="
     destination_latency on 1000
     wait_until 60 eval '[ "$(psql admin -tAc CUTOVER 2>/dev/null)" = OK ]'
-    wait_until 60 eval '[ "$(present_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" != none ]'
+    wait_until 60 eval '[ "$(present_slots "${SLOT}_reverse" "${DESTINATION_PORTS[@]}")" != none ]'
     case "$1" in
     sigkill) kill_pgdog ;;
     sigterm) stop_pgdog ;;
@@ -107,7 +107,7 @@ stop_in_cutover() {
     wait_for_value "reshard|paused|${SLOT}" resharding
     resume
     wait_admin_task_inner_status "${TASK_ID}" replicating
-    assert_eq "$(present_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" none "reverse slots on the destination after the resume"
+    assert_eq "$(present_slots "${SLOT}_reverse" "${DESTINATION_PORTS[@]}")" none "reverse slots on the destination after the resume"
     write_replication_sentinel 1
     wait_for_replication_catchup
 }
@@ -121,17 +121,17 @@ wait_until 60 eval '[ "$(psql admin -tAc CUTOVER 2>/dev/null)" = OK ]'
 wait_admin_task_inner_status "${TASK_ID}" 'reverse replicating'
 assert_eq "$(resharding)" "reshard|running|${SLOT}" "SHOW RESHARDING after the cutover"
 wait_for_value none present_slots "${SLOT}" "${SOURCE_PORTS[@]}"
-assert_eq "$(present_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" "$(shard_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" "reverse slots on the destination after the cutover"
+assert_eq "$(present_slots "${SLOT}_reverse" "${DESTINATION_PORTS[@]}")" "$(shard_slots "${SLOT}_reverse" "${DESTINATION_PORTS[@]}")" "reverse slots on the destination after the cutover"
 write_replication_sentinel 2
 wait_for_replication_catchup
 admin_fails_with "${RESUME}" "${RESHARDING_LOCKED}"
-admin_fails_with 'COPY_DATA source destination pgdog' 'is unfinished'
+admin_fails_with 'COPY_DATA source destination pgdog' "${RESHARDING_LOCKED}"
 
 echo "=== restart with the old config files ==="
 kill_pgdog
 start_pgdog
 wait_for_pgdog_admin
-assert_eq "$(present_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" "$(shard_slots "${SLOT}" "${DESTINATION_PORTS[@]}")" "reverse slots on the destination after the restart"
+assert_eq "$(present_slots "${SLOT}_reverse" "${DESTINATION_PORTS[@]}")" "$(shard_slots "${SLOT}_reverse" "${DESTINATION_PORTS[@]}")" "reverse slots on the destination after the restart"
 wait_for_value "reshard|config not swapped|${SLOT}" resharding
 admin_fails_with "${RESUME}" 'the config is not swapped'
 

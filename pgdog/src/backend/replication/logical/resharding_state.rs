@@ -7,15 +7,15 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use super::publisher::{Permanent, ReplicationSlot, ShardTables, Table};
+use super::publisher::{Permanent, ReplicationSlot, ShardTables, Table, reverse_slot_name};
 use super::resharding_target::{Clusters, ReshardingTarget};
-use super::run::{ReshardingKey, ReshardingRunState, RunMode};
+use super::run::{ReshardingKey, ReshardingRunState, RunMode, Stage};
 use super::subscriber::replication_origin::{Origins, ReplicationOrigin};
 use super::tables_sync::tables_sync;
 use super::*;
 use crate::backend::Cluster;
 use crate::backend::Error as BackendError;
-use crate::backend::pool::LbRequest;
+use crate::backend::pool::{Address, LbRequest};
 use crate::config::config;
 use crate::tasks;
 use crate::util::safe_timeout;
@@ -119,14 +119,6 @@ impl ReshardingState {
         self.inner.lock().direction
     }
 
-    pub(crate) fn flip_direction(&self) {
-        let mut inner = self.inner.lock();
-        inner.direction = match inner.direction {
-            ReshardingDirection::Forward => ReshardingDirection::Reverse,
-            ReshardingDirection::Reverse => ReshardingDirection::Forward,
-        };
-    }
-
     pub(crate) fn tables(&self) -> ShardTables {
         self.inner.lock().tables.clone()
     }
@@ -199,64 +191,136 @@ impl ReshardingState {
     ///
     /// TODO: Add support for 2-phase commit.
     pub(crate) async fn create_slots(&self, cancel: &CancellationToken) -> Result<(), Error> {
-        self.create_slots_on(&self.clusters().source, cancel).await
-    }
-
-    /// End the run, then create the slots a rollback would replicate from, on the destination.
-    pub(crate) async fn prepare_reverse_replication(
-        &self,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        self.check_not_ended()?;
-        if let Err(err) = Box::pin(self.close_run()).await {
-            warn!(
-                "resharding {}: forward slot cleanup failed, cutover continues: {err}; drop the remaining slots \"{}_<shard>\" on the source and origins \"__pgdog_origin_{}_<shard>\" on the destination manually",
-                self.run_key(),
-                self.slot_name,
-                self.slot_name,
-            );
-        }
-        self.create_slots_on(&self.clusters().destination, cancel)
-            .await
-    }
-
-    async fn create_slots_on(
-        &self,
-        cluster: &Cluster,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
         self.check_not_ended()?;
         if !self.inner.lock().slots.is_empty() {
             return Err(Error::SlotsAlreadyCreated(self.slot_name.clone()));
         }
-        let (publication, slot_name) = (self.publication(), &self.slot_name);
+        if cancel.is_cancelled() {
+            return Err(Error::ReplicationAborted);
+        }
+        let slots = self
+            .slot_handles(&self.clusters().source, &self.slot_name)
+            .await?;
+        self.inner.lock().slots = slots.clone();
+        join_all(slots.values().map(|slot| slot.reuse_or_create()))
+            .await
+            .into_iter()
+            .collect()
+    }
 
+    /// The slot of the run on every shard of the cluster.
+    async fn slot_handles(&self, cluster: &Cluster, slot_name: &str) -> Result<Slots, Error> {
+        let mut slots = Slots::new();
+        for (number, addr) in primaries(cluster).await?.into_iter().enumerate() {
+            let slot = ReplicationSlot::new_permanent(
+                self.publication(),
+                &addr,
+                Some(slot_name.to_owned()),
+                number,
+            );
+            slots.insert(number, slot);
+        }
+        Ok(slots)
+    }
+
+    /// The stage of a run that replicates in the current direction.
+    pub(crate) fn replication_stage(&self) -> Stage {
+        match self.direction() {
+            ReshardingDirection::Forward => Stage::Replication,
+            ReshardingDirection::Reverse => Stage::ReverseReplication,
+        }
+    }
+
+    /// Move a forward run to the cutover. A rollback is already past this stage.
+    pub(crate) async fn set_cutover_stage(&self) -> Result<(), Error> {
+        match self.direction() {
+            ReshardingDirection::Forward => self.run.set_stage(Stage::Cutover).await,
+            ReshardingDirection::Reverse => Ok(()),
+        }
+    }
+
+    /// Create the slots and origins of the other direction: the slots on the
+    /// destination, the origins on the source.
+    pub(crate) async fn create_reverse_objects(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<ReplicationObjects, Error> {
+        self.check_not_ended()?;
+        let clusters = self.clusters();
         if cancel.is_cancelled() {
             return Err(Error::ReplicationAborted);
         }
 
-        join_all(
-            cluster
-                .shards()
+        let slot_name = match self.direction() {
+            ReshardingDirection::Forward => reverse_slot_name(&self.slot_name),
+            ReshardingDirection::Reverse => self.slot_name.clone(),
+        };
+        let mut objects = ReplicationObjects {
+            slots: self.slot_handles(&clusters.destination, &slot_name).await?,
+            origins: Origins::default(),
+        };
+        let created = async {
+            try_join_all(objects.slots.values().map(|slot| slot.reuse_or_create())).await?;
+            let slots = objects
+                .slots
                 .iter()
-                .enumerate()
-                .map(|(number, shard)| async move {
-                    let addr = shard.primary(&LbRequest::default()).await?.addr().clone();
-
-                    let slot = ReplicationSlot::new_permanent(
-                        publication,
-                        &addr,
-                        Some(slot_name.clone()),
-                        number,
+                .map(|(number, slot)| (*number, slot.name().to_owned()))
+                .collect();
+            objects.origins = ReplicationOrigin::for_slots(&clusters.source, slots).await?;
+            try_join_all(
+                objects
+                    .origins
+                    .values()
+                    .flatten()
+                    .map(ReplicationOrigin::recreate),
+            )
+            .await
+        }
+        .await;
+        match created {
+            Ok(_) => Ok(objects),
+            Err(err) => {
+                if let Err(cleanup) = objects.remove().await {
+                    warn!(
+                        "resharding {}: cleanup of the cutover slots and origins failed: {cleanup}",
+                        self.run_key()
                     );
-                    self.inner.lock().slots.insert(number, slot.clone());
-                    slot.reuse_or_create().await?;
-                    Ok(())
-                }),
-        )
-        .await
-        .into_iter()
-        .collect()
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Write the stage that commits the cutover: the reverse phase after a
+    /// forward cutover, replication after a rollback.
+    pub(crate) async fn commit_cutover(&self) -> Result<(), Error> {
+        let stage = match self.direction() {
+            ReshardingDirection::Forward => Stage::ReverseReplication,
+            ReshardingDirection::Reverse => Stage::Replication,
+        };
+        self.run.set_stage(stage).await
+    }
+
+    /// Return the run to its replication stage after a cutover that did not commit.
+    pub(crate) async fn cancel_cutover(&self) -> Result<(), Error> {
+        self.run.set_stage(self.replication_stage()).await
+    }
+
+    /// After the config swap and the commit, replicate in the other direction
+    /// with the objects of the cutover. Returns the objects of the old direction.
+    pub(crate) fn switch_direction(&self, objects: ReplicationObjects) -> ReplicationObjects {
+        let clusters = self.clusters();
+        let (record_cluster, direction) = match self.direction() {
+            ReshardingDirection::Forward => (&clusters.source, ReshardingDirection::Reverse),
+            ReshardingDirection::Reverse => (&clusters.destination, ReshardingDirection::Forward),
+        };
+        self.run.set_cluster(record_cluster.clone());
+        let mut inner = self.inner.lock();
+        inner.direction = direction;
+        ReplicationObjects {
+            slots: std::mem::replace(&mut inner.slots, objects.slots),
+            origins: std::mem::replace(&mut inner.origins, objects.origins),
+        }
     }
 
     pub(super) async fn create_origins(&self) -> Result<(), Error> {
@@ -307,18 +371,15 @@ impl ReshardingState {
         self.target.run_key()
     }
 
+    #[cfg(test)]
     /// Clean up the table copy, drop the slots and origins, then delete the
     /// record and release the lock.
     pub(super) async fn close_run(&self) -> Result<(), Error> {
-        let run = self.run.take();
         let (slots, origins) = {
             let mut inner = self.inner.lock();
             (inner.take_slots(), inner.take_origins())
         };
-        match run {
-            Some(run) => run.close(slots, origins).await,
-            None => remove_objects(slots, origins).await,
-        }
+        self.run.close(slots, origins).await
     }
 
     fn check_not_ended(&self) -> Result<(), Error> {
@@ -336,6 +397,26 @@ impl Display for ReshardingState {
             clusters.destination.identifier().database
         )
     }
+}
+
+/// The slots and origins of one replication direction.
+#[derive(Debug, Default)]
+pub(crate) struct ReplicationObjects {
+    slots: Slots,
+    origins: Origins,
+}
+
+impl ReplicationObjects {
+    pub(crate) async fn remove(self) -> Result<(), Error> {
+        remove_objects(self.slots, self.origins).await
+    }
+}
+
+async fn primaries(cluster: &Cluster) -> Result<Vec<Address>, Error> {
+    try_join_all(cluster.shards().iter().map(|shard| async move {
+        Ok::<_, Error>(shard.primary(&LbRequest::default()).await?.addr().clone())
+    }))
+    .await
 }
 
 pub(super) async fn remove_objects(slots: Slots, origins: Origins) -> Result<(), Error> {
@@ -405,7 +486,7 @@ impl ReshardingState {
 
 #[cfg(test)]
 mod test {
-    use pgdog_stats::CommandKind;
+    use pgdog_stats::ReshardingDirection;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
@@ -414,12 +495,12 @@ mod test {
     use crate::backend::pool::LbRequest;
     use crate::backend::replication::logical::Error;
     use crate::backend::replication::logical::controller::test::{
-        controller, keyed, keyed_publication, origin_count, remove_resumable, resharding_rows,
-        slot_count, start, state_with_publication, wait_until_removed,
+        REPLICATE, keyed, keyed_publication, origin_count, remove_resumable, resharding_rows,
+        resume, slot_count, start, state_with_publication, stored_stage, wait_until_removed,
     };
     use crate::backend::replication::logical::publisher::ReplicationSlot;
     use crate::backend::replication::logical::publisher::test::setup_publication;
-    use crate::backend::replication::logical::run::RunMode;
+    use crate::backend::replication::logical::run::Stage;
     use crate::backend::replication::logical::run::replication::prepare_replication;
     use crate::config::config;
 
@@ -595,7 +676,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn cutover_ends_the_run() {
+    async fn cutover_keeps_the_run_until_stop() {
         crate::logger();
         let name = "state_cutover";
         let mut publication = keyed_publication(name).await;
@@ -606,31 +687,61 @@ mod test {
         let cancel = CancellationToken::new();
 
         let run = start(keyed(&source, name, false), 1).await.unwrap();
-        prepare_replication(run.state(), &cancel).await.unwrap();
-        assert_eq!(resharding_rows(&mut publication.server, name).await, 1);
+        let state = run.state().clone();
+        prepare_replication(&state, &cancel).await.unwrap();
+        state.set_cutover_stage().await.unwrap();
+        assert_eq!(stored_stage(&mut publication.server, name).await, "cutover");
 
-        run.state()
-            .prepare_reverse_replication(&cancel)
-            .await
-            .unwrap();
-        prepare_replication(run.state(), &cancel).await.unwrap();
-        assert_eq!(resharding_rows(&mut publication.server, name).await, 0);
+        let objects = state.create_reverse_objects(&cancel).await.unwrap();
+        state.commit_cutover().await.unwrap();
+        state.switch_direction(objects).remove().await.unwrap();
+        prepare_replication(&state, &cancel).await.unwrap();
+        assert_eq!(
+            stored_stage(&mut publication.server, name).await,
+            "reverse_replication"
+        );
+        assert_eq!(state.direction(), ReshardingDirection::Reverse);
         assert_eq!(slot_count(&mut publication.server, name).await, shards);
         assert_eq!(
             origin_count(&mut publication.server, name).await,
             shards * shards
         );
-        assert!(!run.state().keeps_slots());
-        assert!(matches!(
-            controller(&source, name, RunMode::Abort, None)
-                .stopped_run_record(CommandKind::Replicate)
-                .await,
-            Err(Error::NoResharding(_))
-        ));
+        assert!(!state.keeps_slots());
 
         run.stop().await.unwrap();
+        assert_eq!(resharding_rows(&mut publication.server, name).await, 0);
         wait_until_removed(&mut publication.server, name).await;
         assert_eq!(origin_count(&mut publication.server, name).await, 0);
+
+        remove_resumable(&mut publication.server, name).await;
+        source.shutdown();
+        publication.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn resume_at_the_cutover_returns_to_replication() {
+        crate::logger();
+        let name = "state_cutover_resume";
+        let mut publication = keyed_publication(name).await;
+        let source = Cluster::new_test(&config());
+        source.launch();
+        remove_resumable(&mut publication.server, name).await;
+        let cancel = CancellationToken::new();
+
+        let run = start(keyed(&source, name, false), 1).await.unwrap();
+        prepare_replication(run.state(), &cancel).await.unwrap();
+        run.state().set_cutover_stage().await.unwrap();
+        run.stop().await.unwrap();
+        assert_eq!(stored_stage(&mut publication.server, name).await, "cutover");
+
+        let resumed = resume(&source, name, REPLICATE, 2).await.unwrap();
+        assert_eq!(resumed.state().run().record().stage, Stage::Replication);
+        assert_eq!(
+            stored_stage(&mut publication.server, name).await,
+            "replication"
+        );
+        resumed.close().await.unwrap();
+        wait_until_removed(&mut publication.server, name).await;
 
         remove_resumable(&mut publication.server, name).await;
         source.shutdown();

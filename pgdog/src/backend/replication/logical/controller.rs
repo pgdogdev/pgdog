@@ -1,15 +1,15 @@
 use futures::future::try_join_all;
-use pgdog_stats::{CommandKind, Databases, ReshardingId, TaskId};
+use pgdog_stats::{CommandKind, Databases, TaskId};
 use std::sync::Arc;
 use tracing::{info, warn};
 
-use super::publisher::{ReplicationSlot, permanent_slot_name};
+use super::publisher::{ReplicationSlot, permanent_slot_name, reverse_slot_name};
 use super::resharding_state::{ReshardingState, Slots, remove_objects};
 use super::resharding_target::ReshardingTarget;
 use super::run::copy;
 use super::run::{
-    FORMAT_VERSION, RecordCluster, ReshardingCommand, ReshardingKey, ReshardingRecord,
-    ReshardingRunState, ReshardingStore, RunMode, Stage, TaskOwner, existing_slots,
+    RecordCluster, ReshardingCommand, ReshardingKey, ReshardingRecord, ReshardingRunState,
+    ReshardingStore, RunMode, Stage, TaskOwner, existing_slots,
 };
 use super::subscriber::replication_origin::{Origins, ReplicationOrigin};
 use super::*;
@@ -95,9 +95,9 @@ impl ReshardingController<Raw> {
         run::scan::check_other_runs(store.address(), &key).await;
 
         let slot_name = record.slot_name.clone();
-        let run = ReshardingRunState::active(
-            store,
+        let run = ReshardingRunState::new(
             record,
+            Some(store),
             self.target.clusters().destination.clone(),
             !self.target.mode.cleanup_on_cancel(),
         );
@@ -135,18 +135,12 @@ impl ReshardingController<Raw> {
             if existing != 0 && existing != clusters.source.shards().len() {
                 return Err(Error::ReshardingSlotsPartial(slot_name.clone()));
             }
-            let record = ReshardingRecord {
-                id: ReshardingId::generate(),
-                key: store.key().clone(),
+            let record = ReshardingRecord::new(
+                store.key().clone(),
                 command,
-                slot_name: slot_name.clone(),
-                stage: Stage::Initializing,
-                config: self.target.config_snapshot()?,
-                owner: TaskOwner::current(),
-                format_version: FORMAT_VERSION,
-                started_at: std::time::SystemTime::now(),
-                resumed_at: None,
-            };
+                slot_name.clone(),
+                self.target.config_snapshot()?,
+            );
             store.insert(&record).await?;
             Ok(record)
         })
@@ -179,6 +173,21 @@ impl ReshardingController<Raw> {
                     .unwrap_or(&record.slot_name),
                 &self.target.config_snapshot()?,
             )?;
+            if record.stage == Stage::Cutover {
+                // make sure we remove the reverse replication objects that
+                // might have been created during cutover, but the cutover
+                // wasn't finished.
+                let clusters = self.target.clusters();
+                remove_direction(
+                    &clusters.destination,
+                    &clusters.source,
+                    &self.target.publication,
+                    &reverse_slot_name(&record.slot_name),
+                )
+                .await?;
+                store.set_stage(record.id, Stage::Replication).await?;
+                record.stage = Stage::Replication;
+            }
             let origins = async {
                 if record.stage == Stage::Replication {
                     self.load_origins(&record.slot_name).await
@@ -308,11 +317,14 @@ impl ReshardingController<Raw> {
             record.matches(command, self.inner.replication_slot.as_deref())?;
             copy::clean_up(record_cluster, record.id).await?;
             let publication = &self.target.publication;
+            let reverse = reverse_slot_name(&record.slot_name);
             for (slots_on, origins_on) in [
                 (&clusters.source, &clusters.destination),
                 (&clusters.destination, &clusters.source),
             ] {
-                remove_direction(slots_on, origins_on, publication, &record.slot_name).await?;
+                for slot_name in [&record.slot_name, &reverse] {
+                    remove_direction(slots_on, origins_on, publication, slot_name).await?;
+                }
             }
             store.delete(record.id).await?;
             Ok(record)
@@ -387,23 +399,15 @@ impl Drop for Locked {
             return;
         }
 
-        let keeps_slots = state.run.keeps_slots();
-        let run = state.run.end();
-        if keeps_slots {
+        let run = state.run.clone();
+        if run.keeps_slots() {
+            tasks::spawn("resharding run pause", async move { run.pause().await });
             return;
         }
 
         let (slots, origins) = state.take_owned_objects();
-        if slots.is_empty() && origins.is_empty() && run.is_none() {
-            return;
-        }
-
         tasks::spawn("resharding run cleanup", async move {
-            let closed = match run {
-                Some(run) => run.close(slots, origins).await,
-                None => remove_objects(slots, origins).await,
-            };
-            if let Err(err) = closed {
+            if let Err(err) = run.close(slots, origins).await {
                 warn!("resharding cleanup failed: {err}");
             }
         });
@@ -466,7 +470,7 @@ pub(crate) mod test {
 
     use super::{
         LbRequest, OpenedRun, Raw, ReplicationOrigin, ReplicationSlot, ReshardingController,
-        permanent_slot_name,
+        permanent_slot_name, reverse_slot_name,
     };
     use crate::backend::replication::logical::publisher::test::{
         PublicationTest, setup_publication, setup_publication_tables,
@@ -532,10 +536,16 @@ pub(crate) mod test {
         publication: &str,
     ) -> ReshardingState {
         let target = target(source, publication, RunMode::default());
+        let record = ReshardingRecord::new(
+            target.run_key(),
+            REPLICATE,
+            slot_name.to_owned(),
+            target.config_snapshot().unwrap(),
+        );
         ReshardingState::new(
             Arc::clone(&target),
             slot_name.to_owned(),
-            ReshardingRunState::new(target.run_key(), super::ReshardingId::generate(), None),
+            ReshardingRunState::new(record, None, source.clone(), false),
             Default::default(),
             Default::default(),
         )
@@ -844,12 +854,13 @@ pub(crate) mod test {
             .unwrap()
             .addr()
             .clone();
-        ReplicationSlot::new_permanent(&format!("{name}_pub"), &address, Some(name.into()), 1)
+        let reverse = reverse_slot_name(name);
+        ReplicationSlot::new_permanent(&format!("{name}_pub"), &address, Some(reverse.clone()), 1)
             .create()
             .await
             .unwrap();
         let reverse =
-            ReplicationOrigin::for_slots(&source, vec![(1, permanent_slot_name(name, 1))])
+            ReplicationOrigin::for_slots(&source, vec![(1, permanent_slot_name(&reverse, 1))])
                 .await
                 .unwrap();
         for origin in reverse.values().flatten() {
@@ -1234,10 +1245,7 @@ pub(crate) mod test {
         run.stop().await.unwrap();
 
         let resumed = resume(&source, name, REPLICATE, 2).await.unwrap();
-        assert_eq!(
-            resumed.state().run().record().unwrap().stage,
-            Stage::Replication
-        );
+        assert_eq!(resumed.state().run().record().stage, Stage::Replication);
         resumed.close_keeping_slots().await.unwrap();
 
         remove_resumable(&mut publication.server, name).await;

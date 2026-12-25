@@ -16,18 +16,20 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::api::Task;
 use crate::api::schema_sync::{SchemaSyncBuilder, SchemaSyncPhase, SchemaSyncTask};
 use crate::api::task::{TaskContext, TaskId};
-use crate::backend::replication::logical::Error;
 use crate::backend::replication::logical::controller::ReshardingController;
 use crate::backend::replication::logical::publisher::cutover_policy::CutoverPolicy;
 use crate::backend::replication::logical::publisher::replication_progress::ReplicationProgress;
 use crate::backend::replication::logical::publisher::replication_stream::{
     DRAIN_TIMEOUT, ReplicationStream,
 };
-use crate::backend::replication::logical::publisher::{Lsn, Permanent, ReplicationSlot, Table};
-use crate::backend::replication::logical::resharding_state::ReshardingState;
+use crate::backend::replication::logical::publisher::{
+    Lsn, Permanent, ReplicationSlot, Table, reverse_slot_name,
+};
+use crate::backend::replication::logical::resharding_state::{ReplicationObjects, ReshardingState};
 use crate::backend::replication::logical::run::replication::prepare_replication;
 use crate::backend::replication::logical::run::{ReplicateOptions, ReshardOptions};
 use crate::backend::replication::logical::subscriber::replication_origin::ReplicationOrigin;
+use crate::backend::replication::logical::{Error, ResumeRefusal};
 use crate::backend::schema::sync::SchemaSyncError;
 use crate::backend::{
     databases::{cancel_all, cutover},
@@ -266,7 +268,6 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
 
         loop {
             self.cutover(ctx).await?;
-            self.state.flip_direction();
             self.replicate_until_cutover(
                 ctx,
                 CutoverMode::Manual,
@@ -372,6 +373,9 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
                     Error::CatchUpTimeout
                 );
                 self.maintenance.resume_traffic().await;
+                if let Err(err) = self.state.cancel_cutover().await {
+                    warn!("[replication] the run stays at the cutover stage: {err}");
+                }
                 // Changes up to the applied LSN are already on the destination.
                 for (shard, tables) in &mut tables {
                     if let Some(applied) = progress.applied_lsn(*shard) {
@@ -475,6 +479,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
     ) -> Result<ReplicationCutoverReason, Error> {
         let cutover_policy = CutoverPolicy::new(config().as_ref().into(), progress);
         cutover_policy.wait_for_stop_threshold().await;
+        state.set_cutover_stage().await?;
         ctx.set_status(ReplicationStatus::StoppingTraffic.into());
         let result = async {
             maintenance.stop_traffic().await?;
@@ -494,31 +499,89 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         result
     }
 
-    /// Execute the cutover: create reverse slots, update the config,
-    /// refresh the state and resume traffic.
+    /// Create the objects of the other direction, swap the config and commit.
+    /// A failure before the commit swaps the config back and returns the run to
+    /// replication; traffic stays stopped only when the swap back fails.
     async fn cutover(&mut self, ctx: &TaskContext<T>) -> Result<(), Error> {
+        let mut maintenance = std::mem::replace(&mut self.maintenance, MaintenanceMode::new());
+        let state = &self.state;
+        let token = ctx.cancellation_token();
+        let window = T::cancel_timeout() / 3;
+        let databases = state.databases();
+        let swap = || cutover(&databases.source, &databases.destination);
+        let mut new_objects = ReplicationObjects::default();
+        let mut swapped = false;
         warn!("cutting over");
         ctx.set_status(ReplicationStatus::PreparingReverseReplication.into());
 
-        self.state
-            .prepare_reverse_replication(&ctx.cancellation_token())
-            .await?;
-        ctx.set_status(
-            match self.state.direction() {
-                ReshardingDirection::Forward => ReplicationStatus::CuttingOver,
-                ReshardingDirection::Reverse => ReplicationStatus::RollingBack,
+        let committed = async {
+            new_objects = state.create_reverse_objects(&token).await?;
+            if token.is_cancelled() {
+                return Err(Error::ReplicationAborted);
             }
-            .into(),
+            ctx.set_status(
+                match state.direction() {
+                    ReshardingDirection::Forward => ReplicationStatus::CuttingOver,
+                    ReshardingDirection::Reverse => ReplicationStatus::RollingBack,
+                }
+                .into(),
+            );
+            let config = swap().await?;
+            swapped = true;
+            safe_timeout(window, async {
+                super::ee::sync_config(&config).await?;
+                state.reload()?;
+                state.commit_cutover().await
+            })
+            .await
+            .unwrap_or(Err(Error::CutoverTimeout))
+        }
+        .await;
+
+        if let Err(err) = committed {
+            if swapped {
+                let swapped_back = safe_timeout(window, async {
+                    let config = swap().await?;
+                    state.reload()?;
+                    super::ee::sync_config(&config).await?;
+                    Ok::<_, Error>(())
+                })
+                .await
+                .unwrap_or(Err(Error::CutoverTimeout));
+                if let Err(back) = swapped_back {
+                    error!(
+                        "resharding {databases}: the cutover failed ({err}) and the config swap back failed ({back}); traffic stays stopped, restart pgdog to load the config files, then resume or abort the run"
+                    );
+                    maintenance.keep_traffic_stopped();
+                    return Err(err);
+                }
+            }
+            warn!("[replication] cutover failed, returning to replication: {err}");
+            if let Err(cleanup) = new_objects.remove().await {
+                warn!("[replication] cleanup of the new slots and origins failed: {cleanup}");
+            }
+            if let Err(stage) = state.cancel_cutover().await {
+                warn!("[replication] the run stays at the cutover stage: {stage}");
+            }
+            maintenance.resume_traffic().await;
+            return Err(err);
+        }
+
+        let old_objects = state.switch_direction(new_objects);
+        maintenance.resume_traffic().await;
+        warn!(
+            "resharding {databases}: the config swap is in memory only; {} before the next restart",
+            ResumeRefusal::ConfigNotSwapped.help(&databases)
         );
-        let clusters = self.state.clusters();
-        let config = cutover(
-            &clusters.source.identifier().database,
-            &clusters.destination.identifier().database,
-        )
-        .await?;
-        super::ee::sync_config(&config).await?;
-        self.state.reload()?;
-        self.maintenance.resume_traffic().await;
+        if let Err(err) = old_objects.remove().await {
+            let slot = match state.direction() {
+                ReshardingDirection::Forward => reverse_slot_name(state.replication_slot()),
+                ReshardingDirection::Reverse => state.replication_slot().to_owned(),
+            };
+            warn!(
+                "resharding {databases}: drop the slots \"{slot}_<shard>\" and origins \"__pgdog_origin_{slot}_<shard>\" of the old direction by hand: {err}"
+            );
+        }
         Ok(())
     }
 }
@@ -919,6 +982,11 @@ impl MaintenanceMode {
 
             self.stopped_traffic = false;
         }
+    }
+
+    /// Leave the traffic stopped when this barrier is dropped.
+    fn keep_traffic_stopped(mut self) {
+        self.stopped_traffic = false;
     }
 }
 
