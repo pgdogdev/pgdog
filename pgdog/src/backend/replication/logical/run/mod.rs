@@ -239,6 +239,20 @@ impl ReshardingRecord {
         }
     }
 
+    /// Why this record, found on `cluster`, cannot resume at its stage.
+    pub(crate) fn resume_refusal(&self, cluster: RecordCluster) -> Option<ResumeRefusal> {
+        match (cluster, self.stage) {
+            (RecordCluster::Destination, Stage::ReverseReplication) => {
+                Some(ResumeRefusal::ConfigNotSwapped)
+            }
+            (RecordCluster::Destination, _) => None,
+            (RecordCluster::Source, Stage::Cutover | Stage::ReverseReplication) => {
+                Some(ResumeRefusal::ReversePhase)
+            }
+            (RecordCluster::Source, _) => Some(ResumeRefusal::RecordOnSource),
+        }
+    }
+
     /// Refuse a resume of this record, found on `cluster`, by `command` with
     /// `slot_name` and `config`. A refusal by stage logs what the operator must do.
     pub(crate) fn validate_resume(
@@ -248,17 +262,7 @@ impl ReshardingRecord {
         slot_name: &str,
         config: &ConfigSnapshot,
     ) -> Result<(), Error> {
-        let refusal = match (cluster, self.stage) {
-            (RecordCluster::Destination, Stage::ReverseReplication) => {
-                Some(ResumeRefusal::ConfigNotSwapped)
-            }
-            (RecordCluster::Destination, _) => None,
-            (RecordCluster::Source, Stage::Cutover | Stage::ReverseReplication) => {
-                Some(ResumeRefusal::ReversePhase)
-            }
-            (RecordCluster::Source, _) => Some(ResumeRefusal::RecordOnSource),
-        };
-        if let Some(reason) = refusal {
+        if let Some(reason) = self.resume_refusal(cluster) {
             warn!(
                 "resharding {} cannot resume at stage {}: {reason}; {}",
                 self.key,

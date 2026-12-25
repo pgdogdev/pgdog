@@ -5,7 +5,9 @@ use derive_more::Display;
 use futures::future::join_all;
 
 use super::super::Error;
-use super::{ReshardingKey, ReshardingRecord, ReshardingStore, state_address};
+use super::{
+    RecordCluster, ReshardingKey, ReshardingRecord, ReshardingStore, ResumeRefusal, state_address,
+};
 use crate::backend::databases::databases;
 use crate::backend::pool::Address;
 use crate::util::{human_duration_display, safe_timeout};
@@ -26,12 +28,30 @@ pub(crate) struct ReshardingReport {
     pub(crate) state: RunState,
 }
 
-#[derive(Debug, Display)]
+#[derive(Debug, Display, PartialEq, Eq)]
 pub(crate) enum RunState {
     #[display("running")]
     Running,
     #[display("paused")]
     Paused,
+    #[display("config not swapped")]
+    ConfigNotSwapped,
+}
+
+impl ReshardingReport {
+    /// Mark a paused run whose record lies under its destination name, in one of
+    /// `databases`, and which cannot resume until the config files are swapped.
+    fn check_config_swap(&mut self, databases: &[String]) {
+        let names = &self.record.key.databases;
+        if self.state == RunState::Paused
+            && databases.contains(&names.destination)
+            && !databases.contains(&names.source)
+            && self.record.resume_refusal(RecordCluster::Destination)
+                == Some(ResumeRefusal::ConfigNotSwapped)
+        {
+            self.state = RunState::ConfigNotSwapped;
+        }
+    }
 }
 
 pub(crate) async fn scan() -> Vec<ReshardingScan> {
@@ -60,7 +80,14 @@ pub(crate) async fn scan() -> Vec<ReshardingScan> {
             .into_values()
             .map(|(address, mut databases)| async move {
                 match scan_address(&address).await {
-                    Ok(scans) => scans,
+                    Ok(mut scans) => {
+                        for scan in &mut scans {
+                            if let ReshardingScan::Found(report) = scan {
+                                report.check_config_swap(&databases);
+                            }
+                        }
+                        scans
+                    }
                     Err(error) => {
                         databases.sort();
                         vec![ReshardingScan::Failed {
@@ -121,9 +148,9 @@ fn log_other_run(report: &ReshardingReport) {
             "resharding {} is in progress ({}, stage {}, running on {}, {times})",
             record.key, record.command, record.stage, record.owner.instance_id,
         ),
-        RunState::Paused => warn!(
-            "unfinished resharding {} ({}, stage {}, paused, {times}, slot {}); resume it or abort it with WITH (abort)",
-            record.key, record.command, record.stage, record.slot_name,
+        RunState::Paused | RunState::ConfigNotSwapped => warn!(
+            "unfinished resharding {} ({}, stage {}, {}, {times}, slot {}); resume it or abort it with WITH (abort)",
+            record.key, record.command, record.stage, report.state, record.slot_name,
         ),
     }
 }
@@ -227,5 +254,50 @@ mod test {
         for store in [&running, &paused, &newer] {
             store.clear().await.unwrap();
         }
+    }
+
+    #[test]
+    fn paused_reverse_run_under_the_destination_name_needs_a_config_swap() {
+        let record = row(key("scan_state"));
+        let source = vec![record.key.databases.source.clone()];
+        let destination = vec![record.key.databases.destination.clone()];
+        let shared = [source.clone(), destination.clone()].concat();
+
+        let checked = |stage, state, databases: &[String]| {
+            let mut report = ReshardingReport {
+                record: ReshardingRecord {
+                    stage,
+                    ..record.clone()
+                },
+                state,
+            };
+            report.check_config_swap(databases);
+            report.state
+        };
+        let reverse = super::super::Stage::ReverseReplication;
+        assert_eq!(
+            checked(reverse, RunState::Paused, &destination),
+            RunState::ConfigNotSwapped
+        );
+        assert_eq!(
+            checked(reverse, RunState::Paused, &source),
+            RunState::Paused
+        );
+        assert_eq!(
+            checked(reverse, RunState::Paused, &shared),
+            RunState::Paused
+        );
+        assert_eq!(
+            checked(reverse, RunState::Running, &destination),
+            RunState::Running
+        );
+        assert_eq!(
+            checked(
+                super::super::Stage::Replication,
+                RunState::Paused,
+                &destination
+            ),
+            RunState::Paused
+        );
     }
 }
