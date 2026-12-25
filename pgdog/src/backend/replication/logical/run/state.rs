@@ -1,11 +1,10 @@
 use parking_lot::Mutex;
 use pgdog_stats::{ReshardingId, TaskId};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::super::Error;
-use super::super::resharding_state::{Slots, remove_objects};
-use super::super::subscriber::replication_origin::Origins;
+use super::super::replication_objects::ReplicationObjects;
 use super::{ReshardingKey, ReshardingRecord, ReshardingStore, Stage, copy};
 use crate::backend::Cluster;
 
@@ -58,15 +57,13 @@ impl ReshardingRunState {
         self.inner.lock().record.clone()
     }
 
-    /// Write the stage, and log the change. The same stage is not written again.
+    /// Write the stage, and log the change. Always writes: after a failed write,
+    /// the stored stage can differ from the stage in memory.
     pub(crate) async fn set_stage(&self, stage: Stage) -> Result<(), Error> {
         let (stored, store) = {
             let inner = self.inner.lock();
             if inner.ended {
                 return Err(self.no_run());
-            }
-            if inner.record.stage == stage {
-                return Ok(());
             }
             (inner.record.stage, inner.store.clone())
         };
@@ -127,16 +124,21 @@ impl ReshardingRunState {
         inner.store.take()
     }
 
-    /// End the run, then clean up the table copy, drop the slots and origins,
-    /// delete the run's row, and release its lock. Without a store, only drop
+    /// End the run, then clean up the table copy, drop the slots and origins of
+    /// both directions, delete the run's row, and release its lock. The row stays
+    /// when a drop fails, so an abort can finish. Without a store, only drop
     /// the slots and origins.
     pub(in super::super) async fn close(
         &self,
-        slots: Slots,
-        origins: Origins,
+        current: ReplicationObjects,
+        opposite: ReplicationObjects,
     ) -> Result<(), Error> {
+        let remove_objects = async {
+            let (current, opposite) = futures::join!(current.remove(), opposite.remove());
+            current.and(opposite)
+        };
         let Some(store) = self.end() else {
-            return remove_objects(slots, origins).await;
+            return remove_objects.await;
         };
         let (stage, cluster) = {
             let inner = self.inner.lock();
@@ -147,7 +149,7 @@ impl ReshardingRunState {
             if stage > Stage::Initializing {
                 copy::clean_up(&cluster, self.id).await?;
             }
-            remove_objects(slots, origins).await?;
+            remove_objects.await?;
             store.delete(self.id).await
         }
         .await;
@@ -155,9 +157,17 @@ impl ReshardingRunState {
         result
     }
 
-    /// End the run, keep its slots and origins, and release its lock.
-    pub(in super::super) async fn pause(&self) {
+    /// End the run, keep the slots and origins of the current direction, and
+    /// release its lock. Drops the objects of an unfinished cutover; a resume
+    /// at the cutover stage drops what stays.
+    pub(in super::super) async fn pause(&self, opposite: ReplicationObjects) {
         if let Some(store) = self.end() {
+            if let Err(err) = opposite.remove().await {
+                warn!(
+                    "resharding {}: cleanup of the unfinished cutover failed, a resume or an abort finishes it: {err}",
+                    self.key
+                );
+            }
             store.release().await;
             info!(
                 "resharding {} paused, replication slots and origins kept",

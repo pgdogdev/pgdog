@@ -261,6 +261,19 @@ async fn create_tables(
     Ok((source_server, dest_server))
 }
 
+async fn connect_database(database: &str) -> Result<Server, BackendError> {
+    Server::connect(
+        &Address {
+            database_name: database.into(),
+            ..Address::new_test()
+        },
+        ServerOptions::default(),
+        ConnectReason::Resharding,
+        Default::default(),
+    )
+    .await
+}
+
 async fn reset_test_database(
     admin: &mut Server,
     database: &str,
@@ -283,16 +296,7 @@ async fn reset_test_database(
     rollback_test_prepared_transactions(admin, database).await?;
     drop_test_slots(admin, database).await?;
 
-    let mut server = Server::connect(
-        &Address {
-            database_name: database.into(),
-            ..Address::new_test()
-        },
-        ServerOptions::default(),
-        ConnectReason::Resharding,
-        Default::default(),
-    )
-    .await?;
+    let mut server = connect_database(database).await?;
     server
         .execute(
             "DO $$ DECLARE item record; BEGIN \
@@ -320,16 +324,7 @@ async fn rollback_test_prepared_transactions(
     if names.is_empty() {
         return Ok(());
     }
-    let mut server = Server::connect(
-        &Address {
-            database_name: database.into(),
-            ..Address::new_test()
-        },
-        ServerOptions::default(),
-        ConnectReason::Resharding,
-        Default::default(),
-    )
-    .await?;
+    let mut server = connect_database(database).await?;
     for name in names {
         server
             .execute(format!("ROLLBACK PREPARED {}", quote_literal(&name)))

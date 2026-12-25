@@ -43,7 +43,7 @@ impl ResumeRefusal {
         } = databases;
         match self {
             Self::ConfigNotSwapped => format!(
-                "swap the [[databases]] entries of \"{source}\" and \"{destination}\" in pgdog.toml and the database names of their users in users.toml"
+                "swap \"{source}\" and \"{destination}\" in all sections of pgdog.toml and users.toml"
             ),
             Self::ReversePhase => "abort it with WITH (abort)".to_owned(),
             Self::RecordOnSource => format!(

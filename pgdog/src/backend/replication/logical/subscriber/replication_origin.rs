@@ -13,6 +13,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use super::super::Error;
+use super::super::replication_objects::Slots;
 use super::connect_address;
 use crate::{
     backend::{Cluster, Error as BackendError, Server, pool::Address, pool::LbRequest},
@@ -71,30 +72,27 @@ impl ReplicationOrigin {
     }
 
     /// The origins on every shard of `destination` for each of the given slots.
-    pub(crate) async fn for_slots(
-        destination: &Cluster,
-        slots: Vec<(usize, String)>,
-    ) -> Result<Origins, Error> {
+    pub(crate) async fn for_slots(destination: &Cluster, slots: &Slots) -> Result<Origins, Error> {
         let mut addresses = vec![];
         for shard in destination.shards() {
             addresses.push(shard.primary(&LbRequest::default()).await?.addr().clone());
         }
 
         Ok(slots
-            .into_iter()
-            .map(|(number, slot_name)| {
+            .iter()
+            .map(|(number, slot)| {
                 let origins = addresses
                     .iter()
                     .enumerate()
                     .map(|(shard, address)| {
                         ReplicationOrigin::builder()
-                            .name(&slot_name)
+                            .name(slot.name())
                             .address(address)
                             .shard(shard)
                             .build()
                     })
                     .collect();
-                (number, origins)
+                (*number, origins)
             })
             .collect())
     }

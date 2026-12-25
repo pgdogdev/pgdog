@@ -120,10 +120,6 @@ impl<K> Deref for ReplicationSlot<K> {
     }
 }
 
-pub(crate) fn permanent_slot_name(base: &str, shard: usize) -> String {
-    format!("{base}_{shard}")
-}
-
 pub(crate) fn reverse_slot_name(base: &str) -> String {
     format!("{base}_reverse")
 }
@@ -137,7 +133,7 @@ impl ReplicationSlot<Permanent> {
         shard: usize,
     ) -> Self {
         let name = name.unwrap_or(format!("__pgdog_repl_{}", random_string(18).to_lowercase()));
-        let name = permanent_slot_name(&name, shard);
+        let name = format!("{name}_{shard}");
 
         Self::wrap(ReplicationSlotInner {
             address: address.clone(),

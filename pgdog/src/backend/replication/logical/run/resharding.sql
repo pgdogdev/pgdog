@@ -17,11 +17,13 @@ CREATE TABLE IF NOT EXISTS pgdog.resharding (
     config JSONB NOT NULL,
     instance_id TEXT NOT NULL,
     run_id UUID NOT NULL,
-    task_id BIGINT,
+    task_id BIGINT NOT NULL,
     format_version INTEGER NOT NULL,
     started_at TIMESTAMP NOT NULL,
     resumed_at TIMESTAMP,
     UNIQUE (source_db, destination_db, publication)
 );
+
+ALTER TABLE pgdog.resharding ALTER COLUMN task_id DROP NOT NULL;
 
 COMMIT;

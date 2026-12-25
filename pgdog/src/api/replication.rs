@@ -25,7 +25,7 @@ use crate::backend::replication::logical::publisher::replication_stream::{
 use crate::backend::replication::logical::publisher::{
     Lsn, Permanent, ReplicationSlot, Table, reverse_slot_name,
 };
-use crate::backend::replication::logical::resharding_state::{ReplicationObjects, ReshardingState};
+use crate::backend::replication::logical::resharding_state::ReshardingState;
 use crate::backend::replication::logical::run::replication::prepare_replication;
 use crate::backend::replication::logical::run::{ReplicateOptions, ReshardOptions};
 use crate::backend::replication::logical::subscriber::replication_origin::ReplicationOrigin;
@@ -228,7 +228,12 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
             && matches!(result, Err(Error::ReplicationAborted));
 
         if stopped_in_rollback_window {
+            let databases = self.state.databases();
             info!("[replication] stopped in the rollback window, migration complete");
+            warn!(
+                "resharding {databases}: the config swap is in memory only; if you did not update the config files after the cutover, the next start sends traffic back to the old cluster; to prevent this, {}",
+                ResumeRefusal::ConfigNotSwapped.help(&databases)
+            );
             return Ok(());
         }
 
@@ -499,9 +504,10 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         result
     }
 
-    /// Create the objects of the other direction, swap the config and commit.
-    /// A failure before the commit swaps the config back and returns the run to
-    /// replication; traffic stays stopped only when the swap back fails.
+    /// Create the objects of the opposite direction, swap the config and commit.
+    /// A failure before the commit swaps the config back and ends the run: its
+    /// controller drops the new objects. Traffic stays stopped only when the
+    /// swap back fails.
     async fn cutover(&mut self, ctx: &TaskContext<T>) -> Result<(), Error> {
         let mut maintenance = std::mem::replace(&mut self.maintenance, MaintenanceMode::new());
         let state = &self.state;
@@ -509,13 +515,13 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         let window = T::cancel_timeout() / 3;
         let databases = state.databases();
         let swap = || cutover(&databases.source, &databases.destination);
-        let mut new_objects = ReplicationObjects::default();
         let mut swapped = false;
         warn!("cutting over");
         ctx.set_status(ReplicationStatus::PreparingReverseReplication.into());
 
         let committed = async {
-            new_objects = state.create_reverse_objects(&token).await?;
+            let objects = state.opposite_objects().await?;
+            objects.create(&token).await?;
             if token.is_cancelled() {
                 return Err(Error::ReplicationAborted);
             }
@@ -539,6 +545,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         .await;
 
         if let Err(err) = committed {
+            warn!("[replication] cutover failed: {err}");
             if swapped {
                 let swapped_back = safe_timeout(window, async {
                     let config = swap().await?;
@@ -556,18 +563,17 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
                     return Err(err);
                 }
             }
-            warn!("[replication] cutover failed, returning to replication: {err}");
-            if let Err(cleanup) = new_objects.remove().await {
-                warn!("[replication] cleanup of the new slots and origins failed: {cleanup}");
-            }
-            if let Err(stage) = state.cancel_cutover().await {
-                warn!("[replication] the run stays at the cutover stage: {stage}");
-            }
             maintenance.resume_traffic().await;
+            if swapped && let Err(save) = state.set_cutover_stage().await {
+                warn!(
+                    "resharding {databases}: the cutover failed and traffic is back on \"{}\", but pgdog could not save this result: {save};",
+                    databases.source
+                );
+            }
             return Err(err);
         }
 
-        let old_objects = state.switch_direction(new_objects);
+        let old_objects = state.switch_direction();
         maintenance.resume_traffic().await;
         warn!(
             "resharding {databases}: the config swap is in memory only; {} before the next restart",

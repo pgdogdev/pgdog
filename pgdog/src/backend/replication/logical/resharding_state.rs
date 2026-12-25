@@ -2,54 +2,27 @@ use futures::future::try_join_all;
 use futures::prelude::future::join_all;
 use parking_lot::Mutex;
 use pgdog_stats::{Databases, ReshardingDirection};
-use std::{collections::HashMap, fmt::Display, sync::Arc, time::Duration};
-use tokio::task::JoinHandle;
+use std::{fmt::Display, sync::Arc};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 
 use super::publisher::{Permanent, ReplicationSlot, ShardTables, Table, reverse_slot_name};
+use super::replication_objects::ReplicationObjects;
 use super::resharding_target::{Clusters, ReshardingTarget};
-use super::run::{ReshardingKey, ReshardingRunState, RunMode, Stage};
-use super::subscriber::replication_origin::{Origins, ReplicationOrigin};
+use super::run::{ReshardingRunState, RunMode, Stage};
+use super::subscriber::replication_origin::ReplicationOrigin;
 use super::tables_sync::tables_sync;
 use super::*;
-use crate::backend::Cluster;
-use crate::backend::Error as BackendError;
-use crate::backend::pool::{Address, LbRequest};
-use crate::config::config;
-use crate::tasks;
-use crate::util::safe_timeout;
-
-pub(super) type Slots = HashMap<usize, ReplicationSlot<Permanent>>;
 
 #[derive(Debug, Default)]
 struct ReshardingStateInner {
     /// Shard -> Tables mapping.
     tables: ShardTables,
-    /// Shard -> Replication slot mapping.
-    slots: Slots,
-    origins: Origins,
+    /// The slots and origins of the current direction.
+    current: ReplicationObjects,
+    /// The slots and origins of the opposite direction, during a cutover.
+    opposite: ReplicationObjects,
     direction: ReshardingDirection,
-}
-
-impl ReshardingStateInner {
-    /// Take every slot out of this state.
-    fn take_slots(&mut self) -> Slots {
-        std::mem::take(&mut self.slots)
-    }
-
-    /// Take the slots out that was created by this state.
-    fn take_owned_slots(&mut self) -> Slots {
-        let mut slots = self.take_slots();
-        slots.retain(|_, slot| !slot.existing());
-
-        slots
-    }
-
-    /// Take every origin out of this state.
-    fn take_origins(&mut self) -> Origins {
-        std::mem::take(&mut self.origins)
-    }
+    has_cut_over: bool,
 }
 
 /// The shared state for the resharding tasks and components.
@@ -67,31 +40,27 @@ impl ReshardingState {
         target: Arc<ReshardingTarget>,
         slot_name: String,
         run: ReshardingRunState,
-        slots: Slots,
-        origins: Origins,
+        objects: ReplicationObjects,
     ) -> Self {
         Self {
             target,
             slot_name,
             inner: Arc::new(Mutex::new(ReshardingStateInner {
-                slots,
-                origins,
+                current: objects,
                 ..Default::default()
             })),
             run,
         }
     }
 
-    /// Take every slot and origin out of this state.
-    pub(super) fn take_objects(&self) -> (Slots, Origins) {
-        let mut inner = self.inner.lock();
-        (inner.take_slots(), inner.take_origins())
+    /// Take the slots and origins of the current direction out of this state.
+    pub(super) fn take_objects(&self) -> ReplicationObjects {
+        std::mem::take(&mut self.inner.lock().current)
     }
 
-    /// Take the slots this state created, and every origin, out of this state.
-    pub(super) fn take_owned_objects(&self) -> (Slots, Origins) {
-        let mut inner = self.inner.lock();
-        (inner.take_owned_slots(), inner.take_origins())
+    /// Take the slots and origins of an unfinished cutover out of this state.
+    pub(super) fn take_opposite_objects(&self) -> ReplicationObjects {
+        std::mem::take(&mut self.inner.lock().opposite)
     }
 
     pub(crate) fn clusters(&self) -> Arc<Clusters> {
@@ -169,6 +138,7 @@ impl ReshardingState {
     pub(crate) fn slot(&self, shard: usize) -> Result<ReplicationSlot<Permanent>, Error> {
         self.inner
             .lock()
+            .current
             .slots
             .get(&shard)
             .cloned()
@@ -178,6 +148,7 @@ impl ReshardingState {
     pub(crate) fn origins(&self, shard: usize) -> Result<Vec<ReplicationOrigin>, Error> {
         self.inner
             .lock()
+            .current
             .origins
             .get(&shard)
             .cloned()
@@ -192,35 +163,23 @@ impl ReshardingState {
     /// TODO: Add support for 2-phase commit.
     pub(crate) async fn create_slots(&self, cancel: &CancellationToken) -> Result<(), Error> {
         self.check_not_ended()?;
-        if !self.inner.lock().slots.is_empty() {
+        if self.has_slots() {
             return Err(Error::SlotsAlreadyCreated(self.slot_name.clone()));
         }
         if cancel.is_cancelled() {
             return Err(Error::ReplicationAborted);
         }
-        let slots = self
-            .slot_handles(&self.clusters().source, &self.slot_name)
-            .await?;
-        self.inner.lock().slots = slots.clone();
-        join_all(slots.values().map(|slot| slot.reuse_or_create()))
+        let objects = ReplicationObjects::with_slots(
+            &self.clusters().source,
+            self.publication(),
+            &self.slot_name,
+        )
+        .await?;
+        self.inner.lock().current = objects.clone();
+        join_all(objects.slots.values().map(|slot| slot.reuse_or_create()))
             .await
             .into_iter()
             .collect()
-    }
-
-    /// The slot of the run on every shard of the cluster.
-    async fn slot_handles(&self, cluster: &Cluster, slot_name: &str) -> Result<Slots, Error> {
-        let mut slots = Slots::new();
-        for (number, addr) in primaries(cluster).await?.into_iter().enumerate() {
-            let slot = ReplicationSlot::new_permanent(
-                self.publication(),
-                &addr,
-                Some(slot_name.to_owned()),
-                number,
-            );
-            slots.insert(number, slot);
-        }
-        Ok(slots)
     }
 
     /// The stage of a run that replicates in the current direction.
@@ -239,56 +198,25 @@ impl ReshardingState {
         }
     }
 
-    /// Create the slots and origins of the other direction: the slots on the
-    /// destination, the origins on the source.
-    pub(crate) async fn create_reverse_objects(
-        &self,
-        cancel: &CancellationToken,
-    ) -> Result<ReplicationObjects, Error> {
+    /// The slots and origins of the opposite direction: the slots on the
+    /// destination, the origins on the source. Creates nothing in Postgres.
+    /// The state owns them from here, so the end of the run removes them.
+    pub(crate) async fn opposite_objects(&self) -> Result<ReplicationObjects, Error> {
         self.check_not_ended()?;
         let clusters = self.clusters();
-        if cancel.is_cancelled() {
-            return Err(Error::ReplicationAborted);
-        }
-
         let slot_name = match self.direction() {
             ReshardingDirection::Forward => reverse_slot_name(&self.slot_name),
             ReshardingDirection::Reverse => self.slot_name.clone(),
         };
-        let mut objects = ReplicationObjects {
-            slots: self.slot_handles(&clusters.destination, &slot_name).await?,
-            origins: Origins::default(),
-        };
-        let created = async {
-            try_join_all(objects.slots.values().map(|slot| slot.reuse_or_create())).await?;
-            let slots = objects
-                .slots
-                .iter()
-                .map(|(number, slot)| (*number, slot.name().to_owned()))
-                .collect();
-            objects.origins = ReplicationOrigin::for_slots(&clusters.source, slots).await?;
-            try_join_all(
-                objects
-                    .origins
-                    .values()
-                    .flatten()
-                    .map(ReplicationOrigin::recreate),
-            )
-            .await
-        }
-        .await;
-        match created {
-            Ok(_) => Ok(objects),
-            Err(err) => {
-                if let Err(cleanup) = objects.remove().await {
-                    warn!(
-                        "resharding {}: cleanup of the cutover slots and origins failed: {cleanup}",
-                        self.run_key()
-                    );
-                }
-                Err(err)
-            }
-        }
+        let objects = ReplicationObjects::new(
+            &clusters.destination,
+            &clusters.source,
+            self.publication(),
+            &slot_name,
+        )
+        .await?;
+        self.inner.lock().opposite = objects.clone();
+        Ok(objects)
     }
 
     /// Write the stage that commits the cutover: the reverse phase after a
@@ -306,9 +234,9 @@ impl ReshardingState {
         self.run.set_stage(self.replication_stage()).await
     }
 
-    /// After the config swap and the commit, replicate in the other direction
+    /// After the config swap and the commit, replicate in the opposite direction
     /// with the objects of the cutover. Returns the objects of the old direction.
-    pub(crate) fn switch_direction(&self, objects: ReplicationObjects) -> ReplicationObjects {
+    pub(crate) fn switch_direction(&self) -> ReplicationObjects {
         let clusters = self.clusters();
         let (record_cluster, direction) = match self.direction() {
             ReshardingDirection::Forward => (&clusters.source, ReshardingDirection::Reverse),
@@ -317,26 +245,28 @@ impl ReshardingState {
         self.run.set_cluster(record_cluster.clone());
         let mut inner = self.inner.lock();
         inner.direction = direction;
-        ReplicationObjects {
-            slots: std::mem::replace(&mut inner.slots, objects.slots),
-            origins: std::mem::replace(&mut inner.origins, objects.origins),
-        }
+        inner.has_cut_over = true;
+        let next = std::mem::take(&mut inner.opposite);
+        std::mem::replace(&mut inner.current, next)
+    }
+
+    pub(super) fn has_cut_over(&self) -> bool {
+        self.inner.lock().has_cut_over
     }
 
     pub(super) async fn create_origins(&self) -> Result<(), Error> {
         self.check_not_ended()?;
-        let slots: Vec<(usize, String)> = self
-            .inner
-            .lock()
-            .slots
-            .iter()
-            .map(|(number, slot)| (*number, slot.name().to_owned()))
-            .collect();
+        let origins = {
+            let slots = self.inner.lock().current.slots.clone();
+            ReplicationOrigin::for_slots(&self.clusters().destination, &slots).await?
+        };
 
-        for (number, origins) in
-            ReplicationOrigin::for_slots(&self.clusters().destination, slots).await?
-        {
-            self.inner.lock().origins.insert(number, origins.clone());
+        for (number, origins) in origins {
+            self.inner
+                .lock()
+                .current
+                .origins
+                .insert(number, origins.clone());
             try_join_all(origins.iter().map(ReplicationOrigin::recreate)).await?;
         }
 
@@ -345,10 +275,8 @@ impl ReshardingState {
 
     pub(super) fn has_origins(&self) -> bool {
         let inner = self.inner.lock();
-        inner
-            .slots
-            .keys()
-            .all(|number| inner.origins.contains_key(number))
+        let ReplicationObjects { slots, origins } = &inner.current;
+        slots.keys().all(|number| origins.contains_key(number))
     }
 
     pub(crate) fn cleanup_on_cancel(&self) -> bool {
@@ -364,10 +292,11 @@ impl ReshardingState {
     }
 
     pub(crate) fn has_slots(&self) -> bool {
-        !self.inner.lock().slots.is_empty()
+        !self.inner.lock().current.slots.is_empty()
     }
 
-    pub(super) fn run_key(&self) -> ReshardingKey {
+    #[cfg(test)]
+    pub(super) fn run_key(&self) -> super::run::ReshardingKey {
         self.target.run_key()
     }
 
@@ -375,11 +304,9 @@ impl ReshardingState {
     /// Clean up the table copy, drop the slots and origins, then delete the
     /// record and release the lock.
     pub(super) async fn close_run(&self) -> Result<(), Error> {
-        let (slots, origins) = {
-            let mut inner = self.inner.lock();
-            (inner.take_slots(), inner.take_origins())
-        };
-        self.run.close(slots, origins).await
+        self.run
+            .close(self.take_objects(), self.take_opposite_objects())
+            .await
     }
 
     fn check_not_ended(&self) -> Result<(), Error> {
@@ -399,84 +326,17 @@ impl Display for ReshardingState {
     }
 }
 
-/// The slots and origins of one replication direction.
-#[derive(Debug, Default)]
-pub(crate) struct ReplicationObjects {
-    slots: Slots,
-    origins: Origins,
-}
-
-impl ReplicationObjects {
-    pub(crate) async fn remove(self) -> Result<(), Error> {
-        remove_objects(self.slots, self.origins).await
-    }
-}
-
-async fn primaries(cluster: &Cluster) -> Result<Vec<Address>, Error> {
-    try_join_all(cluster.shards().iter().map(|shard| async move {
-        Ok::<_, Error>(shard.primary(&LbRequest::default()).await?.addr().clone())
-    }))
-    .await
-}
-
-pub(super) async fn remove_objects(slots: Slots, origins: Origins) -> Result<(), Error> {
-    let slots = remove_slots(slots);
-    let origins = remove_origins(origins);
-    slots.await?.and(origins.await?)
-}
-
-fn remove_slots(slots: Slots) -> JoinHandle<Result<(), Error>> {
-    tasks::spawn("replication slot cleanup", async move {
-        let timeout =
-            Duration::from_millis(config().config.resharding.replication_slot_drop_timeout);
-        let removals = slots.into_values().map(|slot| async move {
-            let slot_name = slot.name().to_owned();
-            match safe_timeout(timeout, slot.drop_slot()).await {
-                Ok(Err(Error::Backend(BackendError::ExecutionError(error))))
-                    if error.code == "42704" =>
-                {
-                    warn!("replication slot \"{slot_name}\" was already gone");
-                    Ok(())
-                }
-                Ok(result) => result,
-                Err(_) => Err(Error::SlotDropTimeout(slot_name)),
-            }
-        });
-
-        let result: Result<Vec<_>, _> = join_all(removals).await.into_iter().collect();
-        if let Err(err) = &result {
-            warn!("failed to drop replication slots: {err}");
-        }
-
-        result.map(|_| ())
-    })
-}
-
-fn remove_origins(origins: Origins) -> JoinHandle<Result<(), Error>> {
-    tasks::spawn("replication origin cleanup", async move {
-        let removals = origins
-            .into_values()
-            .flatten()
-            .map(|origin| async move { origin.drop_origin().await });
-
-        let result: Result<Vec<_>, _> = join_all(removals).await.into_iter().collect();
-        if let Err(err) = &result {
-            warn!("failed to drop replication origins: {err}");
-        }
-
-        result.map(|_| ())
-    })
-}
-
 #[cfg(test)]
 impl ReshardingState {
     pub(super) fn origin_count(&self) -> usize {
-        self.inner.lock().origins.values().map(Vec::len).sum()
+        let inner = self.inner.lock();
+        inner.current.origins.values().map(Vec::len).sum()
     }
 
     pub(super) fn owned_slot_count(&self) -> usize {
         self.inner
             .lock()
+            .current
             .slots
             .values()
             .filter(|slot| !slot.existing())
@@ -487,46 +347,27 @@ impl ReshardingState {
 #[cfg(test)]
 mod test {
     use pgdog_stats::ReshardingDirection;
-    use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
-    use super::{ReshardingState, ReshardingStateInner};
+    use super::ReshardingState;
     use crate::backend::Cluster;
-    use crate::backend::pool::LbRequest;
     use crate::backend::replication::logical::Error;
     use crate::backend::replication::logical::controller::test::{
         REPLICATE, keyed, keyed_publication, origin_count, remove_resumable, resharding_rows,
         resume, slot_count, start, state_with_publication, stored_stage, wait_until_removed,
     };
-    use crate::backend::replication::logical::publisher::ReplicationSlot;
     use crate::backend::replication::logical::publisher::test::setup_publication;
+    use crate::backend::replication::logical::replication_objects::ReplicationObjects;
     use crate::backend::replication::logical::run::Stage;
     use crate::backend::replication::logical::run::replication::prepare_replication;
     use crate::config::config;
 
-    async fn inner_with_slots(source: &Cluster, slot_name: &str) -> ReshardingStateInner {
-        let mut inner = ReshardingStateInner::default();
-
-        for (number, shard) in source.shards().iter().enumerate() {
-            let addr = shard
-                .primary(&LbRequest::default())
-                .await
-                .unwrap()
-                .addr()
-                .clone();
-            let slot = ReplicationSlot::new_permanent(
-                "publication_test",
-                &addr,
-                Some(slot_name.to_owned()),
-                number,
-            );
-
-            slot.reuse_or_create().await.unwrap();
-
-            inner.slots.insert(number, slot);
-        }
-
-        inner
+    async fn created_slots(source: &Cluster, slot_name: &str) -> ReplicationObjects {
+        let objects = ReplicationObjects::with_slots(source, "publication_test", slot_name)
+            .await
+            .unwrap();
+        objects.create(&CancellationToken::new()).await.unwrap();
+        objects
     }
 
     fn state_for(source: &Cluster, slot_name: &str) -> ReshardingState {
@@ -615,62 +456,90 @@ mod test {
     #[tokio::test]
     async fn close_run_keeping_slots_drops_origins() {
         crate::logger();
-        let mut publication = setup_publication().await;
         let name = "state_origins_detach";
+        let mut publication = keyed_publication(name).await;
         let source = Cluster::new_test(&config());
         source.launch();
 
-        let state = state_for(&source, name);
-        prepare_replication(&state, &CancellationToken::new())
+        remove_resumable(&mut publication.server, name).await;
+
+        let run = start(keyed(&source, name, true), 1).await.unwrap();
+        prepare_replication(run.state(), &CancellationToken::new())
             .await
             .unwrap();
         assert!(origin_count(&mut publication.server, name).await > 0);
         let slots = slot_count(&mut publication.server, name).await;
         assert!(slots > 0);
 
-        state.inner.lock().take_slots();
-
-        state.close_run().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while origin_count(&mut publication.server, name).await != 0 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .unwrap();
+        run.close_keeping_slots().await.unwrap();
+        assert_eq!(origin_count(&mut publication.server, name).await, 0);
         assert_eq!(slot_count(&mut publication.server, name).await, slots);
+        assert_eq!(resharding_rows(&mut publication.server, name).await, 0);
 
-        publication
-            .server
-            .execute(format!(
-                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE '{name}%'"
-            ))
-            .await
-            .unwrap();
+        remove_resumable(&mut publication.server, name).await;
         source.shutdown();
         publication.cleanup().await;
     }
 
     #[tokio::test]
-    async fn take_owned_slots_keeps_a_slot_it_reused() {
+    async fn owned_objects_leave_out_a_slot_it_reused() {
         crate::logger();
         let mut publication = setup_publication().await;
         let name = "state_cleanup_keeps";
         let source = Cluster::new_test(&config());
         source.launch();
 
-        let mut owner = inner_with_slots(&source, name).await;
+        let owner = created_slots(&source, name).await;
         let created = slot_count(&mut publication.server, name).await;
         assert!(created > 0);
 
-        let mut reused = inner_with_slots(&source, name).await;
-        assert!(reused.take_owned_slots().is_empty());
+        let reused = created_slots(&source, name).await;
+        assert!(reused.owned().slots.is_empty());
         assert_eq!(slot_count(&mut publication.server, name).await, created);
 
-        super::remove_objects(owner.take_slots(), Default::default())
-            .await
-            .unwrap();
+        owner.remove().await.unwrap();
 
+        source.shutdown();
+        publication.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn stop_in_an_unfinished_cutover_drops_the_new_objects() {
+        crate::logger();
+        let name = "state_cutover_stop";
+        let mut publication = keyed_publication(name).await;
+        let source = Cluster::new_test(&config());
+        source.launch();
+        let shards = source.shards().len() as i64;
+        let cancel = CancellationToken::new();
+
+        for cleanup_on_cancel in [true, false] {
+            remove_resumable(&mut publication.server, name).await;
+            let run = start(keyed(&source, name, cleanup_on_cancel), 1)
+                .await
+                .unwrap();
+            let state = run.state().clone();
+            prepare_replication(&state, &cancel).await.unwrap();
+            state.set_cutover_stage().await.unwrap();
+            let objects = state.opposite_objects().await.unwrap();
+            objects.create(&cancel).await.unwrap();
+            drop(objects);
+            assert_eq!(slot_count(&mut publication.server, name).await, shards * 2);
+
+            run.stop().await.unwrap();
+            let kept = i64::from(!cleanup_on_cancel);
+            assert_eq!(
+                slot_count(&mut publication.server, name).await,
+                shards * kept
+            );
+            assert_eq!(
+                origin_count(&mut publication.server, name).await,
+                shards * shards * kept
+            );
+            assert_eq!(resharding_rows(&mut publication.server, name).await, kept);
+        }
+
+        remove_resumable(&mut publication.server, name).await;
         source.shutdown();
         publication.cleanup().await;
     }
@@ -692,9 +561,11 @@ mod test {
         state.set_cutover_stage().await.unwrap();
         assert_eq!(stored_stage(&mut publication.server, name).await, "cutover");
 
-        let objects = state.create_reverse_objects(&cancel).await.unwrap();
+        let objects = state.opposite_objects().await.unwrap();
+        objects.create(&cancel).await.unwrap();
         state.commit_cutover().await.unwrap();
-        state.switch_direction(objects).remove().await.unwrap();
+        drop(objects);
+        state.switch_direction().remove().await.unwrap();
         prepare_replication(&state, &cancel).await.unwrap();
         assert_eq!(
             stored_stage(&mut publication.server, name).await,

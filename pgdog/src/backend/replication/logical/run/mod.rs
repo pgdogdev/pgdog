@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::time::SystemTime;
 
 use derive_more::{Display, FromStr, FromStrError};
@@ -7,7 +6,6 @@ use pgdog_stats::{CommandKind, Databases, InstanceId, ReshardingId, RunId, TaskI
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::publisher::{Permanent, ReplicationSlot};
 use super::{Error, RecordMismatch, ResumeRefusal};
 use crate::backend::{
     Cluster,
@@ -297,27 +295,6 @@ impl ReshardingRecord {
 
 fn command_text(command: &ReshardingCommand) -> String {
     serde_json::to_string(command).expect("command is valid JSON")
-}
-
-pub(crate) async fn existing_slots(
-    source: &Cluster,
-    publication: &str,
-    slot_name: &str,
-) -> Result<HashMap<usize, ReplicationSlot<Permanent>>, Error> {
-    let mut slots = HashMap::new();
-    for (number, shard) in source.shards().iter().enumerate() {
-        let addr = shard.primary(&LbRequest::default()).await?.addr().clone();
-        let slot =
-            ReplicationSlot::new_permanent(publication, &addr, Some(slot_name.to_owned()), number);
-        match slot.verify_exists().await {
-            Ok(()) | Err(Error::ReplicationSlotWalLost(_)) => {
-                slots.insert(number, slot);
-            }
-            Err(Error::MissingReplicationSlot(_)) => (),
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(slots)
 }
 
 #[cfg(test)]

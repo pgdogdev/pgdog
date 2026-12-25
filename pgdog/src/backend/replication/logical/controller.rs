@@ -1,20 +1,18 @@
-use futures::future::try_join_all;
 use pgdog_stats::{CommandKind, Databases, TaskId};
 use std::sync::Arc;
 use tracing::{info, warn};
 
-use super::publisher::{ReplicationSlot, permanent_slot_name, reverse_slot_name};
-use super::resharding_state::{ReshardingState, Slots, remove_objects};
+use super::publisher::reverse_slot_name;
+use super::replication_objects::ReplicationObjects;
+use super::resharding_state::ReshardingState;
 use super::resharding_target::ReshardingTarget;
 use super::run::copy;
 use super::run::{
     RecordCluster, ReshardingCommand, ReshardingKey, ReshardingRecord, ReshardingRunState,
-    ReshardingStore, RunMode, Stage, TaskOwner, existing_slots,
+    ReshardingStore, RunMode, Stage, TaskOwner,
 };
-use super::subscriber::replication_origin::{Origins, ReplicationOrigin};
 use super::*;
 use crate::backend::Cluster;
-use crate::backend::pool::LbRequest;
 use crate::tasks;
 use crate::util::random_string;
 
@@ -79,8 +77,7 @@ impl ReshardingController<Raw> {
         let OpenedRun {
             store,
             record,
-            slots,
-            origins,
+            objects,
         } = if resume {
             Box::pin(self.resume_run(command)).await?
         } else {
@@ -101,7 +98,7 @@ impl ReshardingController<Raw> {
             self.target.clusters().destination.clone(),
             !self.target.mode.cleanup_on_cancel(),
         );
-        let state = ReshardingState::new(Arc::clone(&self.target), slot_name, run, slots, origins);
+        let state = ReshardingState::new(Arc::clone(&self.target), slot_name, run, objects);
 
         Ok(ReshardingController {
             target: self.target,
@@ -129,9 +126,14 @@ impl ReshardingController<Raw> {
         )
         .await?;
         let record = unlock_on_error(&store, async {
-            let existing = existing_slots(&clusters.source, &self.target.publication, &slot_name)
-                .await?
-                .len();
+            let publication = &self.target.publication;
+            let existing =
+                ReplicationObjects::with_slots(&clusters.source, publication, &slot_name)
+                    .await?
+                    .existing()
+                    .await?
+                    .slots
+                    .len();
             if existing != 0 && existing != clusters.source.shards().len() {
                 return Err(Error::ReshardingSlotsPartial(slot_name.clone()));
             }
@@ -149,8 +151,7 @@ impl ReshardingController<Raw> {
         Ok(OpenedRun {
             store,
             record,
-            slots: Slots::default(),
-            origins: Origins::default(),
+            objects: ReplicationObjects::default(),
         })
     }
 
@@ -163,7 +164,7 @@ impl ReshardingController<Raw> {
             .locate_run_record()
             .await?
             .ok_or_else(|| Error::NoResharding(self.target.run_key().to_string()))?;
-        let (slots, origins) = unlock_on_error(&store, async {
+        let objects = unlock_on_error(&store, async {
             record.validate_resume(
                 cluster,
                 command,
@@ -173,90 +174,59 @@ impl ReshardingController<Raw> {
                     .unwrap_or(&record.slot_name),
                 &self.target.config_snapshot()?,
             )?;
+            let clusters = self.target.clusters();
+            let publication = &self.target.publication;
             if record.stage == Stage::Cutover {
                 // make sure we remove the reverse replication objects that
                 // might have been created during cutover, but the cutover
                 // wasn't finished.
-                let clusters = self.target.clusters();
-                remove_direction(
+                ReplicationObjects::new(
                     &clusters.destination,
                     &clusters.source,
-                    &self.target.publication,
+                    publication,
                     &reverse_slot_name(&record.slot_name),
                 )
+                .await?
+                .existing()
+                .await?
+                .remove()
                 .await?;
                 store.set_stage(record.id, Stage::Replication).await?;
                 record.stage = Stage::Replication;
             }
-            let origins = async {
-                if record.stage == Stage::Replication {
-                    self.load_origins(&record.slot_name).await
-                } else {
-                    Ok(Origins::default())
+            let objects = match record.stage {
+                Stage::Initializing => ReplicationObjects::default(),
+                Stage::CopyTables => {
+                    ReplicationObjects::with_slots(&clusters.source, publication, &record.slot_name)
+                        .await?
+                }
+                _ => {
+                    ReplicationObjects::new(
+                        &clusters.source,
+                        &clusters.destination,
+                        publication,
+                        &record.slot_name,
+                    )
+                    .await?
                 }
             };
-            let slots = async {
-                if record.stage > Stage::Initializing {
-                    self.load_slots(&record.slot_name).await
-                } else {
-                    Ok(Slots::default())
-                }
-            };
-            let loaded = futures::try_join!(slots, origins)?;
+            objects.verify_exists().await?;
             // make sure we finish all the prepared transactions from previous runs
-            copy::finish_prepared_transactions(&self.target.clusters().destination, record.id)
-                .await?;
+            copy::finish_prepared_transactions(&clusters.destination, record.id).await?;
             let owner = TaskOwner::current();
             let resumed_at = std::time::SystemTime::now();
             store.resume(record.id, &owner, resumed_at).await?;
             record.owner = owner;
             record.resumed_at = Some(resumed_at);
-            Ok(loaded)
+            Ok(objects)
         })
         .await?;
 
         Ok(OpenedRun {
             store,
             record,
-            slots,
-            origins,
+            objects,
         })
-    }
-
-    async fn load_slots(&self, slot_name: &str) -> Result<Slots, Error> {
-        let clusters = self.target.clusters();
-        try_join_all(clusters.source.shards().iter().enumerate().map(
-            |(number, shard)| async move {
-                let addr = shard.primary(&LbRequest::default()).await?.addr().clone();
-                let slot = ReplicationSlot::new_permanent(
-                    &self.target.publication,
-                    &addr,
-                    Some(slot_name.to_owned()),
-                    number,
-                );
-                slot.verify_exists().await?;
-                Ok::<_, Error>((number, slot))
-            },
-        ))
-        .await
-        .map(Slots::from_iter)
-    }
-
-    async fn load_origins(&self, slot_name: &str) -> Result<Origins, Error> {
-        let clusters = self.target.clusters();
-        let origins = ReplicationOrigin::for_slots(
-            &clusters.destination,
-            slot_names(&clusters.source, slot_name),
-        )
-        .await?;
-        try_join_all(
-            origins
-                .values()
-                .flatten()
-                .map(ReplicationOrigin::verify_exists),
-        )
-        .await?;
-        Ok(origins)
     }
 
     /// Find the record of this run on shard 0 of the destination and of the source,
@@ -323,7 +293,12 @@ impl ReshardingController<Raw> {
                 (&clusters.destination, &clusters.source),
             ] {
                 for slot_name in [&record.slot_name, &reverse] {
-                    remove_direction(slots_on, origins_on, publication, slot_name).await?;
+                    ReplicationObjects::new(slots_on, origins_on, publication, slot_name)
+                        .await?
+                        .existing()
+                        .await?
+                        .remove()
+                        .await?;
                 }
             }
             store.delete(record.id).await?;
@@ -334,24 +309,6 @@ impl ReshardingController<Raw> {
 
         result
     }
-}
-
-/// The slot name of every shard of the cluster that holds the slots.
-fn slot_names(slots_on: &Cluster, slot_name: &str) -> Vec<(usize, String)> {
-    (0..slots_on.shards().len())
-        .map(|number| (number, permanent_slot_name(slot_name, number)))
-        .collect()
-}
-
-async fn remove_direction(
-    slots_on: &Cluster,
-    origins_on: &Cluster,
-    publication: &str,
-    slot_name: &str,
-) -> Result<(), Error> {
-    let slots = existing_slots(slots_on, publication, slot_name).await?;
-    let origins = ReplicationOrigin::for_slots(origins_on, slot_names(slots_on, slot_name)).await?;
-    remove_objects(slots, origins).await
 }
 
 impl ReshardingController<Locked> {
@@ -367,12 +324,15 @@ impl ReshardingController<Locked> {
     /// Pause the run when it keeps its slots, otherwise clean it up.
     pub(crate) async fn stop(self) -> Result<(), Error> {
         let state = &self.inner.state;
+        let opposite = state.take_opposite_objects();
         if !state.run.keeps_slots() {
-            let (slots, origins) = state.take_owned_objects();
-            return state.run.close(slots, origins).await;
+            return state
+                .run
+                .close(state.take_objects().owned(), opposite)
+                .await;
         }
         state.take_objects();
-        state.run.pause().await;
+        state.run.pause(opposite).await;
         Ok(())
     }
 
@@ -380,15 +340,20 @@ impl ReshardingController<Locked> {
     /// record and release the lock.
     pub(crate) async fn close(self) -> Result<(), Error> {
         let state = &self.inner.state;
-        let (slots, origins) = state.take_objects();
-        state.run.close(slots, origins).await
+        state
+            .run
+            .close(state.take_objects(), state.take_opposite_objects())
+            .await
     }
 
     /// End the run and keep its slots, so a later run can use them.
     pub(crate) async fn close_keeping_slots(self) -> Result<(), Error> {
         let state = &self.inner.state;
-        let (_, origins) = state.take_objects();
-        state.run.close(Slots::default(), origins).await
+        let objects = state.take_objects().without_slots();
+        state
+            .run
+            .close(objects, state.take_opposite_objects())
+            .await
     }
 }
 
@@ -400,14 +365,18 @@ impl Drop for Locked {
         }
 
         let run = state.run.clone();
+        let opposite = state.take_opposite_objects();
         if run.keeps_slots() {
-            tasks::spawn("resharding run pause", async move { run.pause().await });
+            tasks::spawn(
+                "resharding run pause",
+                async move { run.pause(opposite).await },
+            );
             return;
         }
 
-        let (slots, origins) = state.take_owned_objects();
+        let current = state.take_objects().owned();
         tasks::spawn("resharding run cleanup", async move {
-            if let Err(err) = run.close(slots, origins).await {
+            if let Err(err) = run.close(current, opposite).await {
                 warn!("resharding cleanup failed: {err}");
             }
         });
@@ -426,8 +395,7 @@ struct StoredRunRecord {
 struct OpenedRun {
     store: ReshardingStore,
     record: ReshardingRecord,
-    slots: Slots,
-    origins: Origins,
+    objects: ReplicationObjects,
 }
 
 async fn lock_run_record(
@@ -468,10 +436,7 @@ pub(crate) mod test {
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
-    use super::{
-        LbRequest, OpenedRun, Raw, ReplicationOrigin, ReplicationSlot, ReshardingController,
-        permanent_slot_name, reverse_slot_name,
-    };
+    use super::{OpenedRun, Raw, ReplicationObjects, ReshardingController, reverse_slot_name};
     use crate::backend::replication::logical::publisher::test::{
         PublicationTest, setup_publication, setup_publication_tables,
     };
@@ -546,8 +511,7 @@ pub(crate) mod test {
             Arc::clone(&target),
             slot_name.to_owned(),
             ReshardingRunState::new(record, None, source.clone(), false),
-            Default::default(),
-            Default::default(),
+            ReplicationObjects::default(),
         )
     }
 
@@ -573,19 +537,19 @@ pub(crate) mod test {
 
     pub(crate) async fn remove_resumable(server: &mut Server, name: &str) {
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE '{name}%'"
             ))
             .await
             .unwrap();
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_replication_origin_drop(roname) FROM pg_replication_origin WHERE roname LIKE '__pgdog_origin_{name}%'"
             ))
             .await
             .unwrap();
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "DO $$ BEGIN IF to_regclass('pgdog.resharding') IS NOT NULL THEN \
                 DELETE FROM pgdog.resharding WHERE slot_name = '{name}'; END IF; END $$"
             ))
@@ -848,24 +812,17 @@ pub(crate) mod test {
         assert_eq!(slot_count(&mut publication.server, name).await, 1);
         assert_eq!(origin_count(&mut publication.server, name).await, 2);
 
-        let address = destination.shards()[1]
-            .primary(&LbRequest::default())
-            .await
-            .unwrap()
-            .addr()
-            .clone();
-        let reverse = reverse_slot_name(name);
-        ReplicationSlot::new_permanent(&format!("{name}_pub"), &address, Some(reverse.clone()), 1)
-            .create()
-            .await
-            .unwrap();
-        let reverse =
-            ReplicationOrigin::for_slots(&source, vec![(1, permanent_slot_name(&reverse, 1))])
-                .await
-                .unwrap();
-        for origin in reverse.values().flatten() {
-            origin.recreate().await.unwrap();
-        }
+        let mut reverse = ReplicationObjects::new(
+            &destination,
+            &source,
+            &format!("{name}_pub"),
+            &reverse_slot_name(name),
+        )
+        .await
+        .unwrap();
+        reverse.slots.retain(|shard, _| *shard == 1);
+        reverse.origins.retain(|shard, _| *shard == 1);
+        reverse.create(&CancellationToken::new()).await.unwrap();
         assert_eq!(slot_count(&mut publication.server, name).await, 2);
         assert_eq!(origin_count(&mut publication.server, name).await, 3);
 
@@ -1084,7 +1041,7 @@ pub(crate) mod test {
 
         publication
             .server
-            .execute_checked(format!("SELECT pg_drop_replication_slot('{name}_0')"))
+            .execute(format!("SELECT pg_drop_replication_slot('{name}_0')"))
             .await
             .unwrap();
         for task_id in [3, 4] {
@@ -1122,7 +1079,7 @@ pub(crate) mod test {
         run.stop().await.unwrap();
         publication
             .server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_replication_origin_advance('{kept}', '0/2000')"
             ))
             .await
@@ -1137,7 +1094,7 @@ pub(crate) mod test {
 
         publication
             .server
-            .execute_checked(format!("SELECT pg_replication_origin_drop('{lost}')"))
+            .execute(format!("SELECT pg_replication_origin_drop('{lost}')"))
             .await
             .unwrap();
         for task_id in [3, 4] {
@@ -1172,7 +1129,7 @@ pub(crate) mod test {
         remove_resumable(&mut publication.server, name).await;
         publication
             .server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_create_logical_replication_slot('{name}_0', 'pgoutput')"
             ))
             .await
@@ -1317,7 +1274,7 @@ pub(crate) mod test {
         store.release().await;
         publication
             .server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_create_logical_replication_slot('{name}_0', 'pgoutput')"
             ))
             .await
@@ -1441,12 +1398,12 @@ pub(crate) mod test {
 
     async fn recreate_keyed_publication(server: &mut Server, name: &str, create: bool) {
         server
-            .execute_checked(format!("DROP PUBLICATION IF EXISTS {name}_pub"))
+            .execute(format!("DROP PUBLICATION IF EXISTS {name}_pub"))
             .await
             .unwrap();
         if create {
             server
-                .execute_checked(format!(
+                .execute(format!(
                     "CREATE PUBLICATION {name}_pub FOR TABLE publication_test_one"
                 ))
                 .await
@@ -1502,7 +1459,7 @@ pub(crate) mod test {
             .unwrap();
         publication
             .server
-            .execute_checked(format!("SELECT pg_drop_replication_slot('{name}_0')"))
+            .execute(format!("SELECT pg_drop_replication_slot('{name}_0')"))
             .await
             .unwrap();
 
@@ -1539,7 +1496,7 @@ pub(crate) mod test {
 
     async fn release_lock(server: &mut Server, key: &ReshardingKey) {
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_advisory_unlock(hashtext('pgdog.resharding'), hashtext('{}'))",
                 lock_name(key)
             ))
