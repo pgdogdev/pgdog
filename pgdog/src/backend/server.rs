@@ -18,7 +18,7 @@ use super::{
     pool::Address,
     prepared_statements::{HandleResult, Prepare},
 };
-use crate::parameters::{KnownParameter, ParameterStore, Parameters};
+use crate::parameters::{ParameterStore, Parameters};
 use crate::{
     auth::{md5, scram::Client},
     backend::pool::stats::MemoryStats,
@@ -45,86 +45,16 @@ use crate::{
 };
 use crate::{net::tweak, state::State};
 
-/// A request executed on a server connection: simple-protocol queries,
-/// or an extended-protocol message batch ending in a Sync.
-#[derive(Debug, Clone)]
-pub(crate) struct ServerRequest {
-    /// Protocol messages to send.
-    messages: Vec<ProtocolMessage>,
-    /// Number of ReadyForQuery (B) messages that complete the request.
-    expected: usize,
-}
+mod client_link;
+mod client_link_result;
+mod server_request;
+mod sync_state;
+mod transaction_end_result;
 
-impl ServerRequest {
-    /// Anonymous extended-protocol query with text-format parameters.
-    /// Parameters are bound by the server, so values don't need to be
-    /// escaped.
-    pub(crate) fn parameterized(query: &str, params: &[BindParameter]) -> Self {
-        Self {
-            messages: vec![
-                Parse::new_anonymous(query).into(),
-                Bind::new_params_codes("", params, &[Format::Text]).into(),
-                Execute::new().into(),
-                ProtocolMessage::from(Sync::new()),
-            ],
-            expected: 1,
-        }
-    }
-}
-
-impl From<&str> for ServerRequest {
-    fn from(query: &str) -> Self {
-        Query::new(query).into()
-    }
-}
-
-impl From<String> for ServerRequest {
-    fn from(query: String) -> Self {
-        Query::new(query).into()
-    }
-}
-
-impl From<&String> for ServerRequest {
-    fn from(query: &String) -> Self {
-        Query::new(query).into()
-    }
-}
-
-impl From<Query> for ServerRequest {
-    fn from(query: Query) -> Self {
-        Self {
-            messages: vec![ProtocolMessage::Query(query)],
-            expected: 1,
-        }
-    }
-}
-
-impl From<Vec<Query>> for ServerRequest {
-    fn from(queries: Vec<Query>) -> Self {
-        Self {
-            expected: queries.len(),
-            messages: queries.into_iter().map(ProtocolMessage::Query).collect(),
-        }
-    }
-}
-
-impl From<&[Query]> for ServerRequest {
-    fn from(queries: &[Query]) -> Self {
-        queries.to_vec().into()
-    }
-}
-
-impl<const N: usize> From<&[Query; N]> for ServerRequest {
-    fn from(queries: &[Query; N]) -> Self {
-        queries.as_slice().into()
-    }
-}
-
-impl From<&Vec<Query>> for ServerRequest {
-    fn from(queries: &Vec<Query>) -> Self {
-        queries.clone().into()
-    }
-}
+pub(crate) use client_link::ClientLinkRequest;
+pub(crate) use client_link_result::ClientLinkResult;
+pub(crate) use server_request::ServerRequest;
+pub(crate) use transaction_end_result::TransactionEndResult;
 
 /// PostgreSQL server connection.
 #[derive(Debug)]
@@ -759,57 +689,33 @@ impl Server {
     /// Synchronize parameters between client and server.
     pub(crate) async fn link_client(
         &mut self,
-        id: FrontendPid,
-        params: &ParameterStore,
-        start_transaction: Option<&str>,
-    ) -> Result<usize, Error> {
-        let mut executed = 0;
+        request: ClientLinkRequest<'_>,
+    ) -> Result<ClientLinkResult, Error> {
+        request.execute(self).await
+    }
 
-        // Sync application_name parameter and update it in the stats.
-        let server_name = self
-            .client_params
-            .get_known_default(KnownParameter::ApplicationName, "PgDog");
-        let client_name = params.get_known_default(KnownParameter::ApplicationName, "PgDog");
+    /// Commit a transaction on this server.
+    pub(crate) async fn commit_transaction(
+        &mut self,
+        record_lsn: bool,
+    ) -> Result<TransactionEndResult, Error> {
+        let mut result = TransactionEndResult::default();
 
-        self.stats.link_client(client_name, server_name, id);
+        if !record_lsn {
+            self.send_one(&Query::new("COMMIT").into()).await?;
+            self.flush().await?;
+        } else {
+            self.send_one(&Query::new("COMMIT").into()).await?;
+            self.send_one(&Query::new("SELECT pg_current_wal_lsn()").into())
+                .await?;
 
-        let sync = self.client_params.sync(params);
-
-        if !sync.is_empty() {
-            // If sync fails, the client will drop this server, and the
-            // Guard cleanup routine will reset parameters back to their original state.
-            self.mark_dirty(true);
-
-            debug!("syncing {} params", sync.len());
-            self.execute_batch(sync.deref()).await?;
-
-            executed += sync.len();
-        }
-
-        // Sync any parameters set inside the transaction. These will be
-        // automatically reverted on rollback or committed on commit.
-        if let Some(start_transaction) = start_transaction {
-            self.execute(start_transaction).await?;
-            let queries = sync.transaction_sync();
-
-            if !queries.is_empty() {
-                debug!("syncing {} in-transaction params", queries.len());
-                self.execute_batch(&queries).await?;
-                executed += queries.len();
+            while self.has_more_messages() {
+                let message = self.read().await?;
+                result.handle(message)?;
             }
         }
 
-        // Sync completed successfully.
-        self.client_params.sync_complete(sync);
-
-        // Executing `SET` will trigger the server to send `ParameterStatus` for some of them,
-        // which will not be relevant for clients syncing params.
-        self.changed_params.clear();
-
-        // The server synced successfully, so we disarm the Guard cleanup routine.
-        self.mark_dirty(false);
-
-        Ok(executed)
+        Ok(result)
     }
 
     /// Record a SET this server confirmed, so the next client
@@ -982,7 +888,15 @@ impl Server {
             }
 
             if message.code() == 'E' {
-                err = Some(ErrorResponse::from_bytes(message.to_bytes())?);
+                // Save the first error only. Subsequent errors will probably be something
+                // like "cannot execute statement inside a failed transaction".
+                //
+                // The first error is the most important since it indicates what caused the whole query
+                // chain to fail.
+                //
+                if err.is_none() {
+                    err = Some(ErrorResponse::from_bytes(message.to_bytes())?);
+                }
             }
             messages.push(message);
         }
@@ -2460,11 +2374,11 @@ pub(crate) mod test {
         let mut params = ParameterStore::default();
         params.set("application_name", "test_sync_params");
         params.set("is_superuser", opposite);
-        let changed = server
-            .link_client(FrontendPid::new(), &params, None)
+        let result = server
+            .link_client(ClientLinkRequest::new(FrontendPid::new(), &params))
             .await
             .unwrap();
-        assert_eq!(changed, 1);
+        assert_eq!(result.executed_stmts, 1);
 
         let app_name = server
             .fetch_all::<String>("SHOW application_name")
@@ -2482,11 +2396,11 @@ pub(crate) mod test {
             "is_superuser must not be changed by link_client"
         );
 
-        let changed = server
-            .link_client(FrontendPid::new(), &params, None)
+        let result = server
+            .link_client(ClientLinkRequest::new(FrontendPid::new(), &params))
             .await
             .unwrap();
-        assert_eq!(changed, 0);
+        assert_eq!(result.executed_stmts, 0);
     }
 
     #[tokio::test]
@@ -2565,35 +2479,59 @@ pub(crate) mod test {
     }
 
     #[tokio::test]
+    async fn test_link_client_transaction_statement_count() -> Result<(), Error> {
+        use crate::frontend::BufferedQuery;
+
+        let mut server = test_server().await;
+        let mut params = ParameterStore::default();
+        params.begin();
+        params.record_set_multi(BufferedQuery::Query(Query::new(
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        )));
+        let mut request = ClientLinkRequest::new(FrontendPid::new(), &params);
+        request.transaction_start = Some("BEGIN");
+        request.record_lsn = true;
+
+        let result = server.link_client(request).await?;
+        assert_eq!(
+            result.executed_stmts, 3,
+            "BEGIN, SET TRANSACTION and the LSN query"
+        );
+        assert!(result.lsn.is_some());
+        server.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_params_sync() -> Result<(), Box<dyn std::error::Error>> {
         let mut params = ParameterStore::default();
         params.set("application_name", "test");
 
         let mut server = test_server().await;
 
-        let changed = server
-            .link_client(FrontendPid::new(), &params, None)
+        let result = server
+            .link_client(ClientLinkRequest::new(FrontendPid::new(), &params))
             .await?;
-        assert_eq!(changed, 1);
+        assert_eq!(result.executed_stmts, 1);
 
-        let changed = server
-            .link_client(FrontendPid::new(), &params, None)
+        let result = server
+            .link_client(ClientLinkRequest::new(FrontendPid::new(), &params))
             .await?;
-        assert_eq!(changed, 0);
+        assert_eq!(result.executed_stmts, 0);
 
         for i in 0..25 {
             let value = format!("apples_{}", i);
             params.set("application_name", value);
 
-            let changed = server
-                .link_client(FrontendPid::new(), &params, None)
+            let result = server
+                .link_client(ClientLinkRequest::new(FrontendPid::new(), &params))
                 .await?;
-            assert_eq!(changed, 1); // SET only; the parameter already exists.
+            assert_eq!(result.executed_stmts, 1); // SET only; the parameter already exists.
 
-            let changed = server
-                .link_client(FrontendPid::new(), &params, None)
+            let result = server
+                .link_client(ClientLinkRequest::new(FrontendPid::new(), &params))
                 .await?;
-            assert_eq!(changed, 0);
+            assert_eq!(result.executed_stmts, 0);
         }
 
         Ok(())
@@ -3265,29 +3203,29 @@ pub(crate) mod test {
         params.set("application_name", "test_reset");
 
         // Sync params to server
-        let changed = server
-            .link_client(FrontendPid::new(), &params, None)
+        let result = server
+            .link_client(ClientLinkRequest::new(FrontendPid::new(), &params))
             .await
             .unwrap();
-        assert_eq!(changed, 1);
+        assert_eq!(result.executed_stmts, 1);
 
         // Same params should not need re-sync
-        let changed = server
-            .link_client(FrontendPid::new(), &params, None)
+        let result = server
+            .link_client(ClientLinkRequest::new(FrontendPid::new(), &params))
             .await
             .unwrap();
-        assert_eq!(changed, 0);
+        assert_eq!(result.executed_stmts, 0);
 
         // Execute RESET ALL which clears client_params
         server.execute("RESET ALL").await.unwrap();
 
         // Now link_client should need to re-sync because client_params was cleared
-        let changed = server
-            .link_client(FrontendPid::new(), &params, None)
+        let result = server
+            .link_client(ClientLinkRequest::new(FrontendPid::new(), &params))
             .await
             .unwrap();
-        assert!(
-            changed > 0,
+        assert_eq!(
+            result.executed_stmts, 1,
             "expected re-sync after RESET ALL cleared client_params"
         );
     }

@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     admin::server::AdminServer,
-    backend::{PubSubClient, pool},
+    backend::{PubSubClient, pool, server::TransactionEndResult},
     config::PoolerMode,
     frontend::{
         BufferedQuery, ClientRequest, Router, SetParam,
@@ -143,6 +143,24 @@ impl Connection {
             Binding::MultiShard(ref mut multi) => multi.transaction_stmt = None,
             _ => (),
         }
+    }
+
+    pub(crate) async fn commit_transaction(
+        &mut self,
+        record_lsn: bool,
+    ) -> Result<TransactionEndResult, Error> {
+        Ok(match self.binding {
+            Binding::Direct(ref mut direct) => direct.commit_transaction(record_lsn).await?,
+            Binding::MultiShard(ref mut multi) => {
+                multi.commit_transaction().await?;
+                // TODO: Shards will have different LSNs, and they don't
+                // have any meanining between each other. We need a global
+                // LSN for all shards to enforce read-after-write guarantees
+                // on multi-shard transactions.
+                Default::default()
+            }
+            _ => Default::default(),
+        })
     }
 
     /// The connection is inside a buffered transaction, i.e.,

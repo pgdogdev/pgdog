@@ -1,8 +1,8 @@
-use crate::parameters::ParameterStore;
 use std::collections::HashSet;
 
+use crate::backend::server::ClientLinkRequest;
 use crate::net::FrontendPid;
-use crate::parameters::test::new_test;
+use crate::parameters::{ParameterStore, test::new_test};
 
 use super::*;
 
@@ -11,28 +11,23 @@ pub(crate) use setup::*;
 
 #[tokio::test]
 async fn two_pc_subset_commit_counts() {
-    use crate::{
-        frontend::{
-            BufferedQuery,
-            client::query_engine::{TwoPcPhase, TwoPcTransaction},
-        },
-        parameters::ParameterStore,
+    use crate::frontend::{
+        BufferedQuery,
+        client::query_engine::{TwoPcPhase, TwoPcTransaction},
     };
 
     let mut connection = test_connection();
     connection
         .start_transaction(false, BufferedQuery::Query(Query::new("BEGIN")))
         .unwrap();
-    let pid = FrontendPid::new();
+    let params = ParameterStore::default();
+    let request = ClientLinkRequest::new(FrontendPid::new(), &params);
     for shard in [1, 2] {
         connection
             .connect(&LbRequest::default(), &route(Shard::Direct(shard), false))
             .await
             .unwrap();
-        connection
-            .link_client(pid, &ParameterStore::default())
-            .await
-            .unwrap();
+        connection.link_client(request).await.unwrap();
     }
     let transaction = TwoPcTransaction::new();
     connection
@@ -82,21 +77,18 @@ async fn two_pc_recovery_subset() {
         BufferedQuery,
         client::query_engine::{TwoPcPhase, TwoPcTransaction},
     };
-    use crate::parameters::ParameterStore;
     let mut connection = test_connection();
     connection
         .start_transaction(false, BufferedQuery::Query(Query::new("BEGIN")))
         .unwrap();
-    let pid = FrontendPid::new();
+    let params = ParameterStore::default();
+    let request = ClientLinkRequest::new(FrontendPid::new(), &params);
     for shard in [1, 2] {
         connection
             .connect(&LbRequest::default(), &route(Shard::Direct(shard), false))
             .await
             .unwrap();
-        connection
-            .link_client(pid, &ParameterStore::default())
-            .await
-            .unwrap();
+        connection.link_client(request).await.unwrap();
     }
     let transaction = TwoPcTransaction::new();
     connection
@@ -138,8 +130,9 @@ async fn test_connection_upgrade() {
     }
 
     let mut connection = test_connection();
-    let pid = FrontendPid::new();
     let params = ParameterStore::new(new_test("test_connection_connect_upgrade"));
+    let mut request = ClientLinkRequest::new(FrontendPid::new(), &params);
+    request.record_lsn = true;
 
     connection
         .connect(&LbRequest::default(), &route(Shard::Direct(0), true))
@@ -149,7 +142,8 @@ async fn test_connection_upgrade() {
     assert_eq!(1, connection.connected_servers());
     assert!(!connection.in_buffered_transaction());
 
-    connection.link_client(pid, &params).await.unwrap();
+    let direct = connection.link_client(request).await.unwrap();
+    assert!(direct.lsn.is_some());
 
     if let Binding::Direct(ref mut direct) = connection.binding {
         assert!(
@@ -165,7 +159,13 @@ async fn test_connection_upgrade() {
         .await
         .unwrap();
     assert_eq!(2, connection.connected_servers());
-    connection.link_client(pid, &params).await.unwrap();
+    let upgraded = connection.link_client(request).await.unwrap();
+    assert!(upgraded.lsn.is_some());
+    assert_eq!(upgraded.executed_stmts, direct.executed_stmts);
+
+    let repeated = connection.link_client(request).await.unwrap();
+    assert_eq!(repeated.executed_stmts, 0);
+    assert!(repeated.lsn.is_none());
 
     if let Binding::MultiShard(ref mut multi) = connection.binding {
         for server in multi.iter_mut() {

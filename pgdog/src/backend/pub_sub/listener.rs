@@ -3,6 +3,7 @@
 //! Handles notifications from Postgres and sends them out
 //! to a broadcast channel.
 //!
+use crate::backend::server::ClientLinkRequest;
 use crate::parameters::ParameterStore;
 use pgdog_util::SharedStr;
 use std::{
@@ -366,15 +367,13 @@ impl PubSubListener {
 
         let mut server = pool.standalone(ConnectReason::PubSub).await?;
 
+        let params = ParameterStore::new(Parameters::from(vec![Parameter {
+            name: "application_name".into(),
+            value: "PgDog Pub/Sub Listener".into(),
+        }]));
+
         server
-            .link_client(
-                id,
-                &ParameterStore::new(Parameters::from(vec![Parameter {
-                    name: "application_name".into(),
-                    value: "PgDog Pub/Sub Listener".into(),
-                }])),
-                None,
-            )
+            .link_client(ClientLinkRequest::new(id, &params))
             .await?;
 
         // Re-listen on this pool's channels when re-starting the task.

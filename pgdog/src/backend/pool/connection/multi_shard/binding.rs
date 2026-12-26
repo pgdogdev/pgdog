@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use futures::future::{join_all, try_join_all};
 
-use crate::backend::Error;
+use crate::backend::{
+    Error,
+    server::{ClientLinkRequest, ClientLinkResult},
+};
 use crate::frontend::client::query_engine::{
     TwoPcPhase, TwoPcTransaction, statement::phase_control,
 };
@@ -14,9 +17,7 @@ use crate::frontend::{
     BufferedQuery, ClientRequest,
     router::{CopyRow, Route, parser::Shard},
 };
-use crate::net::{Bind, FrontendPid, Message, ProtocolMessage};
-
-use crate::parameters::ParameterStore;
+use crate::net::{Bind, Message, ProtocolMessage};
 use crate::util::safe_sleep;
 
 use super::{
@@ -122,34 +123,27 @@ impl MultiBinding {
         }
     }
 
-    /// Idempotently link the client to the connected servers. This sycnrhonizes parameters and
-    /// starts a transaction on each server, if necessary.
-    ///
-    /// Each server is handled in parallel, so this is quick.
-    ///
+    /// Synchronize newly connected servers in parallel, starting a transaction if needed.
+    /// Report the maximum statement count and highest sampled LSN independently.
     pub(crate) async fn link_client(
         &mut self,
-        client_id: FrontendPid,
-        params: &ParameterStore,
-    ) -> Result<usize, Error> {
-        let transaction_start_stmt = self.transaction_stmt.as_ref().map(|q| q.query());
+        request: ClientLinkRequest<'_>,
+    ) -> Result<ClientLinkResult, Error> {
+        let request = request.with_transaction_start(self.transaction_stmt.as_deref());
 
         let futures = self
             .servers
             .iter_mut()
             .filter(|server| !server.linked)
-            .map(|server| server.link_client(client_id, params, transaction_start_stmt));
-        let results = join_all(futures).await;
-
-        let mut max = 0;
-        for result in results {
-            let synced = result?;
-            if max < synced {
-                max = synced;
-            }
+            .map(|server| server.link_client(request));
+        let mut result = ClientLinkResult::default();
+        for shard in join_all(futures).await {
+            let shard = shard?;
+            result.executed_stmts = result.executed_stmts.max(shard.executed_stmts);
+            result.lsn = result.lsn.max(shard.lsn);
         }
 
-        Ok(max)
+        Ok(result)
     }
 
     /// Reset cross-shard state after a query finished executing.
@@ -189,6 +183,22 @@ impl MultiBinding {
     async fn drain_pending(&mut self) -> Result<(), Error> {
         let futures = self.servers.iter_mut().map(|server| server.drain_pending());
         try_join_all(futures).await?;
+        Ok(())
+    }
+
+    pub(in crate::backend::pool::connection) async fn commit_transaction(
+        &mut self,
+    ) -> Result<(), Error> {
+        let futures = self
+            .servers
+            .iter_mut()
+            .map(|server| server.commit_transaction(false))
+            .collect::<Vec<_>>();
+
+        for future in join_all(futures).await {
+            future?;
+        }
+
         Ok(())
     }
 
@@ -435,8 +445,8 @@ pub(crate) mod test {
     use tokio::time::timeout;
 
     use crate::frontend::router::parser::ShardWithPriority;
-    use crate::net::{Parameter, Protocol, Query};
-    use crate::parameters::Parameters;
+    use crate::net::{FrontendPid, Parameter, Protocol, Query};
+    use crate::parameters::{ParameterStore, Parameters};
 
     use super::super::super::linked_server::test::TestLinkedServer;
     use super::super::test::having_route;
@@ -520,9 +530,14 @@ pub(crate) mod test {
             "test_multi_binding".to_string(),
         ))]);
         let params = ParameterStore::new(params);
-        let pid = FrontendPid::new();
+        let request = ClientLinkRequest::new(FrontendPid::new(), &params);
 
-        assert_eq!(1, binding.link_client(pid, &params).await.unwrap());
+        let result = binding.link_client(request).await.unwrap();
+        assert_eq!(
+            result.executed_stmts, 2,
+            "each shard executes SET application_name and BEGIN"
+        );
+        assert!(result.lsn.is_none());
         assert!(
             binding.servers.iter().all(|server| server.in_transaction()),
             "link_client starts transaction"
@@ -531,11 +546,9 @@ pub(crate) mod test {
             binding.servers.iter().all(|server| server.in_sync()),
             "link_client leaves all servers in-sync"
         );
-        assert_eq!(
-            0,
-            binding.link_client(pid, &params).await.unwrap(),
-            "link_params is idempotent"
-        );
+        let result = binding.link_client(request).await.unwrap();
+        assert_eq!(result.executed_stmts, 0, "link_client is idempotent");
+        assert!(result.lsn.is_none());
 
         assert!(
             binding.required_shards_connected(

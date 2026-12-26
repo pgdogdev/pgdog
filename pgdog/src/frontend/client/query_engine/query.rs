@@ -273,7 +273,10 @@ impl QueryEngine {
             }
 
             'E' => {
-                if matches!(self.router.command(), Command::Set { .. }) {
+                if matches!(
+                    self.router.command(),
+                    Command::Set { .. } | Command::SetMulti { .. }
+                ) {
                     self.set_failed();
                 }
                 self.result_row_counter = 0;

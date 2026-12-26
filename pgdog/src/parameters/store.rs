@@ -1,6 +1,7 @@
 use itertools::Itertools;
 
 use crate::{
+    frontend::BufferedQuery,
     net::{ParameterStatus, Query},
     stats::memory::MemoryUsage,
 };
@@ -23,6 +24,8 @@ pub(crate) struct ParameterStore {
     // Parameters set via `SET LOCAL` inside a transaction. These are saved
     // because we need to handle them before connecting to a server.
     transaction_local_params: Parameters,
+    // Original VAR_SET_MULTI statements in the order the client issued them.
+    set_multi_queries: Vec<BufferedQuery>,
     // Parameters that are being reset to their original values
     // inside a transaction. They are stored to support rolling back
     // this action inside a transaction.
@@ -249,6 +252,15 @@ impl ParameterStore {
             .or(self.transaction_params.get(name).or(self.params.get(name)))
     }
 
+    /// Record a SET TRANSACTION or SET SESSION call.
+    pub(crate) fn record_set_multi(&mut self, query: BufferedQuery) {
+        self.set_multi_queries.push(query);
+    }
+
+    pub(crate) fn set_multi_queries(&self) -> &[BufferedQuery] {
+        &self.set_multi_queries
+    }
+
     /// Insert a parameter into the store, respecting transactional semantics.
     pub(crate) fn set(
         &mut self,
@@ -387,6 +399,7 @@ impl ParameterStore {
     fn transaction_end(&mut self) {
         self.transaction_params.clear();
         self.transaction_local_params.clear();
+        self.set_multi_queries.clear();
         self.reset_params.clear();
         self.in_transaction = false;
     }

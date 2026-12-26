@@ -127,7 +127,7 @@ mod test {
                 Address, Config, Guard, Pool, PoolConfig, Request, cleanup::Cleanup,
                 recovery::Recovery, test::pool,
             },
-            server::test::test_server,
+            server::{ClientLinkRequest, test::test_server},
         },
         net::{Describe, Flush, Parse, Protocol, ProtocolMessage, Query, Sync},
     };
@@ -827,7 +827,7 @@ mod test {
         ));
 
         server
-            .link_client(FrontendPid::new(), &store, None)
+            .link_client(ClientLinkRequest::new(FrontendPid::new(), &store))
             .await
             .expect_err("statement_timeout has an invalid value");
 

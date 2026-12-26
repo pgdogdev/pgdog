@@ -1,5 +1,7 @@
-use crate::parameters::ParameterStore;
-use crate::{frontend::BufferedQuery, net::FrontendPid};
+use crate::{
+    backend::server::{ClientLinkRequest, ClientLinkResult},
+    frontend::BufferedQuery,
+};
 use std::ops::{Deref, DerefMut};
 
 use super::*;
@@ -38,17 +40,10 @@ impl DirectBinding {
     /// Link client to server. This is idempotent.
     pub(super) async fn link_client(
         &mut self,
-        id: FrontendPid,
-        params: &ParameterStore,
-    ) -> Result<usize, Error> {
-        let start_transaction = self.transaction_stmt.as_ref().map(|q| q.query());
-
-        let params = self
-            .server
-            .link_client(id, params, start_transaction)
-            .await?;
-
-        Ok(params)
+        request: ClientLinkRequest<'_>,
+    ) -> Result<ClientLinkResult, Error> {
+        let request = request.with_transaction_start(self.transaction_stmt.as_deref());
+        self.server.link_client(request).await
     }
 }
 
@@ -70,6 +65,7 @@ impl DerefMut for DirectBinding {
 pub(crate) mod test {
     use super::linked_server::test::TestLinkedServer;
     use super::*;
+    use crate::{net::FrontendPid, parameters::ParameterStore};
 
     pub(crate) struct TestDirectBinding {
         pub(crate) binding: Option<DirectBinding>,
@@ -107,11 +103,12 @@ pub(crate) mod test {
             .take()
             .unwrap();
 
-        binding
-            .link_client(FrontendPid::new(), &ParameterStore::default())
-            .await
-            .unwrap();
+        let params = ParameterStore::default();
+        let request = ClientLinkRequest::new(FrontendPid::new(), &params);
+        let result = binding.link_client(request).await.unwrap();
 
+        assert_eq!(result.executed_stmts, 1, "only BEGIN is executed");
+        assert!(result.lsn.is_none());
         assert!(binding.server.in_transaction());
         assert!(binding.server.in_sync());
     }

@@ -200,6 +200,26 @@ impl QueryEngine {
         Ok(true)
     }
 
+    /// Buffer transaction settings until checkout, or let PostgreSQL validate them immediately.
+    pub(super) async fn set_multi(
+        &mut self,
+        context: &mut QueryEngineContext<'_>,
+        client_request: &ClientRequest,
+        query: BufferedQuery,
+    ) -> Result<(), Error> {
+        if self.backend.connected() {
+            return self.execute(context, client_request, None).await;
+        }
+
+        context.params.record_set_multi(query);
+        self.fake_command_response(
+            context,
+            &client_request.messages,
+            &FakeResponse::command("SET"),
+        )
+        .await
+    }
+
     pub(crate) async fn reset_all(
         &mut self,
         context: &mut QueryEngineContext<'_>,

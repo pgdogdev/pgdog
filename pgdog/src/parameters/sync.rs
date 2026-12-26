@@ -22,6 +22,10 @@ impl ParametersSync<'_> {
     pub(crate) fn transaction_sync(&self) -> Vec<Query> {
         self.source_store.transaction_sync()
     }
+
+    pub(crate) fn queries_iter(&self) -> impl Iterator<Item = &Query> {
+        self.queries.iter()
+    }
 }
 
 impl Deref for ParametersSync<'_> {

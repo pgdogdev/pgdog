@@ -1,13 +1,14 @@
 //! Binding between frontend client and a connection on the backend.
 
 use crate::{
+    backend::server::{ClientLinkRequest, ClientLinkResult},
     frontend::{
         ClientRequest, SetParam,
         client::query_engine::{TwoPcPhase, two_pc::TwoPcTransaction},
         router::parser::Shard,
     },
-    net::{FrontendPid, ProtocolMessage, Query},
-    parameters::{ParameterStore, Parameters},
+    net::{ProtocolMessage, Query},
+    parameters::Parameters,
     state::State,
 };
 
@@ -280,13 +281,12 @@ impl Binding {
     /// Link client to server.
     pub(crate) async fn link_client(
         &mut self,
-        id: FrontendPid,
-        params: &ParameterStore,
-    ) -> Result<usize, Error> {
+        request: ClientLinkRequest<'_>,
+    ) -> Result<ClientLinkResult, Error> {
         match self {
-            Binding::Direct(server, ..) => server.link_client(id, params).await,
-            Binding::MultiShard(servers) => Ok(servers.link_client(id, params).await?),
-            _ => Ok(0),
+            Binding::Direct(server) => server.link_client(request).await,
+            Binding::MultiShard(servers) => servers.link_client(request).await,
+            _ => Ok(ClientLinkResult::default()),
         }
     }
 

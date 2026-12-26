@@ -11,13 +11,14 @@ pub(crate) use pgdog_stats::server::Counts;
 use tokio::time::Instant;
 
 use crate::{
-    backend::{Pool, pool::stats::MemoryStats},
+    backend::{Pool, pool::stats::MemoryStats, server::ClientLinkRequest},
     config::Memory,
     frontend::router::parser::{StatementType, TableChange},
     net::{
         Parameters,
         messages::{BackendPid, CommandComplete, FrontendPid},
     },
+    parameters::{KnownParameter, ParameterStore},
     state::State,
 };
 
@@ -224,11 +225,19 @@ impl Stats {
         self.sync_to_shared();
     }
 
-    pub(crate) fn link_client(&mut self, client_name: &str, server_name: &str, id: FrontendPid) {
-        self.local.shared_mut().client_id = Some(id);
+    pub(crate) fn link_client(
+        &mut self,
+        request: &ClientLinkRequest<'_>,
+        server_params: &ParameterStore,
+    ) {
+        let server_name = server_params.get_known_default(KnownParameter::ApplicationName, "PgDog");
+        let client_name = request
+            .params
+            .get_known_default(KnownParameter::ApplicationName, "PgDog");
+        self.local.shared_mut().client_id = Some(request.id);
         if client_name != server_name {
             let mut guard = self.shared.lock();
-            guard.stats.client_id = Some(id);
+            guard.stats.client_id = Some(request.id);
             guard.application_name.clear();
             guard.application_name.push_str(client_name);
         }

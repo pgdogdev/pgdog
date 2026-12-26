@@ -291,7 +291,12 @@ fn test_set_transaction_level() {
     ] {
         let command = test.execute(vec![Query::new(query).into()]);
         match &command {
-            Command::Query(route) => {
+            Command::SetMulti {
+                query: original,
+                route,
+            } => {
+                assert!(original.simple());
+                assert_eq!(original.query(), query);
                 assert_eq!(
                     route.shard(),
                     &Shard::All,
@@ -302,7 +307,16 @@ fn test_set_transaction_level() {
                     "SET TRANSACTION should be a write for '{query}'"
                 );
             }
-            _ => panic!("expected Command::Query for '{query}', got {command:#?}"),
+            _ => panic!("expected a buffered SET for '{query}', got {command:#?}"),
+        }
+
+        for parse in [Parse::new_anonymous(query), Parse::named("stmt", query)] {
+            let command = test.execute(vec![parse.into()]);
+            let Command::Query(route) = command else {
+                panic!("expected to forward extended SET for '{query}', got {command:#?}");
+            };
+            assert_eq!(route.shard(), &Shard::All);
+            assert!(route.is_write());
         }
     }
 }

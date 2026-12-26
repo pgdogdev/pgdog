@@ -99,7 +99,15 @@ impl QueryEngine {
                 self.notify_buffer.clear();
             }
             context.rollback = rollback;
-            self.execute(context, client_request, None).await?;
+
+            self.backend.commit_transaction(false).await?;
+
+            // TODO:
+            // 1. Update transaction stats previously done by handle ready for query
+            // 2. Respond to the client using fake responder.
+
+            // self.backend().commit_trn
+            // self.execute(context, client_request, None).await?;
         }
 
         Ok(())

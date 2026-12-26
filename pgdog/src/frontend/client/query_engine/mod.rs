@@ -323,6 +323,10 @@ impl QueryEngine {
                 self.set(context, client_request, &params, *set_config)
                     .await?;
             }
+            Command::SetMulti { query, .. } => {
+                self.set_multi(context, client_request, query.as_ref().clone())
+                    .await?;
+            }
             Command::ResetAll => {
                 self.reset_all(context, client_request).await?;
             }

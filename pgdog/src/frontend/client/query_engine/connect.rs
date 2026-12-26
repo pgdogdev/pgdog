@@ -5,7 +5,10 @@ use std::task::Poll;
 use tokio::time::Instant;
 use tracing::error;
 
-use crate::util::safe_timeout_from;
+use crate::{
+    backend::{pool::lb::transaction_marker, server::ClientLinkRequest},
+    util::safe_timeout_from,
+};
 
 use super::*;
 
@@ -57,14 +60,27 @@ impl QueryEngine {
                 self.debug_connected(connect_route, false);
 
                 let query_timeout = context.timeouts.query_timeout(&self.stats.state);
+                let link_request = ClientLinkRequest::new(context.id, context.params)
+                    .update_from_route(connect_route);
 
                 // We may need to sync params with the server and that reads from the socket.
-                safe_timeout_from(
+                let result = safe_timeout_from(
                     connected_at,
                     query_timeout,
-                    self.backend.link_client(context.id, context.params),
+                    self.backend.link_client(link_request),
                 )
                 .await??;
+
+                // If we requested the current transaction LSN
+                // from the servers, record the result in the global
+                // transaction markers.
+                if let Some(ref marker) = connect_route.transaction_marker
+                    && let Some(lsn) = result.lsn
+                {
+                    transaction_marker::MARKERS
+                        .record_marker(marker, lsn)
+                        .await?;
+                }
 
                 true
             }

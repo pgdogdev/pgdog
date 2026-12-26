@@ -7,8 +7,7 @@ impl QueryParser {
     /// We allow setting shard/sharding key manually outside
     /// the normal protocol flow. This command is not forwarded to the server.
     ///
-    /// All other SETs change the params on the client and are eventually sent to the server
-    /// when the client is connected to the server.
+    /// Only simple-protocol VAR_SET_MULTI statements can be buffered for replay.
     pub(super) fn set(
         &self,
         stmt: &nodes::VariableSetStmt,
@@ -17,11 +16,17 @@ impl QueryParser {
         if stmt.kind == VAR_RESET_ALL {
             Ok(Command::ResetAll)
         } else if stmt.kind == VAR_SET_MULTI {
-            // SET TRANSACTION
-            Ok(Command::Query(
-                Route::write(context.shards_calculator.shard().clone())
-                    .with_read(context.read_only),
-            ))
+            let query = context.query()?;
+            let route =
+                Route::write(context.shards_calculator.shard()).with_read(context.read_only);
+            if !query.simple() {
+                return Ok(Command::Query(route));
+            }
+
+            Ok(Command::SetMulti {
+                query: Box::new(query.clone()),
+                route,
+            })
         } else {
             let param = Self::parse_set_param(stmt)?;
             Ok(Command::Set {

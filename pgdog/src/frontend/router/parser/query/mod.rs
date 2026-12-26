@@ -105,6 +105,7 @@ impl QueryParser {
         match &mut command {
             Command::Query(route)
             | Command::Set { route, .. }
+            | Command::SetMulti { route, .. }
             | Command::Copy { route, .. }
             | Command::StartTransaction { route, .. }
             | Command::CommitTransaction { route, .. }

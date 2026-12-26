@@ -50,6 +50,10 @@ pub(crate) enum Command {
         route: Route,
         set_config: bool,
     },
+    SetMulti {
+        query: Box<BufferedQuery>,
+        route: Route,
+    },
     Split(#[allow(unused)] Vec<String>),
     ResetAll,
     InternalField {
@@ -83,7 +87,7 @@ impl Command {
 
         match self {
             Self::Query(route) => route,
-            Self::Set { route, .. } => route,
+            Self::Set { route, .. } | Self::SetMulti { route, .. } => route,
             Self::StartTransaction { route, .. } => route,
             Self::Copy { route, .. } => route,
             Self::CommitTransaction { route, .. } => route,

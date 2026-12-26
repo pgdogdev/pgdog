@@ -1,5 +1,4 @@
-use crate::net::FrontendPid;
-use crate::parameters::ParameterStore;
+use crate::backend::server::{ClientLinkRequest, ClientLinkResult};
 
 use super::Guard;
 use std::ops::{Deref, DerefMut};
@@ -20,22 +19,17 @@ impl LinkedServer {
     /// Link server to client. This is idempotent.
     pub(super) async fn link_client(
         &mut self,
-        id: FrontendPid,
-        params: &ParameterStore,
-        transaction_stmt: Option<&str>,
-    ) -> Result<usize, super::Error> {
+        request: ClientLinkRequest<'_>,
+    ) -> Result<ClientLinkResult, super::Error> {
         if self.linked {
-            return Ok(0);
+            return Ok(ClientLinkResult::default());
         }
 
-        let params = self
-            .server
-            .link_client(id, params, transaction_stmt)
-            .await?;
+        let result = self.server.link_client(request).await?;
 
         self.linked = true;
 
-        Ok(params)
+        Ok(result)
     }
 }
 
@@ -56,7 +50,11 @@ impl DerefMut for LinkedServer {
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
-    use crate::{backend::Pool, net::Parameter, parameters::Parameters};
+    use crate::{
+        backend::Pool,
+        net::{FrontendPid, Parameter},
+        parameters::{ParameterStore, Parameters},
+    };
 
     pub(crate) struct TestLinkedServer {
         pub(crate) server: Option<LinkedServer>,
@@ -107,19 +105,21 @@ pub(crate) mod test {
     async fn test_link_client_idempotent() {
         let mut link = TestLinkedServer::new(0).await;
 
-        let pid = FrontendPid::new();
         let params = Parameters::from(vec![Parameter::from((
             "application_name".to_string(),
             "test_link_client_idempotent".to_string(),
         ))]);
         let params = ParameterStore::new(params);
+        let request = ClientLinkRequest::new(FrontendPid::new(), &params);
 
-        let linked = link.link_client(pid, &params, None).await.unwrap();
+        let linked = link.link_client(request).await.unwrap();
 
-        assert_eq!(linked, 1);
+        assert_eq!(linked.executed_stmts, 1);
+        assert!(linked.lsn.is_none());
 
-        let linked = link.link_client(pid, &params, None).await.unwrap();
+        let linked = link.link_client(request).await.unwrap();
 
-        assert_eq!(linked, 0);
+        assert_eq!(linked.executed_stmts, 0);
+        assert!(linked.lsn.is_none());
     }
 }
