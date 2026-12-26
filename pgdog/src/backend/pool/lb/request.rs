@@ -12,6 +12,8 @@ pub(crate) struct LbRequest<'a> {
     pub(super) label: Option<&'a str>,
     /// Minimum LSN a replica must reach before serving this request.
     pub(crate) lsn: Option<u64>,
+    /// Transaction marker.
+    pub(crate) transaction_marker: Option<&'a str>,
 }
 
 impl<'a> LbRequest<'a> {
@@ -27,6 +29,7 @@ impl<'a> LbRequest<'a> {
             label: route.label.as_deref(),
             lsn: route.lsn,
             read_only,
+            transaction_marker: route.transaction_marker.as_deref(),
         }
     }
 
@@ -37,6 +40,7 @@ impl<'a> LbRequest<'a> {
             read_only: false,
             label: None,
             lsn: None,
+            transaction_marker: None,
         }
     }
 }

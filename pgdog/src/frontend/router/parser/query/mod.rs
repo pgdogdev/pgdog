@@ -122,6 +122,13 @@ impl QueryParser {
                         .map(str::to_owned),
                 };
 
+                route.transaction_marker = context
+                    .router_context
+                    .comment
+                    .as_ref()
+                    .map(|comment| comment.txn_id.clone())
+                    .flatten();
+
                 if route.is_cross_shard() && context.shards == 1 {
                     context
                         .shards_calculator

@@ -150,6 +150,8 @@ pub(crate) struct Route {
     pub(crate) lsn: Option<u64>,
     /// Backend label requested by a routing comment.
     pub(crate) label: Option<String>,
+    /// Transaction marker.
+    pub(crate) transaction_marker: Option<String>,
 }
 
 impl Display for Route {

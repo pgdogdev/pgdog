@@ -12,6 +12,7 @@ pub(in crate::frontend) struct RoutingComment {
     pub(super) sharding_key: Option<String>,
     pub(super) lsn: Option<Lsn>,
     pub(super) label: Option<String>,
+    pub(super) txn_id: Option<String>,
 }
 
 impl RoutingComment {
@@ -23,6 +24,7 @@ impl RoutingComment {
             sharding_key: None,
             lsn: None,
             label: None,
+            txn_id: None,
         }
     }
 }

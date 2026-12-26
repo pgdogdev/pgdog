@@ -32,6 +32,7 @@ pub(crate) mod ban;
 pub(crate) mod monitor;
 pub(crate) mod request;
 pub(crate) mod target_health;
+pub(crate) mod transaction_marker;
 
 use ban::Ban;
 pub(crate) use ban::UnbanReason;
@@ -501,6 +502,23 @@ impl LoadBalancer {
         Ok(())
     }
 
+    fn select_by_transaction_marker(
+        &self,
+        request: &LbRequest<'_>,
+        state: &mut LbRequestState<'_>,
+    ) -> bool {
+        if let Some(marker) = request.transaction_marker {
+            if transaction_marker::MARKERS.is_hot(marker) {
+                state
+                    .candidates
+                    .retain(|target| target.role() == Role::Primary);
+                return true;
+            }
+        }
+
+        false
+    }
+
     async fn select_by_lsn(
         &self,
         request: &LbRequest<'_>,
@@ -570,8 +588,9 @@ impl LoadBalancer {
 
         self.select_by_label(request, &mut state)?;
         self.select_by_lsn(request, &mut state).await?;
+        let primary_only = self.select_by_transaction_marker(request, &mut state);
 
-        let primary_reads = primary_reads(self.rw_split, request.read_only, &state);
+        let primary_reads = primary_only || primary_reads(self.rw_split, request.read_only, &state);
 
         if !primary_reads {
             state
