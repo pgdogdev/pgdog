@@ -784,13 +784,13 @@ mod test {
     use pgdog_stats::TaskId;
 
     async fn slot_count(server: &mut Server, name: &str) -> i64 {
-        let rows: Vec<i64> = server
-            .fetch_all(format!(
+        server
+            .fetch_one::<i64>(format!(
                 "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE '{name}%'"
             ))
             .await
-            .unwrap();
-        rows[0]
+            .unwrap()
+            .unwrap()
     }
 
     async fn wait_until_removed(server: &mut Server, name: &str) {
@@ -896,13 +896,13 @@ mod test {
     }
 
     async fn origin_count(server: &mut Server, name: &str) -> i64 {
-        let rows: Vec<i64> = server
-            .fetch_all(format!(
+        server
+            .fetch_one::<i64>(format!(
                 "SELECT count(*) FROM pg_replication_origin WHERE roname LIKE '__pgdog_origin_{name}%'"
             ))
             .await
-            .unwrap();
-        rows[0]
+            .unwrap()
+            .unwrap()
     }
 
     #[tokio::test]
@@ -964,7 +964,7 @@ mod test {
 
         publication
             .server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE '{name}%'"
             ))
             .await
@@ -1039,30 +1039,30 @@ mod test {
     }
 
     async fn resharding_rows(server: &mut Server, name: &str) -> i64 {
-        let rows: Vec<i64> = server
-            .fetch_all(format!(
+        server
+            .fetch_one::<i64>(format!(
                 "SELECT count(*) FROM pgdog.resharding WHERE slot_name = '{name}'"
             ))
             .await
-            .unwrap();
-        rows[0]
+            .unwrap()
+            .unwrap()
     }
 
     async fn remove_resumable(server: &mut Server, name: &str) {
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE '{name}%'"
             ))
             .await
             .unwrap();
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_replication_origin_drop(roname) FROM pg_replication_origin WHERE roname LIKE '__pgdog_origin_{name}%'"
             ))
             .await
             .unwrap();
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "DO $$ BEGIN IF to_regclass('pgdog.resharding') IS NOT NULL THEN \
                 DELETE FROM pgdog.resharding WHERE slot_name = '{name}'; END IF; END $$"
             ))
@@ -1142,8 +1142,8 @@ mod test {
     }
 
     async fn terminate_state_backend(server: &mut Server, key: &ReshardingKey) {
-        let killed: Vec<String> = server
-            .fetch_all(format!(
+        let killed: Option<String> = server
+            .fetch_one(format!(
                 "SELECT pg_terminate_backend(pid)::text FROM pg_locks \
                  WHERE locktype = 'advisory' AND objsubid = 2 \
                  AND objid = (hashtext('{}')::bigint & 4294967295)::oid",
@@ -1151,7 +1151,7 @@ mod test {
             ))
             .await
             .unwrap();
-        assert_eq!(killed, ["true"]);
+        assert_eq!(killed.as_deref(), Some("true"));
     }
 
     fn lock_name(key: &ReshardingKey) -> String {
@@ -1179,12 +1179,12 @@ mod test {
 
     async fn recreate_keyed_publication(server: &mut Server, name: &str, create: bool) {
         server
-            .execute_checked(format!("DROP PUBLICATION IF EXISTS {name}_pub"))
+            .execute(format!("DROP PUBLICATION IF EXISTS {name}_pub"))
             .await
             .unwrap();
         if create {
             server
-                .execute_checked(format!(
+                .execute(format!(
                     "CREATE PUBLICATION {name}_pub FOR TABLE publication_test_one"
                 ))
                 .await
@@ -1241,7 +1241,7 @@ mod test {
             .unwrap();
         publication
             .server
-            .execute_checked(format!("SELECT pg_drop_replication_slot('{name}_0')"))
+            .execute(format!("SELECT pg_drop_replication_slot('{name}_0')"))
             .await
             .unwrap();
 
@@ -1463,12 +1463,12 @@ mod test {
 
     async fn stored_stage(server: &mut Server, name: &str) -> String {
         server
-            .fetch_all::<String>(format!(
+            .fetch_one::<String>(format!(
                 "SELECT stage FROM pgdog.resharding WHERE slot_name = '{name}'"
             ))
             .await
             .unwrap()
-            .remove(0)
+            .expect("one row")
     }
 
     #[tokio::test]
@@ -1515,13 +1515,13 @@ mod test {
     };
 
     async fn origin_progress(server: &mut Server, origin: &str) -> String {
-        let rows: Vec<String> = server
-            .fetch_all(format!(
+        server
+            .fetch_one::<String>(format!(
                 "SELECT pg_replication_origin_progress('{origin}', false)::text"
             ))
             .await
-            .unwrap();
-        rows[0].clone()
+            .unwrap()
+            .expect("one row")
     }
 
     #[tokio::test]
@@ -1573,15 +1573,15 @@ mod test {
 
         let resumed = keyed_state(&source, name, false);
         resume(&resumed, REPLICATE, 7).await.unwrap();
-        let owners: Vec<i64> = publication
+        let owner: Option<i64> = publication
             .server
-            .fetch_all(format!(
+            .fetch_one(format!(
                 "SELECT task_id FROM pgdog.resharding \
                  WHERE slot_name = '{name}' AND resumed_at IS NOT NULL"
             ))
             .await
             .unwrap();
-        assert_eq!(owners, [7]);
+        assert_eq!(owner, Some(7));
         resumed.finish_run().await.unwrap();
         assert_eq!(resharding_rows(&mut publication.server, name).await, 0);
 
@@ -1670,7 +1670,7 @@ mod test {
 
         publication
             .server
-            .execute_checked(format!("SELECT pg_drop_replication_slot('{name}_0')"))
+            .execute(format!("SELECT pg_drop_replication_slot('{name}_0')"))
             .await
             .unwrap();
         for task_id in [3, 4] {
@@ -1712,7 +1712,7 @@ mod test {
         state.cancel_run().await.unwrap();
         publication
             .server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_replication_origin_advance('{kept}', '0/2000')"
             ))
             .await
@@ -1728,7 +1728,7 @@ mod test {
 
         publication
             .server
-            .execute_checked(format!("SELECT pg_replication_origin_drop('{lost}')"))
+            .execute(format!("SELECT pg_replication_origin_drop('{lost}')"))
             .await
             .unwrap();
         for task_id in [3, 4] {
@@ -1758,14 +1758,14 @@ mod test {
     async fn wait_for_lock(server: &mut Server, key: &ReshardingKey) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let locked: Vec<String> = server
-                    .fetch_all(format!(
+                let locked: Option<String> = server
+                    .fetch_one(format!(
                         "SELECT pg_try_advisory_lock(hashtext('pgdog.resharding'), hashtext('{}'))::text",
                         lock_name(key)
                     ))
                     .await
                     .unwrap();
-                if locked == ["true"] {
+                if locked.as_deref() == Some("true") {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1777,7 +1777,7 @@ mod test {
 
     async fn release_lock(server: &mut Server, key: &ReshardingKey) {
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_advisory_unlock(hashtext('pgdog.resharding'), hashtext('{}'))",
                 lock_name(key)
             ))
@@ -1932,7 +1932,7 @@ mod test {
         remove_resumable(&mut publication.server, name).await;
         publication
             .server
-            .execute_checked(format!(
+            .execute(format!(
                 "SELECT pg_create_logical_replication_slot('{name}_0', 'pgoutput')"
             ))
             .await
@@ -2144,7 +2144,7 @@ mod test {
 
     async fn lock_pid(server: &mut Server, key: &ReshardingKey) -> Option<i32> {
         server
-            .fetch_all::<i32>(format!(
+            .fetch_one::<i32>(format!(
                 "SELECT pid FROM pg_locks \
                  WHERE locktype = 'advisory' AND granted AND objsubid = 2 \
                  AND objid = (hashtext('{}')::bigint & 4294967295)::oid",
@@ -2152,8 +2152,6 @@ mod test {
             ))
             .await
             .unwrap()
-            .first()
-            .copied()
     }
 
     #[tokio::test]

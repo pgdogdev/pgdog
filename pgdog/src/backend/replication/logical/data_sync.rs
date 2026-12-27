@@ -248,9 +248,8 @@ impl DataSync<'_> {
     // from each
     pub(crate) async fn fetch_slot_snapshot(server: &mut Server) -> Result<String, Error> {
         server
-            .fetch_all::<String>("SELECT pg_export_snapshot()")
+            .fetch_one::<String>("SELECT pg_export_snapshot()")
             .await?
-            .pop()
             .ok_or_else(|| Error::MissingData)
     }
 
@@ -293,9 +292,8 @@ pub(crate) async fn estimate_table(
     );
     let mut server = connect_address(address).await?;
     let row: DataRow = server
-        .fetch_all(sql)
+        .fetch_one(sql)
         .await?
-        .pop()
         .ok_or_else(|| Error::MissingData)?;
     let rows: i64 = row.get(0, Format::Text).ok_or_else(|| Error::MissingData)?;
     let bytes: i64 = row.get(1, Format::Text).ok_or_else(|| Error::MissingData)?;

@@ -80,9 +80,8 @@ impl TableColumnSplit {
         let mut server = connect_address(address).await?;
 
         let blocks: i64 = server
-            .fetch_all(sql)
+            .fetch_one(sql)
             .await?
-            .pop()
             .ok_or_else(|| Error::MissingData)?;
 
         u32::try_from(blocks).map_err(|_| Error::MissingData)

@@ -140,8 +140,8 @@ impl LsnMonitor {
     }
 
     async fn run_query(&self, conn: &mut Server, query: &str) -> Option<DataRow> {
-        match safe_timeout(self.pool.config().lsn_check_timeout, conn.fetch_all(query)).await {
-            Ok(Ok(rows)) => rows.into_iter().next(),
+        match safe_timeout(self.pool.config().lsn_check_timeout, conn.fetch_one(query)).await {
+            Ok(Ok(row)) => row,
             Ok(Err(err)) => {
                 error!("lsn monitor query error: {} [{}]", err, self.pool.addr());
                 None
@@ -156,16 +156,22 @@ impl LsnMonitor {
     async fn detect_aurora(&self, conn: &mut Server) -> Option<bool> {
         match safe_timeout(
             self.pool.config().lsn_check_timeout,
-            conn.fetch_all::<bool>(AURORA_DETECTION_QUERY),
+            conn.fetch_one::<bool>(AURORA_DETECTION_QUERY),
         )
         .await
         {
-            Ok(Ok(rows)) => {
-                let is_aurora = rows[0]; // SAFETY: Aurora detection query will return one row and one column.
+            Ok(Ok(Some(is_aurora))) => {
                 if is_aurora {
                     debug!("aurora detected [{}]", self.pool.addr());
                 }
                 Some(is_aurora)
+            }
+            Ok(Ok(None)) => {
+                error!(
+                    "lsn monitor aurora detection returned no rows [{}]",
+                    self.pool.addr()
+                );
+                None
             }
             Ok(Err(err)) => {
                 error!(

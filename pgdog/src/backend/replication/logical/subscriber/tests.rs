@@ -99,13 +99,13 @@ async fn resharding_connection_rejects_unprivileged_user() -> Result<(), Box<dyn
     let user = format!("resharding_denied_{}", random_id());
     let mut admin = test_server().await;
     admin
-        .execute_checked(format!(
+        .execute(format!(
             "CREATE ROLE {user} LOGIN NOSUPERUSER NOINHERIT PASSWORD 'pgdog'"
         ))
         .await?;
     let result = async {
         admin
-            .execute_checked(format!("GRANT CONNECT ON DATABASE pgdog TO {user}"))
+            .execute(format!("GRANT CONNECT ON DATABASE pgdog TO {user}"))
             .await?;
         let cluster = resharding_test_cluster(&user);
         let result = connect_primary(cluster.shards().first().ok_or_else(|| Error::MissingData)?)
@@ -115,7 +115,7 @@ async fn resharding_connection_rejects_unprivileged_user() -> Result<(), Box<dyn
     }
     .await;
     admin
-        .execute_checked(format!(
+        .execute(format!(
             "REVOKE CONNECT ON DATABASE pgdog FROM {user}; DROP ROLE {user}"
         ))
         .await?;
@@ -134,13 +134,13 @@ async fn resharding_connection_accepts_privileged_user() -> Result<(), Box<dyn s
     let user = format!("resharding_allowed_{}", random_id());
     let mut admin = test_server().await;
     admin
-        .execute_checked(format!(
+        .execute(format!(
             "CREATE ROLE {user} LOGIN NOSUPERUSER NOINHERIT PASSWORD 'pgdog'"
         ))
         .await?;
     let result = async {
         admin
-            .execute_checked(format!(
+            .execute(format!(
                 "GRANT CONNECT ON DATABASE pgdog TO {user}; \
                  GRANT SET ON PARAMETER session_replication_role TO {user}"
             ))
@@ -148,20 +148,20 @@ async fn resharding_connection_accepts_privileged_user() -> Result<(), Box<dyn s
         let cluster = resharding_test_cluster(&user);
         let mut server =
             connect_primary(cluster.shards().first().ok_or_else(|| Error::MissingData)?).await?;
-        let users: Vec<String> = server.fetch_all("SELECT current_user").await?;
-        let roles: Vec<String> = server.fetch_all("SHOW session_replication_role").await?;
+        let users: Option<String> = server.fetch_one("SELECT current_user").await?;
+        let roles: Option<String> = server.fetch_one("SHOW session_replication_role").await?;
         Ok::<_, Box<dyn std::error::Error>>((users, roles))
     }
     .await;
     admin
-        .execute_checked(format!(
+        .execute(format!(
             "REVOKE SET ON PARAMETER session_replication_role FROM {user}; \
              REVOKE CONNECT ON DATABASE pgdog FROM {user}; DROP ROLE {user}"
         ))
         .await?;
     let (users, roles) = result?;
-    assert_eq!(users, [user]);
-    assert_eq!(roles, ["replica"]);
+    assert_eq!(users, Some(user));
+    assert_eq!(roles.as_deref(), Some("replica"));
     Ok(())
 }
 
@@ -423,9 +423,8 @@ async fn wait_for_commit(sub: &mut StreamSubscriber, lsn: u64) {
 /// Count rows matching the given `WHERE` predicate using a separate connection.
 async fn count_where(server: &mut Server, table: &str, predicate: &str) -> i64 {
     let query = format!("SELECT COUNT(*) FROM {} WHERE {}", table, predicate);
-    let rows: Vec<crate::net::DataRow> = server.fetch_all(query).await.unwrap();
-    rows.first()
-        .and_then(|row: &crate::net::DataRow| row.column(0))
+    let row: Option<crate::net::DataRow> = server.fetch_one(query).await.unwrap();
+    row.and_then(|row: crate::net::DataRow| row.column(0))
         .map(|col| {
             std::str::from_utf8(&col[..])
                 .unwrap()
@@ -444,8 +443,8 @@ async fn count_row(server: &mut Server, table: &str, id: &str) -> i64 {
 /// silently pass under SET-clause regressions.
 async fn fetch_value(server: &mut Server, table: &str, id: &str) -> Option<String> {
     let query = format!("SELECT value FROM {} WHERE id = {}", table, id);
-    let rows: Vec<crate::net::DataRow> = server.fetch_all(query).await.unwrap();
-    rows.first().and_then(|row: &crate::net::DataRow| {
+    let row: Option<crate::net::DataRow> = server.fetch_one(query).await.unwrap();
+    row.and_then(|row: crate::net::DataRow| {
         row.column(0)
             .map(|col| std::str::from_utf8(&col[..]).unwrap().to_string())
     })
@@ -939,10 +938,11 @@ async fn insert_uncommitted(server: &mut Server, id: i64) -> Result<String, Back
             "INSERT INTO copy_boundary_source (id) VALUES ({id})"
         ))
         .await?;
-    let mut transaction_ids: Vec<String> = server
-        .fetch_all("SELECT pg_current_xact_id()::xid::text")
-        .await?;
-    Ok(transaction_ids.remove(0))
+    let transaction_id: String = server
+        .fetch_one("SELECT pg_current_xact_id()::xid::text")
+        .await?
+        .expect("one row");
+    Ok(transaction_id)
 }
 
 /// Helper method for copy boundary test
@@ -1327,8 +1327,8 @@ fn posts_update_title_copy_data(oid: Oid, id: &str, new_title: &str) -> CopyData
 
 async fn fetch_posts_row(server: &mut Server, id: &str) -> Option<(String, String)> {
     let query = format!("SELECT title, body FROM public.posts WHERE id = {}", id);
-    let rows: Vec<crate::net::DataRow> = server.fetch_all(query).await.unwrap();
-    rows.first().and_then(|row| {
+    let row: Option<crate::net::DataRow> = server.fetch_one(query).await.unwrap();
+    row.and_then(|row| {
         let title = row
             .column(0)
             .map(|c| std::str::from_utf8(&c[..]).unwrap().to_string())?;
@@ -2602,13 +2602,14 @@ async fn full_identity_delete_matches_null_column() {
 async fn origin_progress(server: &mut Server) -> Vec<Option<Lsn>> {
     let mut progress = vec![];
     for shard in 0..2 {
-        let rows: Vec<String> = server
-            .fetch_all(format!(
+        let row: String = server
+            .fetch_one(format!(
                 "SELECT COALESCE(pg_replication_origin_progress('__pgdog_origin_test_{shard}', false)::text, '')"
             ))
             .await
+            .unwrap()
             .unwrap();
-        progress.push(rows[0].parse().ok());
+        progress.push(row.parse().ok());
     }
     progress
 }

@@ -129,10 +129,9 @@ async fn two_pc_recovery_subset() {
 async fn test_connection_upgrade() {
     async fn assert_param(server: &mut LinkedServer) -> bool {
         let param = server
-            .fetch_all::<String>("SHOW application_name")
+            .fetch_one::<String>("SHOW application_name")
             .await
             .unwrap()
-            .pop()
             .unwrap();
         param == "test_connection_connect_upgrade"
     }

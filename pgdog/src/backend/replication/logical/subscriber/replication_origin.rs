@@ -104,12 +104,12 @@ impl ReplicationOrigin {
     pub(crate) async fn verify_exists(&self) -> Result<(), Error> {
         let mut server = connect_address(&self.address).await?;
         let name = &self.name;
-        let found: Vec<String> = server
-            .fetch_all(format!(
+        let found: Option<String> = server
+            .fetch_one(format!(
                 "SELECT 'true' WHERE pg_replication_origin_oid({name}) IS NOT NULL"
             ))
             .await?;
-        if found.is_empty() {
+        if found.is_none() {
             return Err(Error::MissingReplicationOrigin(name.clone()));
         }
         Ok(())
@@ -149,7 +149,7 @@ impl ReplicationOrigin {
             )
             .await?;
 
-        Ok(!dropped.is_empty())
+        Ok(dropped.is_some())
     }
 
     /// Setup the origin on this session, creating it if it is missing.
@@ -183,15 +183,15 @@ impl ReplicationOrigin {
         server: &mut Server,
         force_flush: bool,
     ) -> Result<Lsn, Error> {
-        let progress: Vec<String> = server
-            .fetch_all(format!(
+        let progress: String = server
+            .fetch_one(format!(
                 "SELECT COALESCE(pg_replication_origin_progress({}, {force_flush}), '0/0')::text",
                 self.name
             ))
             .await
-            .map_err(|error| self.map_error(error))?;
+            .map_err(|error| self.map_error(error))?
+            .ok_or_else(|| Error::MissingData)?;
 
-        let progress = progress.first().ok_or_else(|| Error::MissingData)?;
         Ok(progress.parse::<Lsn>()?)
     }
 
@@ -219,15 +219,15 @@ impl ReplicationOrigin {
     /// Create the origin on `server` if it does not exist. `true` if created.
     async fn create_if_missing(&self, server: &mut Server) -> Result<bool, Error> {
         let name = &self.name;
-        let rows: Vec<String> = server
-            .fetch_all(format!(
+        let rows: Option<String> = server
+            .fetch_one(format!(
                 "SELECT pg_replication_origin_create({name})::text \
                  WHERE pg_replication_origin_oid({name}) IS NULL"
             ))
             .await
             .map_err(|error| self.map_error(error))?;
 
-        Ok(!rows.is_empty())
+        Ok(rows.is_some())
     }
 
     /// Run the query, retrying while another session holds the origin
@@ -236,7 +236,7 @@ impl ReplicationOrigin {
         &self,
         server: &mut Server,
         query: &str,
-    ) -> Result<Vec<String>, Error> {
+    ) -> Result<Option<String>, Error> {
         let mut retry = Retry::new(
             RetryConfig::builder()
                 .name(format!("[replication] origin {}", self.name))
@@ -246,8 +246,8 @@ impl ReplicationOrigin {
         );
 
         loop {
-            let err = match server.fetch_all(query).await {
-                Ok(rows) => return Ok(rows),
+            let err = match server.fetch_one::<String>(query).await {
+                Ok(row) => return Ok(row),
                 Err(error) => self.map_error(error),
             };
 
@@ -320,7 +320,7 @@ mod test {
 
             let table = format!("public.test_replication_origin_{name}");
             admin
-                .execute_checked(format!(
+                .execute(format!(
                     "DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (id BIGINT)"
                 ))
                 .await
@@ -339,7 +339,7 @@ mod test {
         async fn apply_session(&mut self, synchronous_commit: &str) -> Server {
             let mut server = test_server().await;
             server
-                .execute_checked(format!("SET synchronous_commit TO {synchronous_commit}"))
+                .execute(format!("SET synchronous_commit TO {synchronous_commit}"))
                 .await
                 .unwrap();
             self.origin.setup_session(&mut server).await.unwrap();
@@ -349,8 +349,8 @@ mod test {
             Self::send(&mut server, prepare).await.unwrap();
 
             let pid = "SELECT pg_backend_pid()";
-            let apply: Vec<i32> = server.fetch_all(pid).await.unwrap();
-            let track: Vec<i32> = self.track.fetch_all(pid).await.unwrap();
+            let apply: Option<i32> = server.fetch_one(pid).await.unwrap();
+            let track: Option<i32> = self.track.fetch_one(pid).await.unwrap();
             assert_ne!(
                 apply, track,
                 "progress must be tracked from another backend"
@@ -446,34 +446,32 @@ mod test {
         }
 
         async fn track_lsn(&mut self, query: &str) -> Lsn {
-            let rows: Vec<String> = self.track.fetch_all(query).await.unwrap();
-            rows[0].parse().unwrap()
+            let lsn: String = self.track.fetch_one(query).await.unwrap().unwrap();
+            lsn.parse().unwrap()
         }
 
         async fn rows_count(&mut self) -> i64 {
-            let rows: Vec<i64> = self
-                .admin
-                .fetch_all(format!("SELECT count(*) FROM {}", self.table))
+            self.admin
+                .fetch_one::<i64>(format!("SELECT count(*) FROM {}", self.table))
                 .await
-                .unwrap();
-            rows[0]
+                .unwrap()
+                .unwrap()
         }
 
         async fn origins_count(&mut self) -> i64 {
-            let rows: Vec<i64> = self
-                .admin
-                .fetch_all(format!(
+            self.admin
+                .fetch_one::<i64>(format!(
                     "SELECT count(*) FROM pg_replication_origin WHERE roname = {}",
                     self.origin.name()
                 ))
                 .await
-                .unwrap();
-            rows[0]
+                .unwrap()
+                .unwrap()
         }
 
         async fn finish(&mut self) {
             self.admin
-                .execute_checked(format!("DROP TABLE {}", self.table))
+                .execute(format!("DROP TABLE {}", self.table))
                 .await
                 .unwrap();
             self.origin.drop_origin().await.unwrap();
@@ -568,7 +566,7 @@ mod test {
     async fn constraint_error_keeps_the_progress() {
         let mut test = Test::new("unique").await;
         test.admin
-            .execute_checked(format!("ALTER TABLE {} ADD UNIQUE (id)", test.table))
+            .execute(format!("ALTER TABLE {} ADD UNIQUE (id)", test.table))
             .await
             .unwrap();
         let mut session = test.apply_session("on").await;
@@ -637,7 +635,7 @@ mod test {
             .await
             .unwrap();
         test.admin
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE ROLE {user} LOGIN NOSUPERUSER NOINHERIT PASSWORD 'pgdog'; \
                  GRANT CONNECT ON DATABASE pgdog TO {user}"
             ))
@@ -658,7 +656,7 @@ mod test {
             .await;
 
         test.admin
-            .execute_checked(format!(
+            .execute(format!(
                 "REVOKE CONNECT ON DATABASE pgdog FROM {user}; DROP ROLE {user}"
             ))
             .await

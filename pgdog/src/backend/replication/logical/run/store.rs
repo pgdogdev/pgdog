@@ -97,10 +97,9 @@ impl ReshardingStore {
     }
 
     pub(in super::super) async fn load(&self) -> Result<Option<ReshardingRecord>, Error> {
-        self.execute(SelectRow::request(&self.key))
+        self.execute_row(SelectRow::request(&self.key))
             .await?
-            .first()
-            .map(|row| parse_record(row, self.key.clone()))
+            .map(|row| parse_record(&row, self.key.clone()))
             .transpose()
     }
 
@@ -158,7 +157,7 @@ impl ReshardingStore {
             .await
             .as_mut()
             .ok_or_else(|| Error::Backend(BackendError::NotConnected))?
-            .execute_checked(Unlock::request(&self.key))
+            .execute(Unlock::request(&self.key))
             .await?;
         Ok(())
     }
@@ -167,14 +166,21 @@ impl ReshardingStore {
     /// open a new one, take the lock again and run `request` again, until
     /// `[resharding] retry_max_attempts` runs out. A SQL error on a
     /// usable connection and a lock held by another session are not retried.
-    async fn execute(&self, request: impl Into<ServerRequest>) -> Result<Vec<DataRow>, Error> {
+    async fn execute(&self, request: impl Into<ServerRequest>) -> Result<(), Error> {
+        self.execute_row(request).await.map(|_| ())
+    }
+
+    async fn execute_row(
+        &self,
+        request: impl Into<ServerRequest>,
+    ) -> Result<Option<DataRow>, Error> {
         let request = request.into();
         let mut retry = state_retry(&self.key);
         loop {
             let mut server = self.server.lock().await;
             let err: Error = match server.as_mut() {
-                Some(session) => match session.fetch_all(request.clone()).await {
-                    Ok(rows) => return Ok(rows),
+                Some(session) => match session.fetch_one::<DataRow>(request.clone()).await {
+                    Ok(row) => return Ok(row),
                     Err(err) if session.in_sync() => return Err(err.into()),
                     Err(err) => {
                         *server = None;
@@ -199,7 +205,7 @@ impl ReshardingStore {
 
     pub(in super::super) async fn connect(addr: &Address) -> Result<Server, Error> {
         let mut server = connect_address(addr).await?;
-        server.execute_checked(SetupSession::request(())).await?;
+        server.execute(SetupSession::request(())).await?;
         Ok(server)
     }
 
@@ -207,22 +213,23 @@ impl ReshardingStore {
         server: &mut Server,
         key: &ReshardingKey,
     ) -> Result<Option<ReshardingRecord>, Error> {
-        let exists = server.fetch_all::<i32>(TableExists::request(())).await?;
-        if exists.first() != Some(&1) {
+        let exists = server.fetch_one::<i32>(TableExists::request(())).await?;
+        if exists != Some(1) {
             return Ok(None);
         }
 
-        let rows = server.fetch_all::<DataRow>(SelectRow::request(key)).await?;
-        rows.first()
-            .map(|row| parse_record(row, key.clone()))
+        server
+            .fetch_one::<DataRow>(SelectRow::request(key))
+            .await?
+            .map(|row| parse_record(&row, key.clone()))
             .transpose()
     }
 
     pub(super) async fn list(
         server: &mut Server,
     ) -> Result<Vec<Result<ReshardingRecord, UnreadableRecord>>, Error> {
-        let exists = server.fetch_all::<i32>(TableExists::request(())).await?;
-        if exists.first() != Some(&1) {
+        let exists = server.fetch_one::<i32>(TableExists::request(())).await?;
+        if exists != Some(1) {
             return Ok(vec![]);
         }
 
@@ -242,10 +249,8 @@ impl ReshardingStore {
         key: &ReshardingKey,
     ) -> Result<Option<String>, Error> {
         let owner = server
-            .fetch_all::<String>(LockHolder::request(key))
+            .fetch_one::<String>(LockHolder::request(key))
             .await?
-            .into_iter()
-            .next()
             .map(|name| match name.strip_prefix(APPLICATION_NAME_PREFIX) {
                 Some(instance) => instance.to_owned(),
                 None if name.is_empty() => "unknown".into(),
@@ -273,8 +278,8 @@ fn state_retry(key: &ReshardingKey) -> Retry {
 
 async fn locked_session(addr: &Address, key: &ReshardingKey) -> Result<Server, Error> {
     let mut server = ReshardingStore::connect(addr).await?;
-    server.execute_checked(CREATE_TABLE).await?;
-    match server.execute_checked(Lock::request(key)).await {
+    server.execute(CREATE_TABLE).await?;
+    match server.execute(Lock::request(key)).await {
         Ok(_) => Ok(server),
         Err(BackendError::ExecutionError(err)) if err.code == LOCK_NOT_AVAILABLE => {
             Err(locked_error(&mut server, key).await)
@@ -383,9 +388,10 @@ pub(super) mod test {
             .await
             .as_mut()
             .unwrap()
-            .fetch_all::<i32>("SELECT pg_backend_pid()")
+            .fetch_one::<i32>("SELECT pg_backend_pid()")
             .await
-            .unwrap()[0]
+            .unwrap()
+            .expect("one row")
     }
 
     pub(in super::super) fn key(name: &str) -> ReshardingKey {
@@ -646,7 +652,7 @@ pub(super) mod test {
         let pid = backend_pid(store).await;
         test_server()
             .await
-            .execute_checked(format!("SELECT pg_terminate_backend({pid})"))
+            .execute(format!("SELECT pg_terminate_backend({pid})"))
             .await
             .unwrap();
     }

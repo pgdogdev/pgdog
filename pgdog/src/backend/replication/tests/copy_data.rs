@@ -71,13 +71,13 @@ async fn copy_cleaned_up_by(
             }
         };
         dest_server
-            .execute_checked(format!(
+            .execute(format!(
                 "BEGIN; INSERT INTO {schema}.small VALUES (1); {}; COMMIT",
                 marker("small").insert()
             ))
             .await?;
         dest_server
-            .execute_checked(format!(
+            .execute(format!(
                 "BEGIN; INSERT INTO {schema}.main VALUES (1, 'x'); PREPARE TRANSACTION '{}'",
                 marker("main").prepared_name(0)
             ))
@@ -139,8 +139,11 @@ async fn copy_left(
 }
 
 async fn count(server: &mut Server, from: &str) -> Result<i64, Box<dyn std::error::Error>> {
-    let rows: Vec<i64> = server.fetch_all(format!("SELECT COUNT(*) {from}")).await?;
-    Ok(rows[0])
+    let count: i64 = server
+        .fetch_one(format!("SELECT COUNT(*) {from}"))
+        .await?
+        .expect("count returns one row");
+    Ok(count)
 }
 
 #[tokio::test]
@@ -182,7 +185,7 @@ async fn resume_finishes_prepared_copy_transactions() -> Result<(), Box<dyn std:
             lsn: Lsn::from_u64(0x1_0000_0028),
         };
         dest_server
-            .execute_checked(format!(
+            .execute(format!(
                 "BEGIN; INSERT INTO {schema}.main VALUES (1, 'x'); PREPARE TRANSACTION '{}'",
                 marker.prepared_name(0)
             ))
@@ -227,7 +230,7 @@ async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()
 
         let (_server, mut dest_server) = create_tables(schema, destination, 50_000).await?;
         dest_server
-            .execute_checked(format!(
+            .execute(format!(
                 "ALTER TABLE {schema}.small ADD COLUMN extra BIGINT NOT NULL"
             ))
             .await?;
@@ -249,13 +252,9 @@ async fn failed_table_copy_fails_copy_data_and_cancels_the_other_copies()
         );
         let id = task.id();
         wait_for_blocked_copies(&mut dest_server, 2).await?;
-        dest_server
-            .execute_checked("SELECT pg_advisory_unlock(2)")
-            .await?;
+        dest_server.execute("SELECT pg_advisory_unlock(2)").await?;
         let outcome = tokio::time::timeout(Duration::from_secs(90), task).await?;
-        dest_server
-            .execute_checked("SELECT pg_advisory_unlock(1)")
-            .await?;
+        dest_server.execute("SELECT pg_advisory_unlock(1)").await?;
         tokio::time::timeout(Duration::from_secs(30), async {
             while !subtree_progress(id)
                 .iter()
@@ -306,7 +305,7 @@ async fn copy_into_non_empty_destination_is_refused() -> Result<(), Box<dyn std:
         setup_replication_test(&mut admin, schema, destination).await?;
         let (mut server, mut dest_server) = create_tables(schema, destination, 10).await?;
         dest_server
-            .execute_checked(format!("INSERT INTO {schema}.small VALUES (1)"))
+            .execute(format!("INSERT INTO {schema}.small VALUES (1)"))
             .await?;
 
         let state = ReshardingState::builder()
@@ -377,7 +376,7 @@ async fn copy_skips_parts_with_markers() -> Result<(), Box<dyn std::error::Error
             lsn: Lsn::from_u64(0x1_0000_0028),
         };
         dest_server
-            .execute_checked(format!(
+            .execute(format!(
                 "BEGIN; INSERT INTO {schema}.small VALUES (1); {}; COMMIT",
                 marker.insert()
             ))
@@ -395,11 +394,11 @@ async fn copy_skips_parts_with_markers() -> Result<(), Box<dyn std::error::Error
             .remove(&0)
             .and_then(|tables| tables.into_iter().find(|table| table.table.name == "small"))
             .map(|table| table.lsn);
-        let small_rows: Vec<i64> = dest_server
-            .fetch_all(format!("SELECT COUNT(*)::BIGINT FROM {schema}.small"))
+        let small_rows: Option<i64> = dest_server
+            .fetch_one(format!("SELECT COUNT(*)::BIGINT FROM {schema}.small"))
             .await?;
-        let main_rows: Vec<i64> = dest_server
-            .fetch_all(format!("SELECT COUNT(*)::BIGINT FROM {schema}.main"))
+        let main_rows: Option<i64> = dest_server
+            .fetch_one(format!("SELECT COUNT(*)::BIGINT FROM {schema}.main"))
             .await?;
         state.complete_run().await?;
 
@@ -415,8 +414,8 @@ async fn copy_skips_parts_with_markers() -> Result<(), Box<dyn std::error::Error
         Some(marker_lsn),
         "a done part keeps its marker LSN"
     );
-    assert_eq!(small_rows, [1], "a done part is not copied again");
-    assert_eq!(main_rows, [100], "a part without a marker is copied");
+    assert_eq!(small_rows, Some(1), "a done part is not copied again");
+    assert_eq!(main_rows, Some(100), "a part without a marker is copied");
 
     Ok(())
 }
@@ -458,7 +457,7 @@ async fn copy_ignores_a_copied_part_outside_the_publication()
         CopyMarkers::new(&dest, run).await?;
         dest.primary(0, &LbRequest::default())
             .await?
-            .execute_checked(gone.insert())
+            .execute(gone.insert())
             .await?;
 
         let mut copy = CopyState::load(&state).await?;
@@ -515,7 +514,7 @@ async fn copy_refuses_a_renamed_copied_part() -> Result<(), Box<dyn std::error::
         let dest = databases::databases().schema_owner(destination)?;
         dest.primary(0, &LbRequest::default())
             .await?
-            .execute_checked(renamed.insert())
+            .execute(renamed.insert())
             .await?;
 
         let loaded = CopyState::load(&state).await;
@@ -576,11 +575,11 @@ async fn omnisharded_table_keeps_oid_of_its_copy_shard() -> Result<(), Box<dyn s
             }
             for table in order {
                 server
-                    .execute_checked(format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY)"))
+                    .execute(format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY)"))
                     .await?;
             }
             server
-                .execute_checked(format!(
+                .execute(format!(
                     "CREATE PUBLICATION {database} FOR TABLE {}",
                     tables.join(", ")
                 ))
@@ -596,13 +595,13 @@ async fn omnisharded_table_keeps_oid_of_its_copy_shard() -> Result<(), Box<dyn s
         let mut keys = vec![];
         for (shard, tables) in tables_sync(&source, source.sharded_tables(), database).await? {
             let mut server = source.primary(shard, &LbRequest::default()).await?;
-            server.execute_checked("BEGIN").await?;
+            server.execute("BEGIN").await?;
             for mut table in tables {
                 let listed = CopyMarkerKey::new(&table, shard);
                 table.reload(&mut server).await?;
                 keys.push((listed, CopyMarkerKey::new(&table, shard)));
             }
-            server.execute_checked("ROLLBACK").await?;
+            server.execute("ROLLBACK").await?;
         }
 
         Ok::<_, Box<dyn std::error::Error>>(keys)

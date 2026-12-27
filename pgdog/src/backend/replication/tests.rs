@@ -92,10 +92,10 @@ async fn wait_for_slot(
     server: &mut Server,
     slot_name: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let target: Vec<String> = server
-        .fetch_all("SELECT pg_current_wal_lsn()::text")
-        .await?;
-    let target = target.first().ok_or_else(|| Error::MissingData)?;
+    let target: String = server
+        .fetch_one("SELECT pg_current_wal_lsn()::text")
+        .await?
+        .ok_or_else(|| Error::MissingData)?;
     let query = format!(
         "SELECT 1::bigint FROM pg_replication_slots \
          WHERE slot_name = '{slot_name}' \
@@ -104,8 +104,8 @@ async fn wait_for_slot(
 
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let rows: Vec<i64> = server.fetch_all(&query).await?;
-            if rows == [1] {
+            let row: Option<i64> = server.fetch_one(&query).await?;
+            if row == Some(1) {
                 return Ok::<_, Box<dyn std::error::Error>>(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -213,7 +213,7 @@ async fn create_tables(
     let dest = databases::databases().schema_owner(destination)?;
     let mut source_server = source.primary(0, &LbRequest::default()).await?;
     source_server
-        .execute_checked(format!(
+        .execute(format!(
             "CREATE SCHEMA {schema}; \
              CREATE TABLE {schema}.main (id BIGINT PRIMARY KEY, payload TEXT); \
              INSERT INTO {schema}.main \
@@ -226,7 +226,7 @@ async fn create_tables(
         .await?;
     let mut dest_server = dest.primary(0, &LbRequest::default()).await?;
     dest_server
-        .execute_checked(format!(
+        .execute(format!(
             "CREATE SCHEMA {schema}; \
              CREATE TABLE {schema}.main (id BIGINT PRIMARY KEY, payload TEXT); \
              CREATE TABLE {schema}.small (id BIGINT PRIMARY KEY)"
@@ -240,7 +240,7 @@ async fn reset_test_database(
     database: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match admin
-        .execute_checked(format!("CREATE DATABASE {database} TEMPLATE template0"))
+        .execute(format!("CREATE DATABASE {database} TEMPLATE template0"))
         .await
     {
         Ok(_) => return Ok(()),
@@ -268,7 +268,7 @@ async fn reset_test_database(
     )
     .await?;
     server
-        .execute_checked(
+        .execute(
             "DO $$ DECLARE item record; BEGIN \
              FOR item IN SELECT pubname FROM pg_publication LOOP \
              EXECUTE format('DROP PUBLICATION %I', item.pubname); END LOOP; \
@@ -306,7 +306,7 @@ async fn rollback_test_prepared_transactions(
     .await?;
     for name in names {
         server
-            .execute_checked(format!("ROLLBACK PREPARED {}", quote_literal(&name)))
+            .execute(format!("ROLLBACK PREPARED {}", quote_literal(&name)))
             .await?;
     }
     Ok(())
@@ -337,7 +337,7 @@ async fn drop_test_slots(
     for slot in slots {
         match tokio::time::timeout(
             Duration::from_secs(10),
-            server.execute_checked(format!("DROP_REPLICATION_SLOT {slot} WAIT")),
+            server.execute(format!("DROP_REPLICATION_SLOT {slot} WAIT")),
         )
         .await?
         {
@@ -375,7 +375,7 @@ async fn wait_for_replication_finishes_with_unrelated_writes()
         let dest = databases::databases().schema_owner(destination)?;
         let mut server = source.primary(0, &LbRequest::default()).await?;
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE SCHEMA {schema}; \
                  CREATE TABLE {schema}.main (id BIGINT PRIMARY KEY); \
                  CREATE TABLE {schema}.noise (id BIGINT, payload TEXT); \
@@ -384,7 +384,7 @@ async fn wait_for_replication_finishes_with_unrelated_writes()
             .await?;
         let mut dest_server = dest.primary(0, &LbRequest::default()).await?;
         dest_server
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE SCHEMA {schema}; \
                  CREATE TABLE {schema}.main (id BIGINT PRIMARY KEY)"
             ))
@@ -402,7 +402,7 @@ async fn wait_for_replication_finishes_with_unrelated_writes()
         let (task, stop) = start_replication(&state);
         let result = async {
             server
-                .execute_checked(format!(
+                .execute(format!(
                     "INSERT INTO {schema}.noise \
                      SELECT g, (SELECT string_agg(md5(random()::text), '') FROM generate_series(1, 64)) \
                      FROM generate_series(1, 5000) g"
@@ -452,7 +452,7 @@ async fn test_replication_fk_conflicts_after_delete_during_copy()
 
         // create the tables tied by fk and put some data there
         source_server
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE SCHEMA {schema}; \
                  CREATE TABLE {parent} (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL); \
                  CREATE TABLE {child} (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, \
@@ -506,7 +506,7 @@ async fn test_replication_fk_conflicts_after_delete_during_copy()
         // update the fk related data, so it would be present
         // only in parent table snapshot
         source_server
-            .execute_checked(format!(
+            .execute(format!(
                 "BEGIN; \
                  DELETE FROM {child} WHERE id = 1; \
                  DELETE FROM {parent} WHERE id = 1; \
@@ -516,7 +516,7 @@ async fn test_replication_fk_conflicts_after_delete_during_copy()
 
         // add another pair, then clear the reference and delete its parent
         source_server
-            .execute_checked(format!(
+            .execute(format!(
                 "BEGIN; \
                  INSERT INTO {parent} VALUES (4, 1); \
                  INSERT INTO {child} VALUES (4, 1, 4); \
@@ -524,7 +524,7 @@ async fn test_replication_fk_conflicts_after_delete_during_copy()
             ))
             .await?;
         source_server
-            .execute_checked(format!(
+            .execute(format!(
                 "BEGIN; \
                  UPDATE {child} SET parent_id = NULL WHERE id = 4; \
                  DELETE FROM {parent} WHERE id = 4; \
@@ -589,7 +589,7 @@ async fn test_replication_fk_constraints_after_copy_child_before_parent()
 
         // create the tables tied by fk and put some data there
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE SCHEMA {schema}; \
                  CREATE TABLE {schema}.parents (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL); \
                  CREATE TABLE {schema}.children (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, \
@@ -644,7 +644,7 @@ async fn test_replication_fk_constraints_after_copy_child_before_parent()
 
         // add rows after copy so replication must deliver them
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "BEGIN; \
                  INSERT INTO {schema}.parents VALUES (2, 1); \
                  INSERT INTO {schema}.children VALUES (2, 1, 2); \
@@ -701,7 +701,7 @@ async fn test_replication_copy_custom_parent_trigger() -> Result<(), Box<dyn std
         let mut server = source.primary(0, &LbRequest::default()).await?;
         // create valid source data with a trigger instead of a foreign key
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE SCHEMA {schema}; \
                  CREATE TABLE {schema}.parents (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL); \
                  CREATE TABLE {schema}.children (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, \
@@ -764,7 +764,7 @@ async fn test_replication_copy_custom_parent_trigger() -> Result<(), Box<dyn std
 
         // add rows after copy so replication must deliver them
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "BEGIN; \
                  INSERT INTO {schema}.parents VALUES (2, 1); \
                  INSERT INTO {schema}.children VALUES (2, 1, 2); \
@@ -821,7 +821,7 @@ async fn block_copy(
     key: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     server
-        .execute_checked(format!(
+        .execute(format!(
             "CREATE FUNCTION {schema}.block_{table}() RETURNS trigger LANGUAGE plpgsql AS \
              $$ BEGIN PERFORM pg_advisory_xact_lock_shared({key}); RETURN NEW; END $$; \
              CREATE TRIGGER block_copy BEFORE INSERT ON {schema}.{table} \
@@ -830,7 +830,7 @@ async fn block_copy(
         ))
         .await?;
     server
-        .execute_checked(format!("SELECT pg_advisory_lock({key})"))
+        .execute(format!("SELECT pg_advisory_lock({key})"))
         .await?;
     Ok(())
 }
@@ -841,8 +841,8 @@ async fn wait_for_blocked_copies(
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let waiting: Vec<i64> = server
-                .fetch_all(
+            let waiting: Option<i64> = server
+                .fetch_one(
                     "SELECT count(*) FROM pg_locks \
                      WHERE locktype = 'advisory' AND NOT granted \
                      AND database = (SELECT oid FROM pg_database \
@@ -850,7 +850,7 @@ async fn wait_for_blocked_copies(
                         .to_string(),
                 )
                 .await?;
-            if waiting.first() >= Some(&count) {
+            if waiting.is_some_and(|waiting| waiting >= count) {
                 return Ok::<_, Box<dyn std::error::Error>>(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -865,13 +865,13 @@ async fn wait_for_active_source_slot(
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let active: Vec<String> = server
-                .fetch_all(format!(
+            let active: Option<String> = server
+                .fetch_one(format!(
                     "SELECT slot_name FROM pg_replication_slots \
                      WHERE active AND slot_name LIKE '{prefix}%'"
                 ))
                 .await?;
-            if !active.is_empty() {
+            if active.is_some() {
                 return Ok::<_, Box<dyn std::error::Error>>(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -954,9 +954,7 @@ async fn copy_data_cancelled_during_copy_removes_its_slots()
 
         tasks_storage().cancel_task(id);
         let outcome = tokio::time::timeout(Duration::from_secs(90), task).await?;
-        dest_server
-            .execute_checked("SELECT pg_advisory_unlock(1)")
-            .await?;
+        dest_server.execute("SELECT pg_advisory_unlock(1)").await?;
         let leftover = source_slots(&mut server, schema).await?;
 
         Ok::<_, Box<dyn std::error::Error>>((slots, outcome, leftover))
@@ -1003,8 +1001,8 @@ async fn copy_data_cancelled_during_replication_removes_its_slots()
         let outcome = tokio::time::timeout(Duration::from_secs(90), task).await?;
         let leftover = source_slots(&mut server, schema).await?;
 
-        let copied: Vec<i64> = dest_server
-            .fetch_all(format!("SELECT count(*) FROM {schema}.main"))
+        let copied: Option<i64> = dest_server
+            .fetch_one(format!("SELECT count(*) FROM {schema}.main"))
             .await?;
 
         Ok::<_, Box<dyn std::error::Error>>((outcome, leftover, copied))
@@ -1019,7 +1017,7 @@ async fn copy_data_cancelled_during_replication_removes_its_slots()
         "a cancelled replication must not report success: {outcome:?}"
     );
     assert_eq!(leftover, Vec::<String>::new());
-    assert_eq!(copied, [10]);
+    assert_eq!(copied, Some(10));
 
     Ok(())
 }
@@ -1036,7 +1034,7 @@ async fn post_data_fails_when_index_rejects_copied_rows() -> Result<(), Box<dyn 
         let source = databases::databases().schema_owner(schema)?;
         let mut server = source.primary(0, &LbRequest::default()).await?;
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE SCHEMA {schema}; \
                  CREATE TABLE {schema}.items (id BIGINT PRIMARY KEY, val TEXT NOT NULL); \
                  CREATE UNIQUE INDEX items_val_idx ON {schema}.items (val); \
@@ -1059,7 +1057,7 @@ async fn post_data_fails_when_index_rejects_copied_rows() -> Result<(), Box<dyn 
         let source = databases::databases().schema_owner(schema)?;
         let mut server = source.primary(0, &LbRequest::default()).await?;
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "DROP INDEX {schema}.items_val_idx; \
                  INSERT INTO {schema}.items (id, val) VALUES (1, 'same'), (2, 'same')"
             ))
@@ -1114,7 +1112,7 @@ async fn tables_only_copies_and_replicates_one_table() -> Result<(), Box<dyn std
         let dest = databases::databases().schema_owner(destination)?;
         let mut server = source.primary(0, &LbRequest::default()).await?;
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE SCHEMA {schema}; \
                  CREATE TABLE {schema}.main (id BIGSERIAL PRIMARY KEY, payload TEXT); \
                  CREATE INDEX main_payload_idx ON {schema}.main (payload); \
@@ -1145,16 +1143,16 @@ async fn tables_only_copies_and_replicates_one_table() -> Result<(), Box<dyn std
         let cutover_accepted = ReplicationTask::trigger_cutover(Some(id));
 
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "INSERT INTO {schema}.main (payload) SELECT 'live' FROM generate_series(1, 5)"
             ))
             .await?;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let rows: Vec<i64> = dest_server
-                    .fetch_all(format!("SELECT count(*) FROM {schema}.main"))
+                let count: Option<i64> = dest_server
+                    .fetch_one(format!("SELECT count(*) FROM {schema}.main"))
                     .await?;
-                if rows == [15] {
+                if count == Some(15) {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1166,21 +1164,21 @@ async fn tables_only_copies_and_replicates_one_table() -> Result<(), Box<dyn std
         let outcome = tokio::time::timeout(Duration::from_secs(90), task).await?;
 
         let leftover_slots = source_slots(&mut server, schema).await?;
-        let source_rows: Vec<i64> = server
-            .fetch_all(format!("SELECT count(*) FROM {schema}.main"))
+        let source_rows: Option<i64> = server
+            .fetch_one(format!("SELECT count(*) FROM {schema}.main"))
             .await?;
-        let next_id: Vec<i64> = dest_server
-            .fetch_all(format!(
+        let next_id: Option<i64> = dest_server
+            .fetch_one(format!(
                 "INSERT INTO {schema}.main (payload) VALUES ('after') RETURNING id"
             ))
             .await?;
-        let other_on_dest: Vec<i64> = dest_server
-            .fetch_all(format!(
+        let other_on_dest: Option<i64> = dest_server
+            .fetch_one(format!(
                 "SELECT count(*) FROM pg_tables WHERE schemaname = '{schema}' AND tablename = 'other'"
             ))
             .await?;
-        let index_on_dest: Vec<i64> = dest_server
-            .fetch_all(format!(
+        let index_on_dest: Option<i64> = dest_server
+            .fetch_one(format!(
                 "SELECT count(*) FROM pg_indexes WHERE schemaname = '{schema}' AND indexname = 'main_payload_idx'"
             ))
             .await?;
@@ -1211,12 +1209,16 @@ async fn tables_only_copies_and_replicates_one_table() -> Result<(), Box<dyn std
     assert!(stopped, "a stopped copy reports as cancelled");
     assert!(!cutover_accepted, "copying some tables must never cut over");
     assert_eq!(leftover_slots, Vec::<String>::new());
-    assert_eq!(source_rows, [15], "the source table is left in place");
-    assert_eq!(next_id, [16], "the destination sequence follows the data");
-    assert_eq!(other_on_dest, [0], "only the moved table is copied");
+    assert_eq!(source_rows, Some(15), "the source table is left in place");
+    assert_eq!(
+        next_id,
+        Some(16),
+        "the destination sequence follows the data"
+    );
+    assert_eq!(other_on_dest, Some(0), "only the moved table is copied");
     assert_eq!(
         index_on_dest,
-        [1],
+        Some(1),
         "post-data schema sync adds the table's indexes"
     );
 

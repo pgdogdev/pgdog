@@ -96,7 +96,7 @@ async fn replication_refuses_a_table_without_copy() -> Result<(), Box<dyn std::e
         .await?;
 
         server
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE TABLE {schema}.late (id BIGINT PRIMARY KEY); \
                  INSERT INTO {schema}.late VALUES (1); \
                  ALTER PUBLICATION {schema} ADD TABLE {schema}.late"
@@ -137,7 +137,7 @@ async fn cutover_and_rollback_swap_the_direction() -> Result<(), Box<dyn std::er
         setup_replication_test(&mut admin, schema, destination).await?;
         let (_server, mut dest_server) = create_tables(schema, destination, 10).await?;
         dest_server
-            .execute_checked(format!(
+            .execute(format!(
                 "CREATE PUBLICATION {schema} FOR TABLE {schema}.main, {schema}.small"
             ))
             .await?;

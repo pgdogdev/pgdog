@@ -193,11 +193,11 @@ mod test {
     }
 
     async fn identity(guard: &mut Guard) -> String {
-        let identity: Vec<String> = guard
-            .fetch_all("SELECT session_user || ',' || current_user")
+        guard
+            .fetch_one("SELECT session_user || ',' || current_user")
             .await
-            .unwrap();
-        identity.into_iter().next().expect("one row")
+            .unwrap()
+            .expect("one row")
     }
 
     #[tokio::test]
@@ -293,8 +293,8 @@ mod test {
 
         // Will create new connection.
         let mut server = pool.get(&Request::default()).await.unwrap();
-        let one: Vec<i32> = server.fetch_all("SELECT 1").await.unwrap();
-        assert_eq!(one[0], 1);
+        let one: i32 = server.fetch_one("SELECT 1").await.unwrap().unwrap();
+        assert_eq!(one, 1);
     }
 
     #[tokio::test]
@@ -347,8 +347,8 @@ mod test {
         assert!(server.done());
         assert!(!server.needs_drain());
 
-        let one: Vec<i32> = server.fetch_all("SELECT 1").await.unwrap();
-        assert_eq!(one[0], 1);
+        let one: i32 = server.fetch_one("SELECT 1").await.unwrap().unwrap();
+        assert_eq!(one, 1);
     }
 
     #[tokio::test]
@@ -415,8 +415,8 @@ mod test {
         assert!(server.done());
         assert!(!server.needs_drain());
 
-        let one: Vec<i32> = server.fetch_all("SELECT 1").await.unwrap();
-        assert_eq!(one[0], 1);
+        let one: i32 = server.fetch_one("SELECT 1").await.unwrap().unwrap();
+        assert_eq!(one, 1);
     }
 
     #[tokio::test]
@@ -555,8 +555,8 @@ mod test {
 
         assert!(!server.in_transaction());
 
-        let one: Vec<i32> = server.fetch_all("SELECT 1").await.unwrap();
-        assert_eq!(one[0], 1);
+        let one: i32 = server.fetch_one("SELECT 1").await.unwrap().unwrap();
+        assert_eq!(one, 1);
     }
 
     #[tokio::test]
@@ -593,8 +593,8 @@ mod test {
 
         assert!(!server.in_transaction());
 
-        let one: Vec<i32> = server.fetch_all("SELECT 1").await.unwrap();
-        assert_eq!(one[0], 1);
+        let one: i32 = server.fetch_one("SELECT 1").await.unwrap().unwrap();
+        assert_eq!(one, 1);
     }
 
     #[tokio::test]
@@ -746,8 +746,8 @@ mod test {
             "Statement should be in local cache after sync"
         );
 
-        let one: Vec<i32> = server.fetch_all("SELECT 1").await.unwrap();
-        assert_eq!(one[0], 1);
+        let one: i32 = server.fetch_one("SELECT 1").await.unwrap().unwrap();
+        assert_eq!(one, 1);
     }
 
     #[tokio::test]
@@ -835,9 +835,12 @@ mod test {
 
         let mut server = pool.get_test().await.unwrap();
         // Default, should revert application_name change.
-        let application_name: Vec<String> =
-            server.fetch_all("SHOW application_name").await.unwrap();
-        assert_eq!(application_name[0], "PgDog");
+        let application_name: String = server
+            .fetch_one("SHOW application_name")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(application_name, "PgDog");
 
         assert!(server.params().get("statement_timeout").is_none());
         assert_eq!(

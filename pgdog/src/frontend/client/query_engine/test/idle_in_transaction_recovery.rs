@@ -67,12 +67,13 @@ async fn test_idle_in_transaction_partial_recovery() {
 }
 
 async fn assert_server_state(conn: &mut Server, pid: &str, expected: &str) {
-    let response: Vec<String> = conn
-        .fetch_all(format!(
+    let response: String = conn
+        .fetch_one(format!(
             "SELECT state::text FROM pg_stat_activity WHERE pid = {}",
             pid
         ))
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(response[0], expected);
+    assert_eq!(response, expected);
 }

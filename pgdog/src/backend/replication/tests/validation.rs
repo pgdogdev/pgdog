@@ -78,7 +78,7 @@ async fn fk_validation_setup(
     let source = databases::databases().schema_owner(schema)?;
     let mut server = source.primary(0, &LbRequest::default()).await?;
     server
-        .execute_checked(format!(
+        .execute(format!(
             "CREATE SCHEMA {schema}; \
              CREATE TABLE {schema}.parents (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL); \
              CREATE TABLE {schema}.children (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, \
@@ -123,14 +123,14 @@ async fn fk_validation_setup(
     if orphan {
         let mut destination_server = dest.primary(0, &LbRequest::default()).await?;
         destination_server
-            .execute_checked(format!("INSERT INTO {schema}.children VALUES (42, 1, 999)"))
+            .execute(format!("INSERT INTO {schema}.children VALUES (42, 1, 999)"))
             .await?;
     }
     let parent = copy_table(&source, &dest, &parent, server.addr()).await?;
     state.set_tables([(0, vec![child, parent])].into());
 
     server
-        .execute_checked(format!(
+        .execute(format!(
             "BEGIN; \
              INSERT INTO {schema}.parents VALUES (2, 1); \
              INSERT INTO {schema}.children VALUES (2, 1, 2); \
@@ -219,12 +219,12 @@ async fn fk_validated(database: &str) -> Result<bool, Box<dyn std::error::Error>
         Default::default(),
     )
     .await?;
-    let validated: Vec<String> = server
-        .fetch_all(
+    let validated: Option<String> = server
+        .fetch_one(
             "SELECT convalidated::text FROM pg_constraint WHERE conname = 'children_parent_fk'",
         )
         .await?;
-    Ok(validated == ["true"])
+    Ok(validated.as_deref() == Some("true"))
 }
 
 fn is_fk_violation(result: &Result<(), TaskError<Error>>) -> bool {
@@ -385,7 +385,7 @@ async fn post_data_validation_during_replication_gates_cutover() -> TestResult {
         false,
         async |fixture| {
             let mut lock = fixture.dest.primary(0, &LbRequest::default()).await?;
-            lock.execute_checked(format!(
+            lock.execute(format!(
                 "BEGIN; LOCK TABLE {}.children IN SHARE UPDATE EXCLUSIVE MODE",
                 fixture.schema
             ))
@@ -410,7 +410,7 @@ async fn post_data_validation_during_replication_gates_cutover() -> TestResult {
             );
             assert_eq!(replication_status(id), Some(ReplicationStatus::Replicating));
 
-            lock.execute_checked("COMMIT").await?;
+            lock.execute("COMMIT").await?;
             drop(lock);
             wait_for_replication_status(id, ReplicationStatus::ReverseReplicating).await?;
             assert_eq!(validation_tasks(id), [TaskProgress::Finished]);

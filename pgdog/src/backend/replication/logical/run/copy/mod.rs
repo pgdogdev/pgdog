@@ -117,7 +117,7 @@ pub(crate) async fn finish_prepared(
     let query = format!("{command} {}", quote_literal(name));
     let mut attempt = 1;
     loop {
-        match server.execute_checked(query.as_str()).await {
+        match server.execute(query.as_str()).await {
             Ok(_) => {
                 info!(r#"[resharding] {command} "{name}" on destination shard {shard}"#);
                 return Ok(());

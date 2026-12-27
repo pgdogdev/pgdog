@@ -69,7 +69,7 @@ pub(super) async fn connect_primary(shard: &Shard) -> Result<Server, Error> {
     // FATAL: 42501 permission denied to set parameter "session_replication_role".`
     // But it works fine if we set the runtime parameter.
     match server
-        .execute_checked("SET session_replication_role TO replica")
+        .execute("SET session_replication_role TO replica")
         .await
     {
         Ok(_) => Ok(server),

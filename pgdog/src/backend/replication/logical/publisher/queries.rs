@@ -16,10 +16,9 @@ use super::super::Error;
 use crate::util::sql::quote_literal;
 
 pub(crate) async fn server_version(server: &mut Server) -> Result<Option<i64>, BackendError> {
-    let versions: Vec<i64> = server
-        .fetch_all("SELECT current_setting('server_version_num')::bigint")
-        .await?;
-    Ok(versions.into_iter().next())
+    server
+        .fetch_one("SELECT current_setting('server_version_num')::bigint")
+        .await
 }
 
 /// Get list of tables in publication.
@@ -122,13 +121,12 @@ pub(crate) struct ReplicaIdentity {
 impl ReplicaIdentity {
     pub(crate) async fn load(table: &PublicationTable, server: &mut Server) -> Result<Self, Error> {
         let identity: ReplicaIdentity = server
-            .fetch_all(
+            .fetch_one(
                 REPLICA_IDENTIFY
                     .replace("$1", &quote_literal(&table.schema))
                     .replace("$2", &quote_literal(&table.name)),
             )
             .await?
-            .pop()
             .ok_or_else(|| Error::NoReplicaIdentity(table.schema.clone(), table.name.clone()))?;
         Ok(identity)
     }
@@ -352,13 +350,13 @@ mod test {
         // it. With the previous i32-based parser this returned 0; with Oid(u32)
         // the value round-trips correctly.
         let mut server = test_server().await;
-        let rows: Vec<DataRow> = server
-            .fetch_all("SELECT 2500000000::oid, 4294967295::oid")
+        let row: DataRow = server
+            .fetch_one("SELECT 2500000000::oid, 4294967295::oid")
             .await
-            .unwrap();
-        assert_eq!(rows.len(), 1);
-        let high: Oid = rows[0].get(0, Format::Text).unwrap();
-        let max: Oid = rows[0].get(1, Format::Text).unwrap();
+            .unwrap()
+            .expect("one row");
+        let high: Oid = row.get(0, Format::Text).unwrap();
+        let max: Oid = row.get(1, Format::Text).unwrap();
         assert_eq!(high, Oid(2_500_000_000));
         assert_eq!(max, Oid(u32::MAX));
     }

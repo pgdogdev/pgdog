@@ -157,7 +157,7 @@ async fn shards_with_rows(dest: &Cluster, table: &PublicationTable) -> Result<Ve
 async fn has_rows(shard: &Shard, table: &PublicationTable) -> Result<bool, Error> {
     let mut server = connect_primary(shard).await?;
     let messages = server
-        .execute_checked(format!(
+        .execute(format!(
             "SELECT 1 FROM \"{}\".\"{}\" LIMIT 1",
             escape_identifier(&table.schema),
             escape_identifier(&table.name),
