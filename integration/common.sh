@@ -113,7 +113,7 @@ function stop_pgdog() {
         :
     fi
     if [ -f ${COMMON_DIR}/log.txt ]; then
-        cat ${COMMON_DIR}/log.txt
+        grep -vE 'Z[[:space:]]+INFO[[:space:]]' ${COMMON_DIR}/log.txt || true
         rm ${COMMON_DIR}/log.txt
     fi
 }
