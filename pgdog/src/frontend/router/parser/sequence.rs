@@ -103,10 +103,10 @@ mod test {
             name: "id",
         })?;
         server.execute(sql).await?;
-        let next: Vec<i32> = server
-            .fetch_all("INSERT INTO \"customer's table\" DEFAULT VALUES RETURNING id")
+        let next: Option<i32> = server
+            .fetch_one("INSERT INTO \"customer's table\" DEFAULT VALUES RETURNING id")
             .await?;
-        assert_eq!(next, vec![43]);
+        assert_eq!(next, Some(43));
         Ok(())
     }
 

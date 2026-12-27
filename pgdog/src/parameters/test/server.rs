@@ -25,8 +25,11 @@ async fn test_escape_chars() {
 
         server.execute(query).await.unwrap();
 
-        let param: Vec<String> = server.fetch_all("SHOW application_name").await.unwrap();
-        let param = param.first().unwrap().clone();
+        let param: String = server
+            .fetch_one("SHOW application_name")
+            .await
+            .unwrap()
+            .expect("one row");
 
         assert_eq!(param, truncated);
     }
@@ -46,8 +49,11 @@ async fn test_set_with_server() {
         .clone();
     server.execute(query).await.unwrap();
 
-    let param: Vec<String> = server.fetch_all("SHOW application_name").await.unwrap();
-    let param = param.first().unwrap();
+    let param: String = server
+        .fetch_one("SHOW application_name")
+        .await
+        .unwrap()
+        .expect("one row");
     assert_eq!(param, "test_set_with_server");
 }
 
@@ -65,11 +71,19 @@ async fn test_reset_with_server() {
     }
 
     // Verify params are set
-    let app_name: Vec<String> = server.fetch_all("SHOW application_name").await.unwrap();
-    assert_eq!(app_name.first().unwrap(), "test_reset_app");
+    let app_name: String = server
+        .fetch_one("SHOW application_name")
+        .await
+        .unwrap()
+        .expect("one row");
+    assert_eq!(app_name, "test_reset_app");
 
-    let timeout: Vec<String> = server.fetch_all("SHOW statement_timeout").await.unwrap();
-    assert_eq!(timeout.first().unwrap(), "5s");
+    let timeout: String = server
+        .fetch_one("SHOW statement_timeout")
+        .await
+        .unwrap()
+        .expect("one row");
+    assert_eq!(timeout, "5s");
 
     // Synchronize to an empty store to reset tracked parameters.
     let other = ParameterStore::default();
@@ -85,8 +99,12 @@ async fn test_reset_with_server() {
     params.reset_all();
 
     // Verify params are reset to defaults on server
-    let timeout: Vec<String> = server.fetch_all("SHOW statement_timeout").await.unwrap();
-    assert_eq!(timeout.first().unwrap(), "0");
+    let timeout: String = server
+        .fetch_one("SHOW statement_timeout")
+        .await
+        .unwrap()
+        .expect("one row");
+    assert_eq!(timeout, "0");
 
     // Synchronizing an empty store requires no SET queries.
     assert!(ParameterStore::default().sync(&params).is_empty());
@@ -106,11 +124,19 @@ async fn test_reset_all_with_server() {
     }
 
     // Verify params are set
-    let app_name: Vec<String> = server.fetch_all("SHOW application_name").await.unwrap();
-    assert_eq!(app_name.first().unwrap(), "test_reset_all_app");
+    let app_name: String = server
+        .fetch_one("SHOW application_name")
+        .await
+        .unwrap()
+        .expect("one row");
+    assert_eq!(app_name, "test_reset_all_app");
 
-    let timeout: Vec<String> = server.fetch_all("SHOW statement_timeout").await.unwrap();
-    assert_eq!(timeout.first().unwrap(), "5s");
+    let timeout: String = server
+        .fetch_one("SHOW statement_timeout")
+        .await
+        .unwrap()
+        .expect("one row");
+    assert_eq!(timeout, "5s");
 
     // Get reset queries and execute on server
     let other = ParameterStore::default();
@@ -123,8 +149,12 @@ async fn test_reset_all_with_server() {
     params.reset_all();
 
     // Verify params are reset to defaults on server
-    let timeout: Vec<String> = server.fetch_all("SHOW statement_timeout").await.unwrap();
-    assert_eq!(timeout.first().unwrap(), "0");
+    let timeout: String = server
+        .fetch_one("SHOW statement_timeout")
+        .await
+        .unwrap()
+        .expect("one row");
+    assert_eq!(timeout, "0");
 
     // Synchronizing an empty store requires no SET queries.
     assert!(ParameterStore::default().sync(&params).is_empty());
@@ -135,6 +165,10 @@ async fn test_reset_all_with_server() {
         server.execute(query).await.unwrap();
     }
 
-    let timeout: Vec<String> = server.fetch_all("SHOW statement_timeout").await.unwrap();
-    assert_eq!(timeout.first().unwrap(), "3s");
+    let timeout: String = server
+        .fetch_one("SHOW statement_timeout")
+        .await
+        .unwrap()
+        .expect("one row");
+    assert_eq!(timeout, "3s");
 }

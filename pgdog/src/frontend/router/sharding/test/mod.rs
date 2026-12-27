@@ -53,7 +53,7 @@ async fn test_shard_varchar() {
     ];
     queries.extend(inserts);
 
-    server.execute_batch(&queries).await.unwrap();
+    server.execute(&queries).await.unwrap();
 
     let shard_0 = server
         .execute("SELECT * FROM test_shard_varchar_0")
@@ -185,7 +185,7 @@ async fn test_shard_by_range() {
     ];
     queries.extend(inserts);
 
-    server.execute_batch(&queries).await.unwrap();
+    server.execute(&queries).await.unwrap();
 
     let table = ShardedTable {
         data_type: DataType::Bigint,
@@ -249,7 +249,7 @@ async fn test_shard_by_list() {
     ];
     queries.extend(inserts);
 
-    server.execute_batch(&queries).await.unwrap();
+    server.execute(&queries).await.unwrap();
 
     let table = ShardedTable {
         data_type: DataType::Bigint,
@@ -351,8 +351,8 @@ async fn test_shard_by_uuid_list() {
 
     server.execute("BEGIN").await.unwrap();
 
-    server.execute_batch(&ddl_queries).await.unwrap();
-    server.execute_batch(&insert_queries).await.unwrap();
+    server.execute(&ddl_queries).await.unwrap();
+    server.execute(&insert_queries).await.unwrap();
 
     let table = ShardedTable {
         data_type: DataType::Uuid,
@@ -414,7 +414,7 @@ async fn test_shard_by_list_with_default() {
             "CREATE TABLE test_shard_list_default_2 PARTITION OF test_shard_list_default DEFAULT",
         ),
     ];
-    server.execute_batch(&queries).await.unwrap();
+    server.execute(&queries).await.unwrap();
 
     // Insert values: some mapped explicitly, some going to default
     let inserts: Vec<Query> = [0, 1, 2, 10, 11, 12, 99, 100, 999]
@@ -426,7 +426,7 @@ async fn test_shard_by_list_with_default() {
             ))
         })
         .collect();
-    server.execute_batch(&inserts).await.unwrap();
+    server.execute(&inserts).await.unwrap();
 
     // Create mapping with explicit lists and a default shard
     let table = ShardedTable {

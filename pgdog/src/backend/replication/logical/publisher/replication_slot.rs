@@ -336,8 +336,10 @@ impl<K> ReplicationSlot<K> {
     }
 
     async fn execute_creation(&self, server: &mut Server, query: &str) -> Result<(), Error> {
-        let mut result = server.fetch_all::<DataRow>(query).await?;
-        let result = result.pop().ok_or_else(|| Error::MissingData)?;
+        let result = server
+            .fetch_one::<DataRow>(query)
+            .await?
+            .ok_or_else(|| Error::MissingData)?;
         let lsn = result
             .get::<String>(1, Format::Text)
             .ok_or_else(|| Error::MissingData)?;
@@ -412,7 +414,7 @@ impl ReplicationSlotInner {
         async move {
             let mut server = connect_replication(&address).await?;
             server
-                .execute_checked(&format!(r#"DROP_REPLICATION_SLOT "{}" WAIT"#, name))
+                .execute(&format!(r#"DROP_REPLICATION_SLOT "{}" WAIT"#, name))
                 .await?;
             warn!("replication slot \"{}\" dropped [{}]", name, address);
             Ok(())
@@ -483,7 +485,7 @@ impl ReplicationSlotInner {
              WHERE slot_name = '{}'",
             self.name
         );
-        let row = server.fetch_all::<DataRow>(query).await?.pop();
+        let row = server.fetch_one::<DataRow>(query).await?;
         let confirmed = row
             .as_ref()
             .and_then(|row| row.get::<String>(1, Format::Text))
@@ -506,9 +508,8 @@ impl ReplicationSlotInner {
             self.name
         );
         server
-            .fetch_all::<DataRow>(query)
+            .fetch_one::<DataRow>(query)
             .await?
-            .pop()
             .and_then(|row| row.get::<String>(0, Format::Text))
             .ok_or_else(|| Error::MissingReplicationSlot(self.name.clone()))
     }
@@ -791,13 +792,13 @@ mod test {
     use super::*;
 
     async fn slot_count(server: &mut Server, name: &str) -> i64 {
-        let rows: Vec<i64> = server
-            .fetch_all(format!(
+        server
+            .fetch_one::<i64>(format!(
                 "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '{name}'"
             ))
             .await
-            .unwrap();
-        rows[0]
+            .unwrap()
+            .unwrap()
     }
 
     async fn wait_for_removal(server: &mut Server, name: &str) {
@@ -831,14 +832,15 @@ mod test {
 
     #[tokio::test]
     async fn test_real_lsn() {
-        let result: Vec<String> = test_server()
+        let result: String = test_server()
             .await
-            .fetch_all("SELECT pg_current_wal_lsn()")
+            .fetch_one("SELECT pg_current_wal_lsn()")
             .await
+            .unwrap()
             .unwrap();
-        let lsn = Lsn::from_str(&result[0]).unwrap();
+        let lsn = Lsn::from_str(&result).unwrap();
         let lsn_2 = Lsn::from_u64(lsn.lsn);
-        assert_eq!(lsn.to_string(), result[0]);
+        assert_eq!(lsn.to_string(), result);
         assert_eq!(lsn, lsn_2);
     }
 
@@ -852,14 +854,14 @@ mod test {
             let name = slot.name().to_owned();
             slot.create().await.unwrap();
 
-            let properties: Vec<String> = server
-                .fetch_all(format!(
+            let properties: Option<String> = server
+                .fetch_one(format!(
                     "SELECT slot_type || ':' || plugin || ':' || temporary::text \
                      FROM pg_replication_slots WHERE slot_name = '{name}'"
                 ))
                 .await
                 .unwrap();
-            assert_eq!(properties, vec!["logical:pgoutput:false"]);
+            assert_eq!(properties.as_deref(), Some("logical:pgoutput:false"));
 
             slot.drop_slot().await.unwrap();
             assert_eq!(slot_count(&mut server, &name).await, 0);
@@ -1161,16 +1163,17 @@ mod test {
             let mut server = test_server().await;
             let slot = ReplicationSlot::new_permanent("test_slot_open", server.addr(), None, 0);
             slot.create().await.unwrap();
-            let positions: Vec<String> = server
-                .fetch_all(format!(
+            let position: String = server
+                .fetch_one(format!(
                     "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = '{}'",
                     slot.name()
                 ))
                 .await
+                .unwrap()
                 .unwrap();
 
             let stream = slot.get_existing().await.unwrap();
-            assert_eq!(stream.lsn(), Lsn::from_str(&positions[0]).unwrap());
+            assert_eq!(stream.lsn(), Lsn::from_str(&position).unwrap());
             drop(stream);
             slot.drop_slot().await.unwrap();
         }
@@ -1264,7 +1267,7 @@ mod test {
             let name = slot.name().to_owned();
             let mut existing = connect_replication(server.addr()).await.unwrap();
             existing
-                .execute_checked(format!(
+                .execute(format!(
                     r#"CREATE_REPLICATION_SLOT "{name}" TEMPORARY LOGICAL "pgoutput" (SNAPSHOT 'nothing')"#
                 ))
                 .await
@@ -1314,25 +1317,25 @@ mod test {
             let slot = ReplicationSlot::new_temporary("test_temporary_snapshot", server.addr());
             let name = slot.name().to_owned();
             let mut stream = slot.create().await.unwrap();
-            let temporary: Vec<String> = server
-                .fetch_all(format!(
+            let temporary: Option<String> = server
+                .fetch_one(format!(
                     "SELECT temporary::text FROM pg_replication_slots WHERE slot_name = '{name}'"
                 ))
                 .await
                 .unwrap();
-            assert_eq!(temporary, vec!["true"]);
-            let read_only: Vec<String> = stream
+            assert_eq!(temporary.as_deref(), Some("true"));
+            let read_only: Option<String> = stream
                 .server()
-                .fetch_all("SHOW transaction_read_only")
+                .fetch_one("SHOW transaction_read_only")
                 .await
                 .unwrap();
-            assert_eq!(read_only, vec!["on"]);
-            let isolation: Vec<String> = stream
+            assert_eq!(read_only.as_deref(), Some("on"));
+            let isolation: Option<String> = stream
                 .server()
-                .fetch_all("SHOW transaction_isolation")
+                .fetch_one("SHOW transaction_isolation")
                 .await
                 .unwrap();
-            assert_eq!(isolation, vec!["repeatable read"]);
+            assert_eq!(isolation.as_deref(), Some("repeatable read"));
         }
     }
 }

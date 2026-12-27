@@ -249,7 +249,10 @@ mod test {
         let first_name = first.name();
 
         let mut server = test_server().await;
-        assert_eq!(execute_prepared(&mut server, first_name, b"1").await, [1]);
+        assert_eq!(
+            execute_prepared(&mut server, first_name, b"1").await,
+            Some(1)
+        );
         assert_eq!(prepared_names(&mut server).await, [first_name]);
 
         client.close("client_a");
@@ -265,7 +268,7 @@ mod test {
 
         assert_eq!(
             execute_prepared(&mut server, second_name, b"1").await,
-            [101]
+            Some(101)
         );
     }
 
@@ -278,16 +281,16 @@ mod test {
         let name = parse.name();
 
         let mut warm = test_server().await;
-        assert_eq!(execute_prepared(&mut warm, name, b"1").await, [1]);
+        assert_eq!(execute_prepared(&mut warm, name, b"1").await, Some(1));
         assert_eq!(prepared_names(&mut warm).await, [name]);
 
         PreparedStatements::global().write().close_unused(0);
 
-        assert_eq!(execute_prepared(&mut warm, name, b"1").await, [1]);
+        assert_eq!(execute_prepared(&mut warm, name, b"1").await, Some(1));
 
         let mut cold = test_server().await;
         assert!(prepared_names(&mut cold).await.is_empty());
-        assert_eq!(execute_prepared(&mut cold, name, b"1").await, [1]);
+        assert_eq!(execute_prepared(&mut cold, name, b"1").await, Some(1));
         assert_eq!(prepared_names(&mut cold).await, [name]);
     }
 

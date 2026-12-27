@@ -69,12 +69,12 @@ async fn prepare_transaction_end(sql: &str) {
 
     // Verify the effect on PostgreSQL directly, independently of client state.
     let mut server = cluster.primary(0, &LbRequest::default()).await.unwrap();
-    let rows: Vec<i64> = server
-        .fetch_all(format!("SELECT id FROM sharded WHERE id = {id}"))
+    let row: Option<i64> = server
+        .fetch_one(format!("SELECT id FROM sharded WHERE id = {id}"))
         .await
         .unwrap();
     assert!(
-        rows.is_empty(),
+        row.is_none(),
         "the write after preparing {sql} must be rolled back"
     );
 }

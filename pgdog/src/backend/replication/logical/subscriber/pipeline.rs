@@ -851,7 +851,7 @@ mod test {
         let mut session = test_server().await;
         origin.setup_session(&mut session).await.unwrap();
         session
-            .execute_checked(
+            .execute(
                 "BEGIN; \
                  SELECT pg_replication_origin_xact_setup('0/1000', now()); \
                  SELECT pg_current_xact_id(); \

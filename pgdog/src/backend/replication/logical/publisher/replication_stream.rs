@@ -366,13 +366,13 @@ mod tests {
             self.source.launch();
             for table in [&self.source_table, &self.destination_table] {
                 self.server
-                    .execute_checked(format!(
+                    .execute(format!(
                         "CREATE TABLE {table} (id BIGINT PRIMARY KEY, val TEXT NOT NULL)"
                     ))
                     .await?;
             }
             self.server
-                .execute_checked(format!(
+                .execute(format!(
                     "CREATE PUBLICATION {} FOR TABLE {}",
                     self.publication, self.source_table
                 ))
@@ -476,7 +476,7 @@ mod tests {
                 format!("DROP TABLE IF EXISTS {}", self.destination_table),
             ] {
                 let cleanup: TestResult = async {
-                    timeout(Duration::from_secs(10), server.execute_checked(query)).await??;
+                    timeout(Duration::from_secs(10), server.execute(query)).await??;
                     Ok(())
                 }
                 .await;
@@ -504,7 +504,7 @@ mod tests {
         with_fixture(async |fixture| {
             fixture
                 .server
-                .execute_checked(format!(
+                .execute(format!(
                     "INSERT INTO {} VALUES (1, 'alpha')",
                     fixture.source_table
                 ))
@@ -519,7 +519,7 @@ mod tests {
 
             fixture
                 .server
-                .execute_checked(format!(
+                .execute(format!(
                     "UPDATE {} SET val = 'beta' WHERE id = 1",
                     fixture.source_table
                 ))
@@ -532,7 +532,7 @@ mod tests {
 
             fixture
                 .server
-                .execute_checked(format!("DELETE FROM {} WHERE id = 1", fixture.source_table))
+                .execute(format!("DELETE FROM {} WHERE id = 1", fixture.source_table))
                 .await?;
             fixture
                 .wait_for(query, |rows, info| {
@@ -548,22 +548,22 @@ mod tests {
         with_fixture(async |fixture| {
             fixture
                 .server
-                .execute_checked(format!(
+                .execute(format!(
                     "INSERT INTO {} VALUES (1, 'before_stop')",
                     fixture.source_table
                 ))
                 .await?;
             fixture.stop_with(true).await?;
 
-            let rows: Vec<String> = fixture
+            let row: Option<String> = fixture
                 .server
-                .fetch_all(format!(
+                .fetch_one(format!(
                     "SELECT val FROM {} ORDER BY id",
                     fixture.destination_table
                 ))
                 .await?;
-            if rows != ["before_stop"] {
-                return Err(format!("destination has {rows:?} after the drain stop").into());
+            if row.as_deref() != Some("before_stop") {
+                return Err(format!("destination has {row:?} after the drain stop").into());
             }
             Ok(())
         })
@@ -577,13 +577,13 @@ mod tests {
                 "SELECT slot_name FROM pg_replication_slots WHERE slot_name = '{}_0'",
                 fixture.slot_base
             );
-            let before: Vec<String> = fixture.server.fetch_all(slot_query.clone()).await?;
-            if before != [format!("{}_0", fixture.slot_base)] {
+            let before: Option<String> = fixture.server.fetch_one(slot_query.clone()).await?;
+            if before != Some(format!("{}_0", fixture.slot_base)) {
                 return Err("replication slot is missing before cancellation".into());
             }
             fixture
                 .server
-                .execute_checked(format!(
+                .execute(format!(
                     "INSERT INTO {} VALUES (1, 'committed')",
                     fixture.source_table
                 ))
@@ -596,13 +596,15 @@ mod tests {
                 .await?;
 
             fixture.stop().await?;
-            let after: Vec<String> = fixture.server.fetch_all(slot_query).await?;
-            if !after.is_empty() {
+            let after: Option<String> = fixture.server.fetch_one(slot_query).await?;
+            if after.is_some() {
                 return Err("replication slot remains after shutdown".into());
             }
-            let rows: Vec<String> = fixture.server.fetch_all(query).await?;
-            if rows != ["committed"] {
-                return Err("committed destination row changed during shutdown".into());
+            let row: Option<String> = fixture.server.fetch_one(query).await?;
+            if row.as_deref() != Some("committed") {
+                return Err(
+                    format!("committed destination row changed during shutdown: {row:?}").into(),
+                );
             }
             Ok(())
         })
@@ -610,15 +612,15 @@ mod tests {
     }
 
     async fn missed_rows_kill_walsender(fixture: &mut Fixture) -> TestResult {
-        let killed: Vec<String> = fixture
+        let killed: Option<String> = fixture
             .server
-            .fetch_all(format!(
+            .fetch_one(format!(
                 "SELECT pg_terminate_backend(active_pid)::text FROM pg_replication_slots \
              WHERE slot_name = '{}_0' AND active_pid IS NOT NULL",
                 fixture.slot_base
             ))
             .await?;
-        if killed != ["true"] {
+        if killed.as_deref() != Some("true") {
             return Err("replication connection was not terminated".into());
         }
         Ok(())
@@ -631,7 +633,7 @@ mod tests {
     ) -> TestResult {
         fixture
             .server
-            .execute_checked(format!(
+            .execute(format!(
                 "DELETE FROM {} WHERE id = {id}; \
              UPDATE {} SET val = 'miss' WHERE id = {id}; \
              INSERT INTO {} VALUES ({sentinel_id}, 'sentinel')",
@@ -652,7 +654,7 @@ mod tests {
         with_fixture(async |fixture| {
             fixture
                 .server
-                .execute_checked(format!(
+                .execute(format!(
                     "INSERT INTO {} VALUES (1, 'row')",
                     fixture.source_table
                 ))
@@ -673,7 +675,7 @@ mod tests {
 
             fixture
                 .server
-                .execute_checked(format!(
+                .execute(format!(
                     "INSERT INTO {} VALUES (3, 'post_reconnect')",
                     fixture.source_table
                 ))

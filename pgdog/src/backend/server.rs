@@ -27,10 +27,9 @@ use crate::{
     net::{
         Close, Liveness, MessageBuffer, Parameter, ProtocolMessage, Sync,
         messages::{
-            Authentication, BackendKeyData, BackendPid, Bind, ErrorResponse, Execute, Format,
-            FromBytes, FrontendPid, Message, ParameterStatus, Password, Protocol, Query,
-            ReadyForQuery, Startup, Terminate, ToBytes, bind::Parameter as BindParameter,
-            hello::SslReply, parse::Parse,
+            Authentication, BackendKeyData, BackendPid, ErrorResponse, FromBytes, FrontendPid,
+            Message, ParameterStatus, Password, Protocol, ReadyForQuery, Startup, Terminate,
+            ToBytes, hello::SslReply,
         },
     },
     stats::memory::MemoryUsage,
@@ -45,86 +44,9 @@ use crate::{
 };
 use crate::{net::tweak, state::State};
 
-/// A request executed on a server connection: simple-protocol queries,
-/// or an extended-protocol message batch ending in a Sync.
-#[derive(Debug, Clone)]
-pub(crate) struct ServerRequest {
-    /// Protocol messages to send.
-    messages: Vec<ProtocolMessage>,
-    /// Number of ReadyForQuery (B) messages that complete the request.
-    expected: usize,
-}
+mod request;
 
-impl ServerRequest {
-    /// Anonymous extended-protocol query with text-format parameters.
-    /// Parameters are bound by the server, so values don't need to be
-    /// escaped.
-    pub(crate) fn parameterized(query: &str, params: &[BindParameter]) -> Self {
-        Self {
-            messages: vec![
-                Parse::new_anonymous(query).into(),
-                Bind::new_params_codes("", params, &[Format::Text]).into(),
-                Execute::new().into(),
-                ProtocolMessage::from(Sync::new()),
-            ],
-            expected: 1,
-        }
-    }
-}
-
-impl From<&str> for ServerRequest {
-    fn from(query: &str) -> Self {
-        Query::new(query).into()
-    }
-}
-
-impl From<String> for ServerRequest {
-    fn from(query: String) -> Self {
-        Query::new(query).into()
-    }
-}
-
-impl From<&String> for ServerRequest {
-    fn from(query: &String) -> Self {
-        Query::new(query).into()
-    }
-}
-
-impl From<Query> for ServerRequest {
-    fn from(query: Query) -> Self {
-        Self {
-            messages: vec![ProtocolMessage::Query(query)],
-            expected: 1,
-        }
-    }
-}
-
-impl From<Vec<Query>> for ServerRequest {
-    fn from(queries: Vec<Query>) -> Self {
-        Self {
-            expected: queries.len(),
-            messages: queries.into_iter().map(ProtocolMessage::Query).collect(),
-        }
-    }
-}
-
-impl From<&[Query]> for ServerRequest {
-    fn from(queries: &[Query]) -> Self {
-        queries.to_vec().into()
-    }
-}
-
-impl<const N: usize> From<&[Query; N]> for ServerRequest {
-    fn from(queries: &[Query; N]) -> Self {
-        queries.as_slice().into()
-    }
-}
-
-impl From<&Vec<Query>> for ServerRequest {
-    fn from(queries: &Vec<Query>) -> Self {
-        queries.clone().into()
-    }
-}
+pub(super) use request::ServerRequest;
 
 /// PostgreSQL server connection.
 #[derive(Debug)]
@@ -478,7 +400,7 @@ impl Server {
     /// - `key`: Backend secret.
     /// - `cancel_timeout`: Timeout the IO / wait for server to close the connection ack'ing the request.
     ///
-    pub(in crate::backend) async fn cancel(
+    pub(super) async fn cancel(
         addr: &Address,
         key: BackendKeyData,
         cancel_timeout: Duration,
@@ -536,7 +458,7 @@ impl Server {
 
     /// Send one message to the server but don't flush the buffer,
     /// accelerating bulk transfers.
-    pub(crate) async fn send_one(&mut self, message: &ProtocolMessage) -> Result<(), Error> {
+    pub(super) async fn send_one(&mut self, message: &ProtocolMessage) -> Result<(), Error> {
         self.stats.state(State::Active);
 
         let result = self.prepared_statements.handle(message)?;
@@ -576,7 +498,7 @@ impl Server {
     /// This is useful for injecting messages into the extended protocol flow
     /// without waiting on I/O.
     ///
-    pub(crate) async fn send_ignore(&mut self, message: &ProtocolMessage) -> Result<(), Error> {
+    pub(super) async fn send_ignore(&mut self, message: &ProtocolMessage) -> Result<(), Error> {
         self.prepared_statements.handle_ignore(message)?;
         self.send_stream(message).await?;
 
@@ -600,7 +522,7 @@ impl Server {
     }
 
     /// Flush all pending messages making sure they are sent to the server immediately.
-    pub(crate) async fn flush(&mut self) -> Result<(), Error> {
+    pub(super) async fn flush(&mut self) -> Result<(), Error> {
         if let Err(err) = self.stream().flush().await {
             trace!("😳");
             self.stats.state(State::Error);
@@ -757,7 +679,7 @@ impl Server {
     }
 
     /// Synchronize parameters between client and server.
-    pub(crate) async fn link_client(
+    pub(super) async fn link_client(
         &mut self,
         id: FrontendPid,
         params: &ParameterStore,
@@ -781,7 +703,7 @@ impl Server {
             self.mark_dirty(true);
 
             debug!("syncing {} params", sync.len());
-            self.execute_batch(sync.deref()).await?;
+            self.execute(sync.deref()).await?;
 
             executed += sync.len();
         }
@@ -794,7 +716,7 @@ impl Server {
 
             if !queries.is_empty() {
                 debug!("syncing {} in-transaction params", queries.len());
-                self.execute_batch(&queries).await?;
+                self.execute(&queries).await?;
                 executed += queries.len();
             }
         }
@@ -814,7 +736,7 @@ impl Server {
 
     /// Record a SET this server confirmed, so the next client
     /// is synced against what the server actually has.
-    pub(crate) fn record_set(&mut self, param: &SetParam, in_transaction: bool) {
+    pub(super) fn record_set(&mut self, param: &SetParam, in_transaction: bool) {
         if in_transaction {
             self.client_params.begin();
         }
@@ -823,7 +745,7 @@ impl Server {
     }
 
     // Handle COMMIT/ROLLBACK for in-transaction params tracking.
-    pub(crate) fn transaction_complete(&mut self, rollback: bool) {
+    pub(super) fn transaction_complete(&mut self, rollback: bool) {
         if rollback {
             self.client_params.rollback();
         } else {
@@ -831,11 +753,11 @@ impl Server {
         }
     }
 
-    pub(crate) fn changed_params(&self) -> &Parameters {
+    pub(super) fn changed_params(&self) -> &Parameters {
         &self.changed_params
     }
 
-    pub(crate) fn reset_changed_params(&mut self) {
+    pub(super) fn reset_changed_params(&mut self) {
         self.changed_params.clear();
     }
 
@@ -843,19 +765,19 @@ impl Server {
     ///
     /// There are no more expected messages from the server connection
     /// and we haven't started an explicit transaction.
-    pub(crate) fn done(&self) -> bool {
+    pub(super) fn done(&self) -> bool {
         self.prepared_statements.done() && !self.in_transaction() && !self.statement_executed
     }
 
     /// Server hasn't finished sending or receiving a complete message.
-    pub(crate) fn io_in_progress(&self) -> bool {
+    pub(super) fn io_in_progress(&self) -> bool {
         self.stream
             .as_ref()
             .map(|stream| stream.io_in_progress())
             .unwrap_or(false)
     }
 
-    pub(crate) fn liveness(&mut self) -> Liveness {
+    pub(super) fn liveness(&mut self) -> Liveness {
         self.stream
             .as_mut()
             .map(|stream| stream.liveness())
@@ -863,7 +785,7 @@ impl Server {
     }
 
     /// Server can execute a query.
-    pub(crate) fn in_sync(&self) -> bool {
+    pub(super) fn in_sync(&self) -> bool {
         matches!(
             self.stats().get_state(),
             State::Idle | State::IdleInTransaction | State::TransactionError
@@ -872,90 +794,87 @@ impl Server {
 
     /// Server is done executing all queries and is
     /// not inside a transaction.
-    pub(crate) fn can_check_in(&self) -> bool {
+    pub(super) fn can_check_in(&self) -> bool {
         self.stats().get_state() == State::Idle
     }
 
     /// Server hasn't sent all messages yet.
-    pub(crate) fn has_more_messages(&self) -> bool {
+    pub(super) fn has_more_messages(&self) -> bool {
         self.prepared_statements.has_more_messages() || self.streaming
     }
 
-    pub(crate) fn in_copy_mode(&self) -> bool {
+    pub(super) fn in_copy_mode(&self) -> bool {
         self.prepared_statements.in_copy_mode()
     }
 
     /// Protocol is out of sync due to an error in extended protocol.
-    pub(crate) fn out_of_sync(&self) -> bool {
+    pub(super) fn out_of_sync(&self) -> bool {
         self.prepared_statements.out_of_sync()
     }
 
     /// Server is still inside a transaction.
-    pub(crate) fn in_transaction(&self) -> bool {
+    pub(super) fn in_transaction(&self) -> bool {
         self.in_transaction
     }
 
     /// A statement completed since the last ReadyForQuery.
-    pub(crate) fn statement_executed(&self) -> bool {
+    pub(super) fn statement_executed(&self) -> bool {
         self.statement_executed
     }
 
-    pub(crate) fn take_last_query_exec_time(&mut self) -> Option<Instant> {
+    pub(super) fn take_last_query_exec_time(&mut self) -> Option<Instant> {
         self.last_query_exec_time.take()
     }
 
     /// The server connection permanently failed.
-    pub(crate) fn error(&self) -> bool {
+    pub(super) fn error(&self) -> bool {
         self.stats().get_state() == State::Error
     }
 
     /// Did the schema change and prepared statements are broken.
-    pub(crate) fn schema_changed(&self) -> bool {
+    pub(super) fn schema_changed(&self) -> bool {
         self.schema_changed
     }
 
     /// Prepared statements changed outside of our pipeline,
     /// need to resync from `pg_prepared_statements` view.
-    pub(crate) fn sync_prepared(&self) -> bool {
+    pub(super) fn sync_prepared(&self) -> bool {
         self.sync_prepared
     }
 
     /// Connection was left with an unfinished query.
-    pub(crate) fn needs_drain(&self) -> bool {
+    pub(super) fn needs_drain(&self) -> bool {
         !self.in_sync()
     }
 
     /// A request is being sent by a client.
-    pub(crate) fn is_sending_request(&self) -> bool {
+    pub(super) fn is_sending_request(&self) -> bool {
         self.sending_request
     }
 
     /// Close the connection, don't do any recovery.
-    pub(crate) fn is_force_close(&self) -> bool {
+    pub(super) fn is_force_close(&self) -> bool {
         self.stats().get_state() == State::ForceClose || self.io_in_progress()
     }
 
     /// Indicate that this connection should be closed
     /// when it's returned to the connection pool.
-    pub(crate) fn force_close(&mut self) {
+    pub(super) fn force_close(&mut self) {
         self.stats_mut().state(State::ForceClose);
     }
 
     /// Server parameters.
-    pub(crate) fn params(&self) -> &Arc<Parameters> {
+    pub(super) fn params(&self) -> &Arc<Parameters> {
         &self.params
     }
 
     /// Execute a batch of queries and return all results.
-    pub(crate) async fn execute_batch(
+    async fn execute_batch(
         &mut self,
         request: impl Into<ServerRequest>,
     ) -> Result<Vec<Message>, Error> {
         let request = request.into();
         let mut err = None;
-        if !self.in_sync() {
-            return Err(Error::NotInSync);
-        }
 
         // Empty requests will throw the server out of sync.
         if request.messages.is_empty() {
@@ -970,7 +889,7 @@ impl Server {
         }
 
         let mut messages = vec![];
-        let expected = request.expected;
+        let expected = request.expected_rfq;
 
         self.send(&request.messages.into()).await?;
 
@@ -982,9 +901,22 @@ impl Server {
             }
 
             if message.code() == 'E' {
-                err = Some(ErrorResponse::from_bytes(message.to_bytes())?);
+                // Only save the first error. In a batch, that's the most important one.
+                // Subsequent errors are likely to be something like "cannot execute query in errored transaction".
+                if err.is_none() {
+                    err = Some(ErrorResponse::from_bytes(message.to_bytes())?);
+                }
             }
+
             messages.push(message);
+        }
+
+        // Log notices to stderr
+        let notices = messages.iter().filter(|m| m.code() == 'N');
+
+        for notice in notices {
+            let notice = NoticeResponse::from_bytes(notice.to_bytes())?;
+            warn!("{} [{}]", notice.message.message, self.addr());
         }
 
         if let Some(err) = err {
@@ -999,29 +931,11 @@ impl Server {
         &mut self,
         request: impl Into<ServerRequest>,
     ) -> Result<Vec<Message>, Error> {
+        if !self.in_sync() {
+            return Err(Error::NotInSync);
+        }
+
         self.execute_batch(request).await
-    }
-
-    /// Execute query and raise an error if one is returned by PostgreSQL.
-    pub(crate) async fn execute_checked(
-        &mut self,
-        request: impl Into<ServerRequest>,
-    ) -> Result<Vec<Message>, Error> {
-        let messages = self.execute(request).await?;
-        let notices = messages.iter().filter(|m| m.code() == 'N');
-
-        for notice in notices {
-            let notice = NoticeResponse::from_bytes(notice.to_bytes())?;
-            warn!("{} [{}]", notice.message.message, self.addr());
-        }
-
-        let error = messages.iter().find(|m| m.code() == 'E');
-        if let Some(error) = error {
-            let error = ErrorResponse::from_bytes(error.to_bytes())?;
-            Err(Error::ExecutionError(Box::new(error)))
-        } else {
-            Ok(messages)
-        }
     }
 
     /// Execute a query and return all rows.
@@ -1029,7 +943,7 @@ impl Server {
         &mut self,
         request: impl Into<ServerRequest>,
     ) -> Result<Vec<T>, Error> {
-        let messages = self.execute_checked(request).await?;
+        let messages = self.execute(request).await?;
         Ok(messages
             .into_iter()
             .filter(|message| message.code() == 'D')
@@ -1039,8 +953,24 @@ impl Server {
             .collect::<Result<Vec<T>, _>>()?)
     }
 
+    /// Execute a query and return the first row, if any.
+    pub(crate) async fn fetch_one<T: From<DataRow>>(
+        &mut self,
+        request: impl Into<ServerRequest>,
+    ) -> Result<Option<T>, Error> {
+        let messages = self.execute(request).await?;
+        Ok(messages
+            .into_iter()
+            .filter(|message| message.code() == 'D')
+            .map(|message| message.to_bytes())
+            .map(DataRow::from_bytes)
+            .map(|maybe_row| maybe_row.map(T::from))
+            .next()
+            .transpose()?)
+    }
+
     /// Perform a healthcheck on this connection using the provided query.
-    pub(crate) async fn healthcheck(&mut self, query: &str) -> Result<(), Error> {
+    pub(super) async fn healthcheck(&mut self, query: &str) -> Result<(), Error> {
         debug!("running healthcheck \"{}\" [{}]", query, self.addr);
 
         self.execute(query).await?;
@@ -1264,22 +1194,22 @@ impl Server {
     }
 
     /// Server connection unique identifier.
-    pub(crate) fn id(&self) -> BackendPid {
+    pub(super) fn id(&self) -> BackendPid {
         self.id
     }
 
     /// Backend key data for query cancellation.
-    pub(crate) fn key(&self) -> &BackendKeyData {
+    pub(super) fn key(&self) -> &BackendKeyData {
         &self.key
     }
 
     /// Number of password attempts it took to authenticate this connection.
-    pub(crate) fn password_attempts(&self) -> usize {
+    pub(super) fn password_attempts(&self) -> usize {
         self.password_attempts
     }
 
     /// How old this connection is.
-    pub(crate) fn age(&self, instant: Instant) -> Duration {
+    pub(super) fn age(&self, instant: Instant) -> Duration {
         instant.duration_since(self.stats().created_at())
     }
 
@@ -1288,7 +1218,7 @@ impl Server {
     /// retirement of connection cohorts. Saturates at zero on
     /// negative overflow. No-op when `jitter` is zero. Called once
     /// by the pool after a successful connect.
-    pub(crate) fn apply_lifetime_jitter(&mut self, base: Duration, jitter: Duration) {
+    pub(super) fn apply_lifetime_jitter(&mut self, base: Duration, jitter: Duration) {
         if jitter.is_zero() {
             return;
         }
@@ -1307,25 +1237,25 @@ impl Server {
 
     /// Effective max_age for this connection: the per-connection
     /// jittered value if one was sampled, otherwise `base`.
-    pub(crate) fn effective_max_age(&self, base: Duration) -> Duration {
+    pub(super) fn effective_max_age(&self, base: Duration) -> Duration {
         self.max_age.unwrap_or(base)
     }
 
-    pub(crate) fn credentials_generation(&self) -> u64 {
+    pub(super) fn credentials_generation(&self) -> u64 {
         self.credentials_generation
     }
 
-    pub(crate) fn set_credentials_generation(&mut self, generation: u64) {
+    pub(super) fn set_credentials_generation(&mut self, generation: u64) {
         self.credentials_generation = generation;
     }
 
     /// How long this connection has been idle.
-    pub(crate) fn idle_for(&self, instant: Instant) -> Duration {
+    pub(super) fn idle_for(&self, instant: Instant) -> Duration {
         instant.duration_since(self.stats().last_used())
     }
 
     /// How long has it been since the last connection healthcheck.
-    pub(crate) fn healthcheck_age(&self, instant: Instant) -> Duration {
+    pub(super) fn healthcheck_age(&self, instant: Instant) -> Duration {
         if let Some(last_healthcheck) = self.stats().last_healthcheck() {
             instant.duration_since(last_healthcheck)
         } else {
@@ -1334,7 +1264,7 @@ impl Server {
     }
 
     /// Get server address.
-    pub(crate) fn addr(&self) -> &Address {
+    pub(super) fn addr(&self) -> &Address {
         &self.addr
     }
 
@@ -1344,11 +1274,11 @@ impl Server {
 
     /// Server needs a cleanup because client changed a session variable,
     /// parameter, or advisory lock state
-    pub(crate) fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         self.dirty
     }
 
-    pub(crate) fn mark_dirty(&mut self, dirty: bool) {
+    pub(super) fn mark_dirty(&mut self, dirty: bool) {
         self.dirty = dirty;
     }
 
@@ -1358,36 +1288,36 @@ impl Server {
         self.stats.cleaned();
     }
 
-    pub(crate) fn stats(&self) -> &Stats {
+    pub(super) fn stats(&self) -> &Stats {
         &self.stats
     }
 
-    pub(crate) fn stats_mut(&mut self) -> &mut Stats {
+    pub(super) fn stats_mut(&mut self) -> &mut Stats {
         &mut self.stats
     }
 
-    pub(crate) fn set_pooler_mode(&mut self, pooler_mode: PoolerMode) {
+    pub(super) fn set_pooler_mode(&mut self, pooler_mode: PoolerMode) {
         self.pooler_mode = pooler_mode;
     }
 
-    pub(crate) fn pooler_mode(&self) -> &PoolerMode {
+    pub(super) fn pooler_mode(&self) -> &PoolerMode {
         &self.pooler_mode
     }
 
-    pub(crate) fn replication_mode(&self) -> bool {
+    pub(super) fn replication_mode(&self) -> bool {
         self.replication_mode
     }
 
-    pub(crate) fn prepared_statements_mut(&mut self) -> &mut PreparedStatements {
+    pub(super) fn prepared_statements_mut(&mut self) -> &mut PreparedStatements {
         &mut self.prepared_statements
     }
 
     #[cfg(test)]
-    pub(crate) fn prepared_statements(&self) -> &PreparedStatements {
+    pub(super) fn prepared_statements(&self) -> &PreparedStatements {
         &self.prepared_statements
     }
 
-    pub(crate) fn memory_stats(&self) -> MemoryStats {
+    pub(super) fn memory_stats(&self) -> MemoryStats {
         MemoryStats {
             inner: pgdog_stats::MemoryStats {
                 buffer: *self.stream_buffer.stats(),
@@ -1401,11 +1331,11 @@ impl Server {
         }
     }
 
-    pub(crate) fn replace_oids(&mut self, oids: &Arc<Oids>) {
+    pub(super) fn replace_oids(&mut self, oids: &Arc<Oids>) {
         self.prepared_statements.replace_oids(oids);
     }
 
-    pub(crate) fn terminate(&mut self) {
+    pub(super) fn terminate(&mut self) {
         if let Some(mut stream) = self.stream.take() {
             info!(
                 "closing server connection: state={}, reason={} [{}]",
@@ -1772,7 +1702,7 @@ pub(crate) mod test {
         let mut server = test_server().await;
 
         let err = server
-            .execute_batch(&[Query::new("syntax error"), Query::new("SELECT 1")])
+            .execute(&[Query::new("syntax error"), Query::new("SELECT 1")])
             .await
             .unwrap_err();
 
@@ -2095,11 +2025,7 @@ pub(crate) mod test {
     async fn test_execute_checked() {
         let mut server = test_server().await;
         for _ in 0..25 {
-            let mut msgs = server
-                .execute_checked("SELECT 1")
-                .await
-                .unwrap()
-                .into_iter();
+            let mut msgs = server.execute("SELECT 1").await.unwrap().into_iter();
             for c in ['T', 'D', 'C', 'Z'] {
                 let msg = msgs.next().unwrap();
                 assert_eq!(c, msg.code());
@@ -2181,7 +2107,7 @@ pub(crate) mod test {
         }
 
         let err = server
-            .execute_batch(&[
+            .execute(&[
                 "SET statement_timeout TO null".into(),
                 "SET statement_timeout TO '1s'".into(),
             ])
@@ -2445,11 +2371,11 @@ pub(crate) mod test {
     async fn test_sync_params() {
         let mut server = test_server().await;
 
-        let is_superuser_before = server
-            .fetch_all::<String>("SHOW is_superuser")
+        let is_superuser_before: String = server
+            .fetch_one("SHOW is_superuser")
             .await
-            .unwrap()[0]
-            .clone();
+            .unwrap()
+            .unwrap();
 
         let opposite = if is_superuser_before == "on" {
             "off"
@@ -2466,17 +2392,18 @@ pub(crate) mod test {
             .unwrap();
         assert_eq!(changed, 1);
 
-        let app_name = server
-            .fetch_all::<String>("SHOW application_name")
+        let app_name: String = server
+            .fetch_one("SHOW application_name")
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(app_name[0], "test_sync_params");
+        assert_eq!(app_name, "test_sync_params");
 
-        let is_superuser_after = server
-            .fetch_all::<String>("SHOW is_superuser")
+        let is_superuser_after: String = server
+            .fetch_one("SHOW is_superuser")
             .await
-            .unwrap()[0]
-            .clone();
+            .unwrap()
+            .unwrap();
         assert_eq!(
             is_superuser_before, is_superuser_after,
             "is_superuser must not be changed by link_client"
@@ -2821,8 +2748,8 @@ pub(crate) mod test {
                 .await
                 .unwrap();
 
-            let in_sync = server.fetch_all::<i64>("SELECT 1::bigint").await.unwrap();
-            assert_eq!(in_sync[0], 1);
+            let in_sync: i64 = server.fetch_one("SELECT 1::bigint").await.unwrap().unwrap();
+            assert_eq!(in_sync, 1);
 
             server
                 .prepared_statements
@@ -2903,7 +2830,7 @@ pub(crate) mod test {
         server: &mut Server,
         name: &str,
         param: &[u8],
-    ) -> Vec<i64> {
+    ) -> Option<i64> {
         use crate::net::bind::Parameter;
 
         let request = ServerRequest {
@@ -2912,10 +2839,10 @@ pub(crate) mod test {
                 Execute::new().into(),
                 Sync::new().into(),
             ],
-            expected: 1,
+            expected_rfq: 1,
         };
 
-        server.fetch_all::<i64>(request).await.unwrap()
+        server.fetch_one::<i64>(request).await.unwrap()
     }
 
     #[tokio::test]
@@ -2934,17 +2861,17 @@ pub(crate) mod test {
             ..statements.config()
         });
 
-        assert_eq!(execute_prepared(&mut server, &name, b"1").await, [1]);
+        assert_eq!(execute_prepared(&mut server, &name, b"1").await, Some(1));
         let prepared = prepared_in_postgres(&mut server).await;
         assert_eq!(prepared.len(), 1);
         assert_eq!(prepared[0].name, name);
 
-        assert_eq!(execute_prepared(&mut server, &name, b"1").await, [1]);
+        assert_eq!(execute_prepared(&mut server, &name, b"1").await, Some(1));
         assert_eq!(prepared_in_postgres(&mut server).await, prepared);
 
         prepare_expired(server.prepared_statements_mut(), &name);
 
-        assert_eq!(execute_prepared(&mut server, &name, b"1").await, [1]);
+        assert_eq!(execute_prepared(&mut server, &name, b"1").await, Some(1));
         let re_prepared = prepared_in_postgres(&mut server).await;
         assert_eq!(re_prepared.len(), 1);
         assert_eq!(re_prepared[0].name, name);

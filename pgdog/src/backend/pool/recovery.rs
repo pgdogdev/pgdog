@@ -137,7 +137,7 @@ impl Recovery {
                 server.stats().get_state(),
                 server.addr()
             );
-            server.execute_batch(cleanup.queries()).await?;
+            server.execute(cleanup.queries()).await?;
 
             if cleanup.is_deallocate() {
                 server.prepared_statements_mut().clear();
@@ -255,8 +255,8 @@ mod test {
             assert_eq!(state.re_synced, 1);
             assert_eq!(state.force_close, 0);
             assert_eq!(state.errors, 0);
-            let rows: Vec<i32> = guard.fetch_all("SELECT 1").await?;
-            assert_eq!(rows, vec![1]);
+            let row: i32 = guard.fetch_one("SELECT 1").await?.unwrap();
+            assert_eq!(row, 1);
         }
 
         Ok(())
@@ -310,10 +310,11 @@ mod test {
                 id,
                 "backend should be reused when read_responses={read_responses}"
             );
-            let values: Vec<i32> = guard
-                .fetch_all("SELECT value FROM recovery_execute_flush")
-                .await?;
-            assert_eq!(values, vec![10]);
+            let value: i32 = guard
+                .fetch_one("SELECT value FROM recovery_execute_flush")
+                .await?
+                .unwrap();
+            assert_eq!(value, 10);
         }
 
         Ok(())
@@ -351,8 +352,8 @@ mod test {
             assert!(guard.in_sync());
             assert!(!guard.in_transaction());
             assert_eq!(pool.state().errors, 0);
-            let rows: Vec<i32> = guard.fetch_all("SELECT 1").await?;
-            assert_eq!(rows, vec![1]);
+            let row: i32 = guard.fetch_one("SELECT 1").await?.unwrap();
+            assert_eq!(row, 1);
         }
 
         Ok(())
@@ -388,8 +389,8 @@ mod test {
             assert!(guard.in_sync());
             assert!(!guard.has_more_messages());
             assert_eq!(pool.state().errors, 0);
-            let rows: Vec<i32> = guard.fetch_all("SELECT 1").await?;
-            assert_eq!(rows, vec![1]);
+            let row: i32 = guard.fetch_one("SELECT 1").await?.unwrap();
+            assert_eq!(row, 1);
         }
 
         Ok(())
@@ -416,8 +417,8 @@ mod test {
         assert_eq!(state.re_synced, 0);
         assert_eq!(state.force_close, 0);
         assert_eq!(state.errors, 0);
-        let rows: Vec<i32> = guard.fetch_all("SELECT 1").await?;
-        assert_eq!(rows, vec![1]);
+        let row: i32 = guard.fetch_one("SELECT 1").await?.unwrap();
+        assert_eq!(row, 1);
 
         Ok(())
     }

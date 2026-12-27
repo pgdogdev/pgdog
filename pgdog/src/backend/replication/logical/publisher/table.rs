@@ -837,9 +837,9 @@ mod test {
     #[tokio::test]
     async fn test_all_identity_columns_prepared_statements() {
         let mut server = test_server().await;
-        server.execute_checked("BEGIN").await.expect("begin");
+        server.execute("BEGIN").await.expect("begin");
         server
-            .execute_checked("CREATE TABLE public.key_only_test (a INT, b INT, PRIMARY KEY (a, b))")
+            .execute("CREATE TABLE public.key_only_test (a INT, b INT, PRIMARY KEY (a, b))")
             .await
             .expect("create table");
         let table = load_table(&mut server, "key_only_test").await;
@@ -851,7 +851,7 @@ mod test {
             ("key_only_update", table.update()),
         ] {
             server
-                .execute_checked(format!("PREPARE {name} AS {sql}"))
+                .execute(format!("PREPARE {name} AS {sql}"))
                 .await
                 .expect("prepare key-only statement");
         }
@@ -862,17 +862,14 @@ mod test {
             "EXECUTE key_only_update(1, 2)",
             "EXECUTE key_only_update(9, 9)",
         ] {
-            server
-                .execute_checked(sql)
-                .await
-                .expect("execute statement");
+            server.execute(sql).await.expect("execute statement");
         }
         let rows = server
             .fetch_all::<i64>("SELECT b::bigint FROM public.key_only_test ORDER BY a, b")
             .await
             .expect("fetch rows");
         assert_eq!(rows, vec![2, 3]);
-        server.execute_checked("ROLLBACK").await.expect("rollback");
+        server.execute("ROLLBACK").await.expect("rollback");
     }
 
     #[tokio::test]

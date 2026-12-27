@@ -54,10 +54,9 @@ impl Schema {
         }
 
         let search_path = server
-            .fetch_all::<String>("SHOW search_path")
+            .fetch_one::<String>("SHOW search_path")
             .await?
-            .pop()
-            .unwrap_or(String::from("$user, public"))
+            .unwrap_or_else(|| String::from("$user, public"))
             .split(",")
             .map(|p| p.trim().replace("\"", ""))
             .collect();
@@ -118,7 +117,7 @@ impl Schema {
 
     /// Install PgDog functions and schema.
     pub(crate) async fn setup(server: &mut Server) -> Result<(), Error> {
-        server.execute_checked(SETUP).await?;
+        server.execute(SETUP).await?;
         Ok(())
     }
 
@@ -174,7 +173,7 @@ impl Schema {
                     column.table_schema, column.table_name, column.column_name,
                 );
 
-                server.execute_checked(&query).await?;
+                server.execute(&query).await?;
             }
         }
 
@@ -311,14 +310,15 @@ mod test {
             seq.name
         );
 
-        let server_ok = conn.fetch_all::<i32>("SELECT 1 AS one").await.unwrap();
-        assert_eq!(server_ok.first().unwrap().clone(), 1);
+        let server_ok: i32 = conn.fetch_one("SELECT 1 AS one").await.unwrap().unwrap();
+        assert_eq!(server_ok, 1);
 
-        let debug = conn
-            .fetch_all::<String>("SELECT pgdog.debug()")
+        let debug: String = conn
+            .fetch_one("SELECT pgdog.debug()")
             .await
+            .unwrap()
             .unwrap();
-        assert!(debug.first().unwrap().contains("PgDog Debug"));
+        assert!(debug.contains("PgDog Debug"));
     }
 
     #[tokio::test]
@@ -329,7 +329,7 @@ mod test {
 
         // Use a dedicated schema to avoid conflicts with test_schema
         // which drops the pgdog schema.
-        conn.execute_checked("CREATE SCHEMA IF NOT EXISTS pgdog_test")
+        conn.execute("CREATE SCHEMA IF NOT EXISTS pgdog_test")
             .await
             .unwrap();
 
@@ -337,43 +337,41 @@ mod test {
         Schema::setup(&mut conn).await.unwrap();
 
         // Ensure shard config exists.
-        let count = conn
-            .fetch_all::<i64>("SELECT COUNT(*) FROM pgdog.config")
+        let count: i64 = conn
+            .fetch_one("SELECT COUNT(*) FROM pgdog.config")
             .await
+            .unwrap()
             .unwrap();
-        if count.first().copied() == Some(0) {
-            conn.execute_checked("INSERT INTO pgdog.config (shard, shards) VALUES (0, 1)")
+        if count == 0 {
+            conn.execute("INSERT INTO pgdog.config (shard, shards) VALUES (0, 1)")
                 .await
                 .unwrap();
         }
 
         // Clean up from previous runs and create a test table with BIGSERIAL primary key.
-        conn.execute_checked("DROP TABLE IF EXISTS pgdog_test.ids")
+        conn.execute("DROP TABLE IF EXISTS pgdog_test.ids")
             .await
             .unwrap();
-        conn.execute_checked("CREATE TABLE pgdog_test.ids (id BIGSERIAL PRIMARY KEY, value TEXT)")
+        conn.execute("CREATE TABLE pgdog_test.ids (id BIGSERIAL PRIMARY KEY, value TEXT)")
             .await
             .unwrap();
 
         // Install the sharded sequence via install_next_id_seq.
-        let result = conn
-            .fetch_all::<String>("SELECT pgdog.install_next_id_seq('pgdog_test', 'ids', 'id')")
+        let result: String = conn
+            .fetch_one("SELECT pgdog.install_next_id_seq('pgdog_test', 'ids', 'id')")
             .await
+            .unwrap()
             .unwrap();
-        assert!(
-            result.first().unwrap().contains("installed"),
-            "{}",
-            result.first().unwrap()
-        );
+        assert!(result.contains("installed"), "{result}");
 
         // Insert rows and collect generated IDs.
-        conn.execute_checked("INSERT INTO pgdog_test.ids (value) VALUES ('a')")
+        conn.execute("INSERT INTO pgdog_test.ids (value) VALUES ('a')")
             .await
             .unwrap();
-        conn.execute_checked("INSERT INTO pgdog_test.ids (value) VALUES ('b')")
+        conn.execute("INSERT INTO pgdog_test.ids (value) VALUES ('b')")
             .await
             .unwrap();
-        conn.execute_checked("INSERT INTO pgdog_test.ids (value) VALUES ('c')")
+        conn.execute("INSERT INTO pgdog_test.ids (value) VALUES ('c')")
             .await
             .unwrap();
 
@@ -391,7 +389,7 @@ mod test {
         assert_eq!(unique.len(), 3, "IDs are not unique: {:?}", ids);
 
         // Clean up.
-        conn.execute_checked("DROP SCHEMA pgdog_test CASCADE")
+        conn.execute("DROP SCHEMA pgdog_test CASCADE")
             .await
             .unwrap();
     }
@@ -579,18 +577,18 @@ mod test {
         use pgdog_config::OmnishardedTable;
 
         let mut server = test_server().await;
-        server.execute_checked("BEGIN").await.unwrap();
+        server.execute("BEGIN").await.unwrap();
         // Drop and recreate the schema so the test is repeatable.
         server
-            .execute_checked("DROP SCHEMA IF EXISTS pgdog_schema_test CASCADE")
+            .execute("DROP SCHEMA IF EXISTS pgdog_schema_test CASCADE")
             .await
             .unwrap();
         server
-            .execute_checked("DROP SCHEMA IF EXISTS pgdog_shadow CASCADE")
+            .execute("DROP SCHEMA IF EXISTS pgdog_shadow CASCADE")
             .await
             .unwrap();
         server
-            .execute_checked(include_str!("test_schema.sql"))
+            .execute(include_str!("test_schema.sql"))
             .await
             .unwrap();
         let sharded_tables = ShardedTables::new(
@@ -628,8 +626,8 @@ mod test {
         // raise error 42P16).
         let parents = ["partitioned_identity", "partitioned_identity_compound"];
         for parent in parents {
-            let identity: Vec<String> = server
-                .fetch_all::<String>(&format!(
+            let identity: Option<String> = server
+                .fetch_one(format!(
                     "SELECT is_identity FROM information_schema.columns \
                      WHERE table_schema = 'pgdog_schema_test' \
                      AND table_name = '{parent}' AND column_name = 'id'"
@@ -637,13 +635,13 @@ mod test {
                 .await
                 .unwrap();
             assert_eq!(
-                identity.first().map(String::as_str),
+                identity.as_deref(),
                 Some("NO"),
                 "{parent}.id should no longer be identity after install_server",
             );
 
-            let default: Vec<String> = server
-                .fetch_all::<String>(&format!(
+            let default: Option<String> = server
+                .fetch_one(format!(
                     "SELECT column_default FROM information_schema.columns \
                      WHERE table_schema = 'pgdog_schema_test' \
                      AND table_name = '{parent}' AND column_name = 'id'"
@@ -651,9 +649,10 @@ mod test {
                 .await
                 .unwrap();
             assert!(
-                default.first().is_some_and(|d| d.contains("next_id_seq")),
-                "{parent}.id should have a next_id_seq default, got {:?}",
-                default.first(),
+                default
+                    .as_deref()
+                    .is_some_and(|d| d.contains("next_id_seq")),
+                "{parent}.id should have a next_id_seq default, got {default:?}",
             );
         }
 
@@ -679,8 +678,8 @@ mod test {
             "expected a sharded sequence default for id, got {defaults:?}",
         );
 
-        let identity = server
-            .fetch_all::<String>(
+        let identity: Option<String> = server
+            .fetch_one(
                 "SELECT is_identity FROM information_schema.columns
                  WHERE table_schema = 'pgdog_schema_test' AND table_name = 'always_identity_pk'
                  AND column_name = 'id'",
@@ -688,43 +687,41 @@ mod test {
             .await
             .unwrap();
         assert_eq!(
-            identity,
-            ["YES"],
+            identity.as_deref(),
+            Some("YES"),
             "setup should preserve the sharding key's identity"
         );
 
         server
-            .execute_checked(
+            .execute(
                 "DELETE FROM pgdog.config; INSERT INTO pgdog.config (shard, shards) VALUES (0, 1)",
             )
             .await
             .unwrap();
-        let ids = server
-            .fetch_all::<i64>(
+        let ids: Option<i64> = server
+            .fetch_one(
                 "INSERT INTO pgdog_schema_test.compound_identity_pk (tenant_id)
                  VALUES (1) RETURNING id",
             )
             .await
             .expect("generate an id for a schema-synced table");
-        assert_eq!(ids, [1]);
-        let omni_ids = server
-            .fetch_all::<i64>(
-                "INSERT INTO pgdog_schema_test.omni_pk DEFAULT VALUES RETURNING tenant_id",
-            )
+        assert_eq!(ids, Some(1));
+        let omni_ids: Option<i64> = server
+            .fetch_one("INSERT INTO pgdog_schema_test.omni_pk DEFAULT VALUES RETURNING tenant_id")
             .await
             .unwrap();
         assert_eq!(
             omni_ids,
-            [1],
+            Some(1),
             "the sharding rule should not apply to the omnisharded table"
         );
-        server.execute_checked("ROLLBACK").await.unwrap();
+        server.execute("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]
     async fn test_loading_aggregate_functions() {
         let mut server = test_server().await;
-        server.execute_checked("BEGIN").await.unwrap();
+        server.execute("BEGIN").await.unwrap();
 
         let schema = Schema::load(&mut server).await.unwrap();
         assert!(
@@ -734,7 +731,7 @@ mod test {
         );
 
         server
-            .execute_checked("CREATE AGGREGATE pgdog_sum (int4) (sfunc = int4_sum, stype = bigint)")
+            .execute("CREATE AGGREGATE pgdog_sum (int4) (sfunc = int4_sum, stype = bigint)")
             .await
             .unwrap();
         let schema = Schema::load(&mut server).await.unwrap();

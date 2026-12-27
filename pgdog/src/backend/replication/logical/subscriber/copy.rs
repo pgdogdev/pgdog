@@ -462,7 +462,7 @@ mod test {
         let query: Query = query.into();
         for shard in 0..cluster.shards().len() {
             let mut server = cluster.primary(shard, &LbRequest::default()).await?;
-            server.execute_checked(query.clone()).await?;
+            server.execute(query.clone()).await?;
         }
 
         Ok(())
@@ -474,9 +474,10 @@ mod test {
         for shard in 0..cluster.shards().len() {
             let mut server = cluster.primary(shard, &LbRequest::default()).await.unwrap();
             rows += server
-                .fetch_all::<i64>(format!("SELECT COUNT(*)::BIGINT FROM {schema}.{name}").as_str())
+                .fetch_one::<i64>(format!("SELECT COUNT(*)::BIGINT FROM {schema}.{name}").as_str())
                 .await
-                .unwrap()[0];
+                .unwrap()
+                .unwrap();
         }
         rows
     }
@@ -546,9 +547,9 @@ mod test {
 
         let mut blocker = cluster.primary(1, &LbRequest::default()).await.unwrap();
         let name = quote_literal(&marker.prepared_name(1));
-        blocker.execute_checked("BEGIN").await.unwrap();
+        blocker.execute("BEGIN").await.unwrap();
         blocker
-            .execute_checked(format!("PREPARE TRANSACTION {name}").as_str())
+            .execute(format!("PREPARE TRANSACTION {name}").as_str())
             .await
             .unwrap();
 
@@ -562,7 +563,7 @@ mod test {
                 .primary(shard, &LbRequest::default())
                 .await
                 .unwrap()
-                .fetch_all::<i64>(
+                .fetch_one::<i64>(
                     format!(
                         "SELECT COUNT(*)::BIGINT FROM pg_prepared_xacts WHERE gid = {}",
                         quote_literal(&marker.prepared_name(shard))
@@ -573,7 +574,7 @@ mod test {
                 .unwrap();
             assert_eq!(
                 prepared,
-                [0],
+                Some(0),
                 "no prepared transaction left on shard {shard}"
             );
         }

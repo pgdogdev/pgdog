@@ -144,8 +144,8 @@ mod test {
     async fn test_load_partitioned_primary_keys() -> Result<(), Error> {
         let pool = pool();
         let mut conn = pool.get(&Request::default()).await?;
-        conn.execute_checked("BEGIN").await?;
-        conn.execute_checked(
+        conn.execute("BEGIN").await?;
+        conn.execute(
             "CREATE SCHEMA pk_partition_test;
              CREATE TABLE pk_partition_test.parted (
                  tenant_id BIGINT,
@@ -178,7 +178,7 @@ mod test {
             );
         }
 
-        conn.execute_checked("ROLLBACK").await?;
+        conn.execute("ROLLBACK").await?;
         Ok(())
     }
 

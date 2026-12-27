@@ -34,7 +34,7 @@ impl CopyMarkers {
     pub(crate) async fn new(dest: &Cluster, run: ReshardingId) -> Result<Self, Error> {
         let shards = join_all(dest.shards().iter().map(|shard| async move {
             let mut server = connect_primary(shard).await?;
-            server.execute_checked(CREATE_COPY_TABLE).await?;
+            server.execute(CREATE_COPY_TABLE).await?;
             Ok::<_, Error>(server)
         }))
         .await
@@ -52,7 +52,7 @@ impl CopyMarkers {
             "reading max_prepared_transactions",
             self.shards.iter_mut().map(|server| async move {
                 server
-                    .fetch_all::<i64>(MaxPreparedTransactions::request(()))
+                    .fetch_one::<i64>(MaxPreparedTransactions::request(()))
                     .await
                     .map_err(Error::from)
             }),
@@ -60,7 +60,7 @@ impl CopyMarkers {
         .await?;
 
         for (shard, max) in maxima.into_iter().enumerate() {
-            let max = max.first().copied().unwrap_or_default();
+            let max = max.unwrap_or_default();
             if usize::try_from(max).unwrap_or_default() < required {
                 return Err(Error::TooFewPreparedTransactions {
                     shard,
@@ -157,7 +157,7 @@ impl CopyMarkers {
             "deleting copy markers",
             self.shards.iter_mut().map(|server| async move {
                 server
-                    .execute_checked(DeleteMarkers::request(run))
+                    .execute(DeleteMarkers::request(run))
                     .await
                     .map_err(Error::from)
             }),
@@ -282,10 +282,10 @@ mod test {
     async fn prepare(dest: &Cluster, marker: &CopyMarker) {
         for number in 0..dest.shards().len() {
             let mut server = shard(dest, number).await;
-            server.execute_checked("BEGIN").await.unwrap();
-            server.execute_checked(marker.insert()).await.unwrap();
+            server.execute("BEGIN").await.unwrap();
+            server.execute(marker.insert()).await.unwrap();
             server
-                .execute_checked(format!(
+                .execute(format!(
                     "PREPARE TRANSACTION {}",
                     quote_literal(&marker.prepared_name(number))
                 ))
@@ -342,7 +342,7 @@ mod test {
         prepare(&dest, &marker).await;
         shard(&dest, 0)
             .await
-            .execute_checked(format!(
+            .execute(format!(
                 "COMMIT PREPARED {}",
                 quote_literal(&marker.prepared_name(0))
             ))
@@ -390,7 +390,7 @@ mod test {
         prepare(&dest, &rolled_back).await;
         shard(&dest, 0)
             .await
-            .execute_checked(format!(
+            .execute(format!(
                 "COMMIT PREPARED {}",
                 quote_literal(&committed.prepared_name(0))
             ))
@@ -455,7 +455,7 @@ mod test {
 
         shard(&dest, 0)
             .await
-            .execute_checked(marker.insert())
+            .execute(marker.insert())
             .await
             .unwrap();
 
