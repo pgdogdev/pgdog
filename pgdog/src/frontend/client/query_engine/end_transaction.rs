@@ -40,11 +40,15 @@ impl QueryEngine {
         } else if !connected && !context.in_transaction() {
             command = command.with_notice(ErrorResponse::no_transaction().into());
         }
-        for status in context
-            .params
-            .transaction_end_status(rollback)
-            .chain(end.parameter_statuses)
-        {
+        let mut statuses = end.parameter_statuses;
+        if connected && !two_pc {
+            // FakeResponse reverses the order of parameters to match what Postgres is doing,
+            // but this is coming from Postgres already in expected order.
+            statuses.reverse();
+        } else {
+            statuses.extend(context.params.transaction_end_status(rollback));
+        }
+        for status in statuses {
             command = command.with_parameter_status(status, None);
         }
 
