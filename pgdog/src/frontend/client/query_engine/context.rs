@@ -31,14 +31,10 @@ pub(crate) struct QueryEngineContext<'a> {
     pub(super) transaction: Option<Transaction>,
     /// Timeouts
     pub(super) timeouts: Timeouts,
-    /// Cross shard  queries are disabled.
-    pub(super) cross_shard_disabled: Option<bool>,
     /// Client memory usage.
     pub(super) memory_stats: MemoryStats,
     /// Is the client an admin.
     pub(super) admin: bool,
-    /// Executing rollback statement.
-    pub(super) rollback: bool,
     /// Sticky config:
     pub(super) sticky: Sticky,
     /// Log queries to stdout.
@@ -66,11 +62,9 @@ impl<'a> QueryEngineContext<'a> {
                 stream: &mut client.stream,
                 transaction: client.transaction,
                 timeouts: client.timeouts,
-                cross_shard_disabled: None,
                 memory_stats,
                 admin: client.admin,
                 pipeline: Pipeline::None,
-                rollback: false,
                 sticky: client.sticky,
                 query_log_stdout: client.query_log_stdout,
                 query_size_limit: client.query_size_limit,
@@ -100,11 +94,9 @@ impl<'a> QueryEngineContext<'a> {
             stream: &mut mirror.stream,
             transaction: mirror.transaction,
             timeouts: mirror.timeouts,
-            cross_shard_disabled: None,
             memory_stats: MemoryStats::default(),
             admin: false,
             pipeline: Pipeline::None,
-            rollback: false,
             sticky: Sticky::new(),
             query_log_stdout: false,
             query_size_limit: None,

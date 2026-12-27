@@ -290,17 +290,6 @@ impl Binding {
         }
     }
 
-    /// Handle transaction end.
-    pub(crate) fn transaction_complete(&mut self, rollback: bool) {
-        match self {
-            Binding::Direct(server, ..) => server.transaction_complete(rollback),
-            Binding::MultiShard(servers) => servers
-                .iter_mut()
-                .for_each(|server| server.transaction_complete(rollback)),
-            _ => (),
-        }
-    }
-
     pub(crate) fn changed_params(&mut self) -> Parameters {
         match self {
             Binding::Direct(server, ..) => server.changed_params().clone(),

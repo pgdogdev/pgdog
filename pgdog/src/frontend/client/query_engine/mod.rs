@@ -248,33 +248,14 @@ impl QueryEngine {
                 )
                 .await?
             }
-            Command::CommitTransaction { .. } => {
-                if self.backend.connected() {
-                    // Transaction control statements should be excluded from cross-shard checks.
-                    context.cross_shard_disabled = Some(false);
-                    self.end_connected(context, client_request, false).await?;
-                } else {
-                    self.end_not_connected(context, client_request, false)
-                        .await?
-                }
-
-                if client_request.is_executable() && context.params.commit() {
-                    self.comms.update_params(context.params);
-                }
-            }
-            Command::RollbackTransaction { .. } => {
-                if self.backend.connected() {
-                    // Transaction control statements should be excluded from cross-shard checks.
-                    context.cross_shard_disabled = Some(false);
-                    self.end_connected(context, client_request, true).await?;
-                } else {
-                    self.end_not_connected(context, client_request, true)
-                        .await?
-                }
-
-                if client_request.is_executable() {
-                    context.params.rollback();
-                }
+            Command::CommitTransaction { .. } | Command::RollbackTransaction { .. } => {
+                let rollback = matches!(command, Command::RollbackTransaction { .. });
+                self.with_query_timeout(context, async |engine, context| {
+                    engine
+                        .end_transaction(context, client_request, rollback)
+                        .await
+                })
+                .await?
             }
             Command::Query(_) if client_request.is_healthcheck() => {
                 self.healthcheck(context, client_request).await?

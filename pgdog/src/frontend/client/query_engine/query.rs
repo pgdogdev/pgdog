@@ -83,15 +83,27 @@ impl QueryEngine {
             }
         }
 
-        let cancellation_token = self.backend.cancellation_token();
+        self.with_query_timeout(context, async |engine, context| {
+            engine
+                .client_server_exchange(context, client_request, query_planner)
+                .await
+        })
+        .await
+    }
 
+    pub(super) async fn with_query_timeout(
+        &mut self,
+        context: &mut QueryEngineContext<'_>,
+        run: impl AsyncFnOnce(&mut Self, &mut QueryEngineContext<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let cancellation_token = self.backend.cancellation_token();
         let query_timeout = context.timeouts.query_timeout(&State::Active);
 
         let result = tokio::select! {
             result = safe_timeout_from(
                 context.query_start,
                 query_timeout,
-                Box::pin(self.client_server_exchange(context, client_request, query_planner)),
+                Box::pin(run(self, context)),
             ) => {
                 result
             }
@@ -110,16 +122,14 @@ impl QueryEngine {
         };
 
         match result {
-            Ok(response) => response?,
+            Ok(response) => response,
             Err(err) => {
                 // Close the conn, it could be stuck executing a query
                 // or dead.
                 self.backend.force_close();
-                return Err(err.into());
+                Err(err.into())
             }
         }
-
-        Ok(())
     }
 
     async fn client_server_exchange(
@@ -369,8 +379,10 @@ impl QueryEngine {
             }
 
             TransactionState::Idle => {
-                context.transaction = None;
-                self.backend.end_transaction();
+                if context.in_transaction() {
+                    self.backend.transaction_complete(context.in_error());
+                    context.transaction = None;
+                }
             }
 
             TransactionState::InTransaction => {
@@ -412,6 +424,8 @@ impl QueryEngine {
             // In auto mode, 2pc transaction was started automatically
             // without the client's knowledge. We need to return a regular RFQ
             // message and close the transaction.
+            self.backend
+                .transaction_complete(state == TransactionState::Error);
             *message = ReadyForQuery::in_transaction(false).message();
             context.transaction = None;
         }
@@ -543,17 +557,10 @@ impl QueryEngine {
             return Ok(true);
         }
 
-        // Check for cross-shard queries.
-        if context.cross_shard_disabled.is_none() {
-            context.cross_shard_disabled = Some(
-                self.backend
-                    .cluster()
-                    .map(|c| c.cross_shard_disabled())
-                    .unwrap_or_default(),
-            );
-        }
-
-        let cross_shard_disabled = context.cross_shard_disabled.unwrap_or_default();
+        let cross_shard_disabled = self
+            .backend
+            .cluster()
+            .is_ok_and(|c| c.cross_shard_disabled());
 
         debug!("cross-shard queries disabled: {}", cross_shard_disabled);
 
@@ -635,7 +642,6 @@ impl QueryEngine {
         client_request: &ClientRequest,
     ) -> Result<bool, Error> {
         if context.in_error()
-            && !context.rollback
             && client_request.is_executable()
             && !client_request.route().rollback_savepoint()
             && client_request

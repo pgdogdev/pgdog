@@ -2,7 +2,6 @@ use super::prelude::*;
 use crate::{expect_message, net::ReadyForQuery};
 
 #[tokio::test]
-#[ignore] // You must be crazy to do this and you deserve what happens to you.
 async fn shard_directive_does_not_limit_rollback_participants() {
     let mut client = TestClient::new_sharded(Parameters::default()).await;
     for sql in [
