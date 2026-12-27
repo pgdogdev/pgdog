@@ -137,6 +137,7 @@ impl Client {
     /// - `config`: Currently loaded `pgdog.toml` and `users.toml`.
     /// - `protocol_version`: The version of the PostgreSQL protocol used by the client. This is typically 3.0, but can be 3.2
     ///   for more modern clients.
+    /// - `login_timer`: Tracks this connection's login from accept.
     ///
     pub(crate) async fn spawn(
         stream: Stream,
@@ -144,7 +145,7 @@ impl Client {
         addr: SocketAddr,
         config: Arc<ConfigAndUsers>,
         protocol_version: ProtocolVersion,
-        mut login_timer: LoginTimer,
+        login_timer: LoginTimer,
     ) -> Result<(), Error> {
         let login_timeout = Duration::from_millis(config.config.general.client_login_timeout);
 

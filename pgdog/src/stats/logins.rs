@@ -49,6 +49,22 @@ impl LoginStats {
         }
     }
 
+    /// Isolated stats, so tests don't observe each other's logins.
+    #[cfg(test)]
+    pub(crate) fn new_test() -> &'static Self {
+        Box::leak(Box::new(Self::new()))
+    }
+
+    /// Current `(in_flight, completed, abandoned)` values.
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (i64, u64, u64) {
+        (
+            self.in_flight.load(Ordering::Relaxed),
+            self.completed.load(Ordering::Relaxed),
+            self.abandoned.load(Ordering::Relaxed),
+        )
+    }
+
     fn record_duration(&self, micros: u64) {
         self.duration_sum_micros
             .fetch_add(micros, Ordering::Relaxed);
@@ -75,8 +91,10 @@ pub(crate) fn logins() -> &'static LoginStats {
 /// [`LoginTimer::success`] when the client reaches ReadyForQuery, and
 /// [`LoginTimer::disarm`] when PgDog itself ends the login with an explicit
 /// response (auth failure, shutdown, pool down) or the connection turns out
-/// not to be a login (cancel request). Dropping the timer engaged but
-/// unfinished counts the login as abandoned.
+/// not to be a login (cancel request). Both consume the timer, so the
+/// connection stops counting as in flight when its login ends, not when the
+/// client disconnects. Dropping the timer engaged but unfinished counts the
+/// login as abandoned.
 pub(crate) struct LoginTimer {
     stats: &'static LoginStats,
     start: Instant,
@@ -89,7 +107,7 @@ impl LoginTimer {
         Self::with_stats(logins())
     }
 
-    fn with_stats(stats: &'static LoginStats) -> Self {
+    pub(crate) fn with_stats(stats: &'static LoginStats) -> Self {
         stats.in_flight.fetch_add(1, Ordering::Relaxed);
         Self {
             stats,
@@ -106,15 +124,12 @@ impl LoginTimer {
 
     /// Login ended with an explicit response (or wasn't a login at all);
     /// don't count it as abandoned.
-    pub(crate) fn disarm(&mut self) {
+    pub(crate) fn disarm(mut self) {
         self.finished = true;
     }
 
     /// The client reached ReadyForQuery.
-    pub(crate) fn success(&mut self) {
-        if self.finished {
-            return;
-        }
+    pub(crate) fn success(mut self) {
         self.finished = true;
         self.stats.completed.fetch_add(1, Ordering::Relaxed);
         self.stats
@@ -259,18 +274,13 @@ impl OpenMetric for LoginDuration {
 mod test {
     use super::*;
 
-    fn test_stats() -> &'static LoginStats {
-        Box::leak(Box::new(LoginStats::new()))
-    }
-
     #[test]
     fn success_records_completion_and_duration() {
-        let stats = test_stats();
+        let stats = LoginStats::new_test();
         let mut timer = LoginTimer::with_stats(stats);
         assert_eq!(stats.in_flight.load(Ordering::Relaxed), 1);
         timer.engage();
         timer.success();
-        drop(timer);
 
         assert_eq!(stats.in_flight.load(Ordering::Relaxed), 0);
         assert_eq!(stats.completed.load(Ordering::Relaxed), 1);
@@ -286,7 +296,7 @@ mod test {
 
     #[test]
     fn engaged_drop_counts_abandoned() {
-        let stats = test_stats();
+        let stats = LoginStats::new_test();
         let mut timer = LoginTimer::with_stats(stats);
         timer.engage();
         drop(timer);
@@ -298,7 +308,7 @@ mod test {
 
     #[test]
     fn health_check_drop_is_not_abandoned() {
-        let stats = test_stats();
+        let stats = LoginStats::new_test();
         let timer = LoginTimer::with_stats(stats);
         drop(timer);
 
@@ -308,11 +318,10 @@ mod test {
 
     #[test]
     fn disarmed_drop_is_not_abandoned() {
-        let stats = test_stats();
+        let stats = LoginStats::new_test();
         let mut timer = LoginTimer::with_stats(stats);
         timer.engage();
         timer.disarm();
-        drop(timer);
 
         assert_eq!(stats.abandoned.load(Ordering::Relaxed), 0);
         assert_eq!(stats.completed.load(Ordering::Relaxed), 0);
@@ -320,7 +329,7 @@ mod test {
 
     #[test]
     fn histogram_renders_cumulative_buckets() {
-        let stats = test_stats();
+        let stats = LoginStats::new_test();
         stats.record_duration(1_500); // 1.5ms -> le=2
         stats.record_duration(1_500);
         stats.record_duration(600_000); // 600ms -> le=1000
@@ -337,26 +346,12 @@ mod test {
     }
 
     #[test]
-    fn success_after_disarm_records_nothing() {
-        let stats = test_stats();
-        let mut timer = LoginTimer::with_stats(stats);
-        timer.engage();
-        timer.disarm();
-        timer.success();
-        drop(timer);
-
-        assert_eq!(stats.completed.load(Ordering::Relaxed), 0);
-        assert_eq!(stats.abandoned.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
     fn global_stats_flow_end_to_end() {
         let completed_before = logins().completed.load(Ordering::Relaxed);
 
         let mut timer = LoginTimer::new();
         timer.engage();
         timer.success();
-        drop(timer);
 
         // Other tests share the global stats, so assert deltas only.
         assert!(logins().completed.load(Ordering::Relaxed) > completed_before);
@@ -365,7 +360,7 @@ mod test {
         assert_eq!(names, ["logins_in_flight", "logins", "logins_abandoned"]);
 
         let histogram = Logins::histogram();
-        assert_eq!(histogram.metric_type(), "histogram");
+        assert_eq!(histogram.metric_type(), MetricType::Histogram);
         // Histograms render through render_measurements; the trait method
         // returns nothing.
         assert!(histogram.measurements().is_empty());
@@ -374,7 +369,7 @@ mod test {
 
     #[test]
     fn scalar_metrics_have_expected_names_and_types() {
-        let stats = test_stats();
+        let stats = LoginStats::new_test();
         let metrics = Logins::load_from(stats);
         let names: Vec<_> = metrics.iter().map(|metric| metric.name()).collect();
         assert_eq!(names, ["logins_in_flight", "logins", "logins_abandoned"]);

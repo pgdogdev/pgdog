@@ -20,6 +20,7 @@ use crate::{
         DataRow, ErrorResponse, Message, Parameters, Protocol, ProtocolVersion, Query,
         RowDescription, Stream,
     },
+    stats::logins::LoginTimer,
 };
 
 /// Try to convert a Message to the specified type.
@@ -350,6 +351,11 @@ impl SpawnedClient {
     ///
     /// Config needs to be loaded.
     pub(crate) async fn new_with_login(params: Parameters) -> Self {
+        Self::new_with_login_timer(params, LoginTimer::new()).await
+    }
+
+    /// Same as [`Self::new_with_login`], tracking the login with the given timer.
+    pub(crate) async fn new_with_login_timer(params: Parameters, login_timer: LoginTimer) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
@@ -362,7 +368,7 @@ impl SpawnedClient {
                 addr,
                 config(),
                 ProtocolVersion::V3_0,
-                crate::stats::logins::LoginTimer::new(),
+                login_timer,
             )
             .await
             .unwrap();
