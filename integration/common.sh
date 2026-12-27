@@ -63,12 +63,12 @@ function run_pgdog() {
             --args "${binary}" \
                 --config ${config_path}/pgdog.toml \
                 --users ${config_path}/users.toml \
-            > ${COMMON_DIR}/log.txt 2>&1 &
+            > "${COMMON_DIR}/log.txt" 2>&1 &
     else
         "${binary}" \
             --config ${config_path}/pgdog.toml \
             --users ${config_path}/users.toml \
-            > ${COMMON_DIR}/log.txt &
+            > "${COMMON_DIR}/log.txt" 2>&1 &
     fi
     echo $! > "${pid_file}"
     printf '%s\n' "${config_path}" > "${config_file}"
@@ -112,9 +112,10 @@ function stop_pgdog() {
         # Keep the config file so we can restart with the same arguments later.
         :
     fi
-    if [ -f ${COMMON_DIR}/log.txt ]; then
-        cat ${COMMON_DIR}/log.txt
-        rm ${COMMON_DIR}/log.txt
+    if [ -f "${COMMON_DIR}/log.txt" ]; then
+        # Keep the full log for tests, but omit INFO entries from text and JSON output.
+        sed -E '/^[0-9]{4}-[^ ]+ +INFO( |$)/d; /^\{("timestamp":"[^"]+",)?"level":"INFO"/d' "${COMMON_DIR}/log.txt"
+        rm "${COMMON_DIR}/log.txt"
     fi
 }
 
