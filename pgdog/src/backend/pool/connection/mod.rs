@@ -135,7 +135,7 @@ impl Connection {
     ///
     /// TODO(lev): Refactor the binding into an enum for Session and Transaction mode,
     /// so this doesn't leak.
-    pub(crate) fn end_transaction(&mut self) {
+    pub(crate) fn transaction_ended(&mut self) {
         match self.binding {
             Binding::Transaction(_) => {
                 self.binding = Binding::NotConnected;
@@ -147,17 +147,18 @@ impl Connection {
         }
     }
 
-    pub(crate) async fn commit_transaction(
+    /// Finish the transaction on all shards. This will either COMMIT
+    /// or ROLLBACK, depending on input, and will collect the last visibile LSN
+    /// for the connection. The latter can be used as a watermark for detecting replica lag.
+    pub(crate) async fn end_transaction(
         &mut self,
         record_lsn: bool,
         rollback: bool,
     ) -> Result<TransactionEndResult, Error> {
         Ok(match self.binding {
-            Binding::Direct(ref mut direct) => {
-                direct.commit_transaction(record_lsn, rollback).await?
-            }
+            Binding::Direct(ref mut direct) => direct.end_transaction(record_lsn, rollback).await?,
             Binding::MultiShard(ref mut multi) => {
-                multi.commit_transaction(rollback).await?;
+                multi.end_transaction(rollback).await?;
                 // TODO: Shards will have different LSNs, and they don't
                 // have any meanining between each other. We need a global
                 // LSN for all shards to enforce read-after-write guarantees

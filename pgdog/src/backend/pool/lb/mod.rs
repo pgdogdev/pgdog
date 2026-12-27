@@ -502,6 +502,10 @@ impl LoadBalancer {
         Ok(())
     }
 
+    /// Remove targets that can't serve the transaction marker.
+    ///
+    /// Returns true if no replicas are available and the caller should
+    /// enable primary reads.
     fn select_by_transaction_marker(
         &self,
         request: &LbRequest<'_>,
@@ -513,7 +517,11 @@ impl LoadBalancer {
             state.candidates.retain(|target| {
                 target.role() == Role::Primary || target.reached_lsn(write_lsn.lsn)
             });
-            return true;
+
+            return !state
+                .candidates
+                .iter()
+                .any(|candidate| candidate.role() == Role::Replica);
         }
 
         false

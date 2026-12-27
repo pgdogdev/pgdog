@@ -82,6 +82,6 @@ pub(super) fn parse(comment: &str, schema: &ShardingSchema) -> Result<RoutingCom
         label,
         sharding_key: sharding_key.map(str::to_owned),
         lsn: lsn.and_then(|value| value.parse().ok()),
-        txn_id: txn_id.map(str::to_owned),
+        txn_id: txn_id.map(Into::into),
     })
 }

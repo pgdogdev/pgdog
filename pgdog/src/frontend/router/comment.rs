@@ -1,4 +1,5 @@
 use pgdog_stats::Lsn;
+use pgdog_util::SharedStr;
 
 use crate::config::Role;
 use crate::frontend::router::sharding::ShardOrLookup;
@@ -12,7 +13,7 @@ pub(in crate::frontend) struct RoutingComment {
     pub(super) sharding_key: Option<String>,
     pub(super) lsn: Option<Lsn>,
     pub(super) label: Option<String>,
-    pub(super) txn_id: Option<String>,
+    pub(super) txn_id: Option<SharedStr>,
 }
 
 impl RoutingComment {

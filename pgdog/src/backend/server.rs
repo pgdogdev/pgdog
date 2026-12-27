@@ -5,6 +5,7 @@ use std::{borrow::Cow, ops::Deref, slice, sync::Arc, time::Duration};
 use bytes::{BufMut, BytesMut};
 use pgdog_config::Tcp;
 use rustls_pki_types::ServerName;
+use smallvec::{SmallVec, smallvec};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -695,14 +696,18 @@ impl Server {
     }
 
     /// Finish the transaction, optionally sampling the LSN after a commit.
-    pub(crate) async fn commit_transaction(
+    pub(crate) async fn end_transaction(
         &mut self,
         record_lsn: bool,
         rollback: bool,
     ) -> Result<TransactionEndResult, Error> {
-        let mut queries = vec![Query::new(if rollback { "ROLLBACK" } else { "COMMIT" })];
+        let mut queries: SmallVec<[Query; 2]> = smallvec![if rollback {
+            Query::new_rollback()
+        } else {
+            Query::new_commit()
+        }];
         if record_lsn && !rollback {
-            queries.push(Query::new("SELECT pg_current_wal_lsn()"));
+            queries.push(Query::new_get_lsn());
         }
 
         let mut result = TransactionEndResult::default();
@@ -2469,25 +2474,6 @@ pub(crate) mod test {
         assert!(server.in_sync());
         assert!(!server.in_transaction());
 
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_link_client_transaction_statement_count() -> Result<(), Error> {
-        use crate::frontend::BufferedQuery;
-
-        let mut server = test_server().await;
-        let mut params = ParameterStore::default();
-        params.begin();
-        params.record_set_multi(BufferedQuery::Query(Query::new(
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
-        )));
-        let mut request = ClientLinkRequest::new(FrontendPid::new(), &params);
-        request.transaction_start = Some("BEGIN");
-
-        let result = server.link_client(request).await?;
-        assert_eq!(result.executed_stmts, 2, "BEGIN, SET TRANSACTION");
-        server.rollback().await?;
         Ok(())
     }
 

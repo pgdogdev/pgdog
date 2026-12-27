@@ -1,5 +1,7 @@
 //! Query (F) message.
 
+mod common;
+
 use super::prelude::*;
 
 use bytes::Bytes;

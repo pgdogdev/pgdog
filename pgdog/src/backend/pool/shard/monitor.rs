@@ -1,5 +1,8 @@
 use crate::{
-    backend::pool::lsn_monitor::{LsnStats, ReplicaLag},
+    backend::pool::{
+        lb::transaction_marker,
+        lsn_monitor::{LsnStats, ReplicaLag},
+    },
     tasks,
 };
 
@@ -115,6 +118,12 @@ fn update_replica_lag(pools: &[Pool]) {
         .map(|pool| (pool, pool.lsn_stats()))
         .find(|(_, stats)| stats.valid() && !stats.replica);
 
+    let newest_lsn = pools.iter().map(|pool| pool.lsn_stats().lsn).max();
+
+    if let Some(newest_lsn) = newest_lsn {
+        transaction_marker::MARKERS.evict_markers(newest_lsn);
+    }
+
     // There is a primary. If not, replica lag cannot be calculated.
     if let Some((primary_pool, primary_stats)) = primary {
         for replica_pool in pools {
@@ -128,6 +137,7 @@ fn update_replica_lag(pools: &[Pool]) {
             let lag = calculate_replica_lag(&primary_stats, &replica_stats);
             replica_pool.lock().replica_lag = lag;
         }
+
         primary_pool.lock().replica_lag = ReplicaLag::default();
     }
 }

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::frontend::{client::query_engine::TempTableChange, router::sharding::PendingLookup};
 use lazy_static::lazy_static;
+use pgdog_util::SharedStr;
 
 /// Table changes identified by the query parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -151,7 +152,7 @@ pub(crate) struct Route {
     /// Backend label requested by a routing comment.
     pub(crate) label: Option<String>,
     /// Transaction marker.
-    pub(crate) transaction_marker: Option<String>,
+    pub(crate) transaction_marker: Option<SharedStr>,
 }
 
 impl Display for Route {

@@ -253,12 +253,7 @@ impl QueryEngine {
                 .await?
             }
             Command::CommitTransaction { .. } | Command::RollbackTransaction { .. }
-                if !client_request.messages.iter().any(|message| {
-                    matches!(
-                        message,
-                        ProtocolMessage::Query(_) | ProtocolMessage::Execute(_)
-                    )
-                }) =>
+                if !client_request.is_executable() =>
             {
                 // Preparing or binding transaction control does not execute it.
                 self.fake_command_response(

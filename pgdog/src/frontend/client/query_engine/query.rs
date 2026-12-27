@@ -377,7 +377,7 @@ impl QueryEngine {
 
             TransactionState::Idle => {
                 context.transaction = None;
-                self.backend.end_transaction();
+                self.backend.transaction_ended();
             }
 
             TransactionState::InTransaction => {
@@ -434,7 +434,7 @@ impl QueryEngine {
 
         if !context.in_transaction() {
             self.stats.transaction(two_pc_auto, now);
-            self.transaction_markers.end_transaction().await?;
+            self.transaction_markers.transaction_ended().await?;
         }
 
         Ok(())

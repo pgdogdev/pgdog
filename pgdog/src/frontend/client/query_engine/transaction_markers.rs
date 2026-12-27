@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use pgdog_stats::Lsn;
+use pgdog_util::SharedStr;
 
 use crate::{
     backend::pool::{connection::ConnectResult, lb::transaction_marker},
@@ -9,7 +10,7 @@ use crate::{
 
 #[derive(Default, Debug, Clone)]
 pub(super) struct TransactionMarkers {
-    markers: BTreeSet<String>,
+    markers: BTreeSet<SharedStr>,
     lsn: Option<Lsn>,
     on_primary: bool,
 }
@@ -40,7 +41,7 @@ impl TransactionMarkers {
         self.lsn = lsn;
     }
 
-    pub(super) async fn end_transaction(&mut self) -> Result<(), super::Error> {
+    pub(super) async fn transaction_ended(&mut self) -> Result<(), super::Error> {
         if let Some(lsn) = self.lsn.take() {
             for marker in &self.markers {
                 transaction_marker::MARKERS

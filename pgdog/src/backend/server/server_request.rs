@@ -11,6 +11,13 @@ pub(crate) struct ServerRequest {
 }
 
 impl ServerRequest {
+    fn from_queries(queries: impl ExactSizeIterator<Item = Query>) -> Self {
+        Self {
+            expected: queries.len(),
+            messages: queries.map(ProtocolMessage::Query).collect(),
+        }
+    }
+
     /// Anonymous extended-protocol query with parameters encoded using the text format.
     pub(crate) fn parameterized(query: &str, params: &[BindParameter]) -> Self {
         Self {
@@ -54,10 +61,13 @@ impl From<Query> for ServerRequest {
 
 impl From<Vec<Query>> for ServerRequest {
     fn from(queries: Vec<Query>) -> Self {
-        Self {
-            expected: queries.len(),
-            messages: queries.into_iter().map(ProtocolMessage::Query).collect(),
-        }
+        Self::from_queries(queries.into_iter())
+    }
+}
+
+impl From<SmallVec<[Query; 2]>> for ServerRequest {
+    fn from(queries: SmallVec<[Query; 2]>) -> Self {
+        Self::from_queries(queries.into_iter())
     }
 }
 

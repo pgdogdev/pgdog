@@ -22,8 +22,8 @@ impl QueryEngine {
             for status in context.params.transaction_end_status(rollback) {
                 command = command.with_parameter_status(status, None);
             }
-            self.backend.end_transaction();
-            self.transaction_markers.end_transaction().await?;
+            self.backend.transaction_ended();
+            self.transaction_markers.transaction_ended().await?;
             context.transaction = None; // Clear transaction state
         }
 
@@ -61,7 +61,7 @@ impl QueryEngine {
         } else {
             let result = self
                 .backend
-                .commit_transaction(self.transaction_markers.has_markers(), rollback)
+                .end_transaction(self.transaction_markers.has_markers(), rollback)
                 .await?;
 
             self.transaction_markers.set_lsn(result.lsn);
@@ -89,7 +89,7 @@ impl QueryEngine {
 
         if rollback {
             self.backend.execute("ROLLBACK").await?;
-            self.backend.end_transaction();
+            self.backend.transaction_ended();
             self.two_pc.reset();
             return Ok(());
         }
@@ -115,7 +115,7 @@ impl QueryEngine {
 
         // Remove transaction from 2pc state manager.
         self.two_pc.done().await?;
-        self.backend.end_transaction();
+        self.backend.transaction_ended();
 
         Ok(())
     }

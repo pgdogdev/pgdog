@@ -123,8 +123,11 @@ impl MultiBinding {
         }
     }
 
-    /// Synchronize newly connected servers in parallel, starting a transaction if needed.
-    /// Report the maximum statement count and highest sampled LSN independently.
+    /// Idempotently link the client to the connected servers. This sycnrhonizes parameters and
+    /// starts a transaction on each server, if necessary.
+    ///
+    /// Each server is handled in parallel, so this is quick.
+    ///
     pub(crate) async fn link_client(
         &mut self,
         request: ClientLinkRequest<'_>,
@@ -185,14 +188,15 @@ impl MultiBinding {
         Ok(())
     }
 
-    pub(in crate::backend::pool::connection) async fn commit_transaction(
+    /// End transaction on all shards concurrently.
+    pub(in crate::backend::pool::connection) async fn end_transaction(
         &mut self,
         rollback: bool,
     ) -> Result<(), Error> {
         let futures = self
             .servers
             .iter_mut()
-            .map(|server| server.commit_transaction(false, rollback))
+            .map(|server| server.end_transaction(false, rollback))
             .collect::<Vec<_>>();
 
         for future in join_all(futures).await {
