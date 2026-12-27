@@ -5,6 +5,7 @@ use std::{borrow::Cow, ops::Deref, slice, sync::Arc, time::Duration};
 use bytes::{BufMut, BytesMut};
 use pgdog_config::Tcp;
 use rustls_pki_types::ServerName;
+use smallvec::{SmallVec, smallvec};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -700,30 +701,20 @@ impl Server {
         record_lsn: bool,
         rollback: bool,
     ) -> Result<TransactionEndResult, Error> {
-        self.sending_request = true;
-        let query = if rollback {
+        let mut queries: SmallVec<[Query; 2]> = smallvec![if rollback {
             Query::new_rollback()
         } else {
             Query::new_commit()
-        };
-        self.send_one(&query.into()).await?;
+        }];
         if record_lsn && !rollback {
-            self.send_one(&Query::new_get_lsn().into()).await?;
+            queries.push(Query::new_get_lsn());
         }
-        self.flush().await?;
-        self.sending_request = false;
-        self.stats.state(State::ReceivingData);
 
+        // A client can end a transaction after Flush, before sending Sync.
         let mut result = TransactionEndResult::default();
-        let mut status = Ok(());
-        // Drain both queries even if the first one fails.
-        while self.has_more_messages() {
-            let message = self.read().await?;
-            if status.is_ok() {
-                status = result.handle(message);
-            }
+        for message in self.execute(queries, false).await? {
+            result.handle(message)?;
         }
-        status?;
         Ok(result)
     }
 
@@ -861,14 +852,15 @@ impl Server {
         &self.params
     }
 
-    /// Execute a batch of queries and return all results.
-    pub(crate) async fn execute_batch(
+    /// Execute a request and drain all replies before returning the first query error.
+    async fn execute(
         &mut self,
         request: impl Into<ServerRequest>,
+        in_sync_required: bool,
     ) -> Result<Vec<Message>, Error> {
         let request = request.into();
         let mut err = None;
-        if !self.in_sync() {
+        if in_sync_required && !self.in_sync() {
             return Err(Error::NotInSync);
         }
 
@@ -917,20 +909,12 @@ impl Server {
         }
     }
 
-    /// Execute a query on the server and return the result.
-    pub(crate) async fn execute(
-        &mut self,
-        request: impl Into<ServerRequest>,
-    ) -> Result<Vec<Message>, Error> {
-        self.execute_batch(request).await
-    }
-
-    /// Execute query and raise an error if one is returned by PostgreSQL.
+    /// Execute a request and log PostgreSQL notices as warnings.
     pub(crate) async fn execute_checked(
         &mut self,
         request: impl Into<ServerRequest>,
     ) -> Result<Vec<Message>, Error> {
-        let messages = self.execute(request).await?;
+        let messages = self.execute(request, true).await?;
         let notices = messages.iter().filter(|m| m.code() == 'N');
 
         for notice in notices {
@@ -938,13 +922,7 @@ impl Server {
             warn!("{} [{}]", notice.message.message, self.addr());
         }
 
-        let error = messages.iter().find(|m| m.code() == 'E');
-        if let Some(error) = error {
-            let error = ErrorResponse::from_bytes(error.to_bytes())?;
-            Err(Error::ExecutionError(Box::new(error)))
-        } else {
-            Ok(messages)
-        }
+        Ok(messages)
     }
 
     /// Execute a query and return all rows.
@@ -966,7 +944,7 @@ impl Server {
     pub(crate) async fn healthcheck(&mut self, query: &str) -> Result<(), Error> {
         debug!("running healthcheck \"{}\" [{}]", query, self.addr);
 
-        self.execute(query).await?;
+        self.execute_checked(query).await?;
 
         self.stats.healthcheck();
 
@@ -976,7 +954,7 @@ impl Server {
     /// Attempt to rollback the transaction on this server, if any has been started.
     pub(super) async fn rollback(&mut self) -> Result<(), Error> {
         if self.in_transaction() {
-            self.execute("ROLLBACK").await?;
+            self.execute_checked("ROLLBACK").await?;
             self.stats.rollback();
         }
 
@@ -1691,11 +1669,30 @@ pub(crate) mod test {
     }
 
     #[tokio::test]
-    async fn test_execute_batch_simple_query_error_then_success() {
+    async fn test_end_transaction_after_flush_without_sync() -> Result<(), Error> {
+        let mut server = test_server().await;
+        server.execute_checked("BEGIN").await?;
+        server
+            .send(&vec![Parse::new_anonymous("SELECT 1").into(), Flush.into()].into())
+            .await?;
+        assert_eq!(server.read().await?.code(), '1');
+
+        assert!(matches!(
+            server.execute_checked("ROLLBACK").await,
+            Err(Error::NotInSync)
+        ));
+        server.end_transaction(false, true).await?;
+        assert!(server.in_sync());
+        assert!(server.done());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_checked_simple_query_error_then_success() {
         let mut server = test_server().await;
 
         let err = server
-            .execute_batch(&[Query::new("syntax error"), Query::new("SELECT 1")])
+            .execute_checked(&[Query::new("syntax error"), Query::new("SELECT 1")])
             .await
             .unwrap_err();
 
@@ -2104,7 +2101,7 @@ pub(crate) mod test {
         }
 
         let err = server
-            .execute_batch(&[
+            .execute_checked(&[
                 "SET statement_timeout TO null".into(),
                 "SET statement_timeout TO '1s'".into(),
             ])
@@ -2526,9 +2523,9 @@ pub(crate) mod test {
     async fn test_copy_protocol() {
         let mut server = test_server().await;
 
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
         server
-            .execute("CREATE TABLE test_copy_t (id BIGINT)")
+            .execute_checked("CREATE TABLE test_copy_t (id BIGINT)")
             .await
             .unwrap();
 
@@ -2570,7 +2567,7 @@ pub(crate) mod test {
         assert!(!server.has_more_messages());
         assert!(!server.done()); // transaction
 
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
 
         assert!(server.done());
         assert!(!server.has_more_messages());
@@ -2581,9 +2578,9 @@ pub(crate) mod test {
     async fn test_copy_protocol_fail() {
         let mut server = test_server().await;
 
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
         server
-            .execute("CREATE TABLE test_copy_t (id BIGINT)")
+            .execute_checked("CREATE TABLE test_copy_t (id BIGINT)")
             .await
             .unwrap();
 
@@ -2605,16 +2602,16 @@ pub(crate) mod test {
 
         assert!(server.in_sync());
 
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
         assert!(server.in_sync());
     }
 
     #[tokio::test]
     async fn test_copy_client_fail() {
         let mut server = test_server().await;
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
         server
-            .execute("CREATE TABLE IF NOT EXISTS test_copy_t (id BIGINT)")
+            .execute_checked("CREATE TABLE IF NOT EXISTS test_copy_t (id BIGINT)")
             .await
             .unwrap();
         server
@@ -2636,7 +2633,7 @@ pub(crate) mod test {
             assert_eq!(server.read().await.unwrap().code(), c);
         }
 
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]
@@ -2647,7 +2644,7 @@ pub(crate) mod test {
         assert_eq!(server.stats().last_checkout().transactions, 0);
 
         for i in 1..26 {
-            server.execute("SELECT 1").await.unwrap();
+            server.execute_checked("SELECT 1").await.unwrap();
 
             assert_eq!(server.stats().last_checkout().queries, i);
             assert_eq!(server.stats().last_checkout().transactions, i);
@@ -2665,10 +2662,10 @@ pub(crate) mod test {
         assert_eq!(server.stats().total().transactions, 25);
 
         for i in 1..26 {
-            server.execute("BEGIN").await.unwrap();
-            server.execute("SELECT 1").await.unwrap();
-            server.execute("SELECT 2").await.unwrap();
-            server.execute("COMMIT").await.unwrap();
+            server.execute_checked("BEGIN").await.unwrap();
+            server.execute_checked("SELECT 1").await.unwrap();
+            server.execute_checked("SELECT 2").await.unwrap();
+            server.execute_checked("COMMIT").await.unwrap();
 
             assert_eq!(server.stats().last_checkout().queries, i * 4);
             assert_eq!(server.stats().last_checkout().transactions, i);
@@ -3045,22 +3042,22 @@ pub(crate) mod test {
     async fn test_idle_in_transaction() {
         let mut server = test_server().await;
 
-        server.execute("SELECT 1").await.unwrap();
+        server.execute_checked("SELECT 1").await.unwrap();
         assert_eq!(
             server.stats().last_checkout().idle_in_transaction_time,
             Duration::ZERO,
         );
 
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
         assert_eq!(
             server.stats().last_checkout().idle_in_transaction_time,
             Duration::ZERO,
         );
 
-        server.execute("SELECT 1").await.unwrap();
+        server.execute_checked("SELECT 1").await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        server.execute("SELECT 2").await.unwrap();
+        server.execute_checked("SELECT 2").await.unwrap();
 
         let idle_time = server.stats().last_checkout().idle_in_transaction_time;
         assert!(
@@ -3076,7 +3073,7 @@ pub(crate) mod test {
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        server.execute("COMMIT").await.unwrap();
+        server.execute_checked("COMMIT").await.unwrap();
 
         let final_idle_time = server.stats().last_checkout().idle_in_transaction_time;
         assert!(
@@ -3090,7 +3087,7 @@ pub(crate) mod test {
             final_idle_time
         );
 
-        server.execute("SELECT 3").await.unwrap();
+        server.execute_checked("SELECT 3").await.unwrap();
         assert_eq!(
             server.stats().last_checkout().idle_in_transaction_time,
             final_idle_time,
@@ -3102,11 +3099,11 @@ pub(crate) mod test {
         let mut server = test_server().await;
 
         server
-            .execute("SET idle_in_transaction_session_timeout TO 50")
+            .execute_checked("SET idle_in_transaction_session_timeout TO 50")
             .await
             .unwrap();
-        server.execute("BEGIN").await.unwrap();
-        server.execute("SELECT 1").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
+        server.execute_checked("SELECT 1").await.unwrap();
 
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(server.read().await.is_err());
@@ -3141,7 +3138,7 @@ pub(crate) mod test {
             "sync_prepared flag should be cleared after sync_prepared_statements()"
         );
 
-        server.execute("SELECT 1").await.unwrap();
+        server.execute_checked("SELECT 1").await.unwrap();
 
         assert!(
             !server.sync_prepared(),
@@ -3202,7 +3199,7 @@ pub(crate) mod test {
         assert_eq!(result.executed_stmts, 0);
 
         // Execute RESET ALL which clears client_params
-        server.execute("RESET ALL").await.unwrap();
+        server.execute_checked("RESET ALL").await.unwrap();
 
         // Now link_client should need to re-sync because client_params was cleared
         let result = server
@@ -3219,7 +3216,7 @@ pub(crate) mod test {
     async fn test_error_decoding() {
         let mut server = test_server().await;
         let err = server
-            .execute(Query::new("SELECT * FROM test_error_decoding"))
+            .execute_checked(Query::new("SELECT * FROM test_error_decoding"))
             .await
             .expect_err("expected this query to fail");
         assert!(
@@ -3244,11 +3241,11 @@ pub(crate) mod test {
 
         let mut server = test_server().await;
 
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
 
         // Create the composite type and tables
         server
-            .execute(
+            .execute_checked(
                 "CREATE TYPE test_location_rt AS (
                     street varchar,
                     city varchar,
@@ -3261,7 +3258,7 @@ pub(crate) mod test {
             .unwrap();
 
         server
-            .execute(
+            .execute_checked(
                 "CREATE TABLE test_copy_source (
                     id INTEGER,
                     value_location test_location_rt
@@ -3271,7 +3268,7 @@ pub(crate) mod test {
             .unwrap();
 
         server
-            .execute(
+            .execute_checked(
                 "CREATE TABLE test_copy_dest (
                     id INTEGER,
                     value_location test_location_rt
@@ -3282,7 +3279,7 @@ pub(crate) mod test {
 
         // Insert a record with the composite type containing quotes
         server
-            .execute(
+            .execute_checked(
                 "INSERT INTO test_copy_source VALUES (1, ROW(NULL, 'Annapolis', 'Maryland', 'United States', NULL)::test_location_rt)",
             )
             .await
@@ -3381,7 +3378,7 @@ pub(crate) mod test {
         let msg = server.read().await.unwrap();
         assert_eq!(msg.code(), 'Z');
 
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]
@@ -3485,7 +3482,9 @@ pub(crate) mod test {
         let mut server = test_server().await;
 
         server
-            .execute("CREATE TEMP TABLE test_portal_suspended AS SELECT generate_series(1, 5) AS n")
+            .execute_checked(
+                "CREATE TEMP TABLE test_portal_suspended AS SELECT generate_series(1, 5) AS n",
+            )
             .await
             .unwrap();
 
@@ -3639,7 +3638,7 @@ pub(crate) mod test {
         use rand::RngExt;
         let expected: i32 = rand::rng().random_range(1..1_000_000);
         let result = server
-            .execute(&format!("SELECT {}", expected))
+            .execute_checked(&format!("SELECT {}", expected))
             .await
             .unwrap();
         let data_row = result
@@ -3875,7 +3874,7 @@ pub(crate) mod test {
         let mut server = test_server().await;
 
         server
-            .execute("CREATE TEMP TABLE drain_rows AS SELECT generate_series(1, 10) AS n")
+            .execute_checked("CREATE TEMP TABLE drain_rows AS SELECT generate_series(1, 10) AS n")
             .await
             .unwrap();
 
@@ -3960,7 +3959,7 @@ pub(crate) mod test {
         let mut server = test_server().await;
 
         server
-            .execute("CREATE TEMP TABLE drain_portal AS SELECT generate_series(1, 5) AS n")
+            .execute_checked("CREATE TEMP TABLE drain_portal AS SELECT generate_series(1, 5) AS n")
             .await
             .unwrap();
 
@@ -4400,7 +4399,7 @@ pub(crate) mod test {
     async fn test_prepare_in_transaction() {
         let mut server = test_server().await;
 
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
 
         for _ in 0..3 {
             server
@@ -4420,7 +4419,7 @@ pub(crate) mod test {
             assert!(rfq.in_transaction());
         }
 
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]
@@ -4443,9 +4442,9 @@ pub(crate) mod test {
         let rfq = server.read().await.unwrap();
         assert!(!rfq.in_transaction());
 
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
 
-        let _ = server.execute("SELECT asd").await;
+        let _ = server.execute_checked("SELECT asd").await;
 
         for _ in 0..3 {
             server

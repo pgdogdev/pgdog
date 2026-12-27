@@ -39,7 +39,7 @@ impl Command for Probe {
         .map_err(|err| Error::Backend(Box::new(err)))?;
 
         let start = Instant::now();
-        conn.execute("SELECT 1")
+        conn.execute_checked("SELECT 1")
             .await
             .map_err(|err| Error::Backend(Box::new(err)))?;
         let duration = start.elapsed();

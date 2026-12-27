@@ -242,7 +242,7 @@ mod test {
         cluster.launch();
         let mut mirror = Mirror::spawn("pgdog", &cluster, None).unwrap();
         let mut conn = cluster.primary(0, &LbRequest::default()).await.unwrap();
-        conn.execute("DROP TABLE IF EXISTS pgdog.test_mirror")
+        conn.execute_checked("DROP TABLE IF EXISTS pgdog.test_mirror")
             .await
             .expect("clear the mirror fixture");
 
@@ -273,13 +273,15 @@ mod test {
             safe_sleep(Duration::from_millis(50)).await;
             // Nothing happens until we flush.
             assert!(
-                conn.execute("DROP TABLE pgdog.test_mirror").await.is_err(),
+                conn.execute_checked("DROP TABLE pgdog.test_mirror")
+                    .await
+                    .is_err(),
                 "table pgdog.test_mirror shouldn't exist yet"
             );
             assert!(mirror.flush(), "mirror didn't flush");
             safe_timeout(Duration::from_secs(5), async {
                 loop {
-                    match conn.execute("DROP TABLE pgdog.test_mirror").await {
+                    match conn.execute_checked("DROP TABLE pgdog.test_mirror").await {
                         Ok(_) => break,
                         Err(BackendError::ExecutionError(error)) if error.code == "42P01" => {
                             safe_sleep(Duration::from_millis(10)).await;

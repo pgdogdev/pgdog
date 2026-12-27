@@ -21,14 +21,14 @@ impl ShardConfig {
 
         Schema::setup(&mut conn).await?;
 
-        conn.execute("BEGIN").await?;
-        conn.execute("DELETE FROM pgdog.config").await?;
-        conn.execute(format!(
+        conn.execute_checked("BEGIN").await?;
+        conn.execute_checked("DELETE FROM pgdog.config").await?;
+        conn.execute_checked(format!(
             "INSERT INTO pgdog.config (shard, shards) VALUES ({}, {})",
             self.shard, self.shards
         ))
         .await?;
-        conn.execute("COMMIT").await?;
+        conn.execute_checked("COMMIT").await?;
 
         Ok(())
     }

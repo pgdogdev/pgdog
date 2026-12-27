@@ -415,7 +415,7 @@ impl MultiBinding {
         for (idx, server) in self.servers.iter_mut().enumerate() {
             let query = phase_control(transaction, server.shard, phase);
             futures.push(async move {
-                server.execute(query).await?;
+                server.execute_checked(query).await?;
                 Ok(idx)
             });
         }

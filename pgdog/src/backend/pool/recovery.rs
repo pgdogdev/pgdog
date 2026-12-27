@@ -137,7 +137,7 @@ impl Recovery {
                 server.stats().get_state(),
                 server.addr()
             );
-            server.execute_batch(cleanup.queries()).await?;
+            server.execute_checked(cleanup.queries()).await?;
 
             if cleanup.is_deallocate() {
                 server.prepared_statements_mut().clear();
@@ -271,7 +271,7 @@ mod test {
             let id = guard.id();
 
             guard
-                .execute(
+                .execute_checked(
                     "CREATE TEMP TABLE recovery_execute_flush (value integer); \
                      INSERT INTO recovery_execute_flush VALUES (10)",
                 )
@@ -326,7 +326,7 @@ mod test {
             let pool = pool(recovery);
             let mut guard = pool.get(&Request::default()).await?;
             let id = guard.id();
-            guard.execute("BEGIN").await?;
+            guard.execute_checked("BEGIN").await?;
             guard
                 .send(&vec![Parse::named("test", "SELECT 1").into(), Flush.into()].into())
                 .await?;

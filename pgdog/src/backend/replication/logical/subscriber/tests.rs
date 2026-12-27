@@ -455,7 +455,7 @@ async fn ensure_table(server: &mut Server, table: &str) {
     match table {
         "public.sharded" => {
             server
-                .execute(
+                .execute_checked(
                     "CREATE TABLE IF NOT EXISTS public.sharded (\
                      id BIGINT PRIMARY KEY, value TEXT)",
                 )
@@ -464,7 +464,7 @@ async fn ensure_table(server: &mut Server, table: &str) {
         }
         "public.sharded_test_b" => {
             server
-                .execute(
+                .execute_checked(
                     "CREATE TABLE IF NOT EXISTS public.sharded_test_b (\
                      id BIGINT PRIMARY KEY, value TEXT)",
                 )
@@ -473,7 +473,7 @@ async fn ensure_table(server: &mut Server, table: &str) {
         }
         "public.posts" => {
             server
-                .execute(
+                .execute_checked(
                     "CREATE TABLE IF NOT EXISTS public.posts (\
                      id BIGINT PRIMARY KEY, title TEXT, body TEXT)",
                 )
@@ -484,7 +484,7 @@ async fn ensure_table(server: &mut Server, table: &str) {
         // Allows inserting identical rows to test ctid-based single-row targeting.
         "public.full_dup_rows" => {
             server
-                .execute(
+                .execute_checked(
                     "CREATE TABLE IF NOT EXISTS public.full_dup_rows \
                      (id BIGINT, value TEXT)",
                 )
@@ -495,7 +495,7 @@ async fn ensure_table(server: &mut Server, table: &str) {
         // Requires a unique index so relation() accepts the omni FULL table.
         "public.full_omni_dedup" => {
             server
-                .execute(
+                .execute_checked(
                     "CREATE TABLE IF NOT EXISTS public.full_omni_dedup \
                      (a TEXT NOT NULL, b TEXT NOT NULL)",
                 )
@@ -505,13 +505,13 @@ async fn ensure_table(server: &mut Server, table: &str) {
             // A stale nullable schema from a prior test run would silently fail the omni dedup test.
             for col in ["a", "b"] {
                 let _ = server
-                    .execute(format!(
+                    .execute_checked(format!(
                         "ALTER TABLE public.full_omni_dedup ALTER COLUMN {col} SET NOT NULL"
                     ))
                     .await;
             }
             server
-                .execute(
+                .execute_checked(
                     "CREATE UNIQUE INDEX IF NOT EXISTS full_omni_dedup_ab_idx \
                      ON public.full_omni_dedup (a, b)",
                 )
@@ -520,7 +520,7 @@ async fn ensure_table(server: &mut Server, table: &str) {
         }
         "public.settings" => {
             server
-                .execute(
+                .execute_checked(
                     "CREATE TABLE IF NOT EXISTS public.settings (\
                      id BIGINT PRIMARY KEY, name TEXT, value TEXT)",
                 )
@@ -537,7 +537,7 @@ async fn cleanup(server: &mut Server, table: &str, ids: &[&str]) {
 
     for id in ids {
         server
-            .execute(format!("DELETE FROM {} WHERE id = {}", table, id))
+            .execute_checked(format!("DELETE FROM {} WHERE id = {}", table, id))
             .await
             .unwrap();
     }
@@ -666,7 +666,7 @@ async fn relation_after_insert_inside_transaction() {
 
     // Ensure the second table exists (CI only creates sharded/sharded_omni).
     verify
-        .execute(
+        .execute_checked(
             "CREATE TABLE IF NOT EXISTS public.sharded_test_b (\
              id BIGINT PRIMARY KEY, value TEXT)",
         )
@@ -933,9 +933,9 @@ async fn lsn_gating_skips_old_inserts() {
 /// Helper method for copy boundary test
 /// Insert `id` into the copy boundary source table
 async fn insert_uncommitted(server: &mut Server, id: i64) -> Result<String, BackendError> {
-    server.execute("BEGIN").await?;
+    server.execute_checked("BEGIN").await?;
     server
-        .execute(format!(
+        .execute_checked(format!(
             "INSERT INTO copy_boundary_source (id) VALUES ({id})"
         ))
         .await?;
@@ -988,7 +988,7 @@ async fn copy_boundary_attempt() -> Result<bool, Box<dyn std::error::Error>> {
         "CREATE TABLE copy_boundary_dest (id BIGINT PRIMARY KEY, value TEXT)",
         "CREATE PUBLICATION copy_boundary FOR TABLE copy_boundary_source",
     ] {
-        admin.execute(query).await?;
+        admin.execute_checked(query).await?;
     }
 
     let mut tables = Table::load("copy_boundary", &mut admin).await?;
@@ -998,7 +998,10 @@ async fn copy_boundary_attempt() -> Result<bool, Box<dyn std::error::Error>> {
     let mut replication_stream = ReplicationSlot::new_temporary("copy_boundary", admin.addr())
         .create()
         .await?;
-    replication_stream.server().execute("COMMIT").await?;
+    replication_stream
+        .server()
+        .execute_checked("COMMIT")
+        .await?;
 
     let (copy_lsn, rows_in_copy_snapshot) = {
         let mut before_copy = test_server().await;
@@ -1014,19 +1017,19 @@ async fn copy_boundary_attempt() -> Result<bool, Box<dyn std::error::Error>> {
 
         // Row 2: keeps slot waiting a second time
         let transaction_id = insert_uncommitted(&mut during_copy, 2).await?;
-        before_copy.execute("COMMIT").await?;
+        before_copy.execute_checked("COMMIT").await?;
         wait_for_slot_blocked_on(&mut admin, &copy_slot_name, &transaction_id).await;
 
         // Row 3 starts before the snapshot and commits right after it
         // (ends up EXACTLY at the copy LSN).
         insert_uncommitted(&mut at_copy_boundary, 3).await?;
-        during_copy.execute("COMMIT").await?;
+        during_copy.execute_checked("COMMIT").await?;
         let mut copy_stream = copy_slot_creation.await??;
-        at_copy_boundary.execute("COMMIT").await?;
+        at_copy_boundary.execute_checked("COMMIT").await?;
 
         // Row 4: commits well after the snapshot.
         admin
-            .execute("INSERT INTO copy_boundary_source (id) VALUES (4)")
+            .execute_checked("INSERT INTO copy_boundary_source (id) VALUES (4)")
             .await?;
 
         // These are the rows the copy would see
@@ -1035,7 +1038,7 @@ async fn copy_boundary_attempt() -> Result<bool, Box<dyn std::error::Error>> {
             .server()
             .fetch_all("SELECT id FROM copy_boundary_source ORDER BY id")
             .await?;
-        copy_stream.server().execute("COMMIT").await?;
+        copy_stream.server().execute_checked("COMMIT").await?;
 
         (copy_lsn, rows_in_copy_snapshot)
     };
@@ -1089,7 +1092,7 @@ async fn copy_boundary_attempt() -> Result<bool, Box<dyn std::error::Error>> {
     // Send the last transaction again (it was already applied, must be skipped)
     {
         admin
-            .execute("DELETE FROM copy_boundary_dest WHERE id = 4")
+            .execute_checked("DELETE FROM copy_boundary_dest WHERE id = 4")
             .await?;
         for message in last_transaction_messages {
             if let Some(XLogPayload::Insert(insert)) = message
@@ -1111,7 +1114,7 @@ async fn copy_boundary_attempt() -> Result<bool, Box<dyn std::error::Error>> {
         "DROP PUBLICATION copy_boundary",
         "DROP TABLE copy_boundary_source, copy_boundary_dest",
     ] {
-        admin.execute(query).await?;
+        admin.execute_checked(query).await?;
     }
 
     // Verify that row 3 ended up exactly at the copy LSN (else we must re-try for accurate results)
@@ -1921,10 +1924,10 @@ async fn full_identity_omni_no_unique_index_rejected() {
     {
         let mut setup = test_server().await;
         let _ = setup
-            .execute("DROP TABLE IF EXISTS public.full_events_omni")
+            .execute_checked("DROP TABLE IF EXISTS public.full_events_omni")
             .await;
         setup
-            .execute("CREATE TABLE IF NOT EXISTS public.full_events_omni (a TEXT, b TEXT)")
+            .execute_checked("CREATE TABLE IF NOT EXISTS public.full_events_omni (a TEXT, b TEXT)")
             .await
             .unwrap();
     }
@@ -2274,7 +2277,7 @@ async fn full_identity_insert_omni_dedup() {
     // Ensure destination table exists with unique index before relation() runs.
     ensure_table(&mut verify, "public.full_omni_dedup").await;
     verify
-        .execute("DELETE FROM public.full_omni_dedup")
+        .execute_checked("DELETE FROM public.full_omni_dedup")
         .await
         .unwrap();
 
@@ -2316,7 +2319,7 @@ async fn full_identity_insert_omni_dedup() {
     );
 
     verify
-        .execute("DELETE FROM public.full_omni_dedup")
+        .execute_checked("DELETE FROM public.full_omni_dedup")
         .await
         .unwrap();
 }
@@ -2342,7 +2345,7 @@ async fn full_identity_update_duplicate_rows() {
     let id = random_id();
     // Clean slate.
     verify
-        .execute(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
+        .execute_checked(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
         .await
         .unwrap();
 
@@ -2359,13 +2362,13 @@ async fn full_identity_update_duplicate_rows() {
 
     // Seed two identical rows directly.
     verify
-        .execute(format!(
+        .execute_checked(format!(
             "INSERT INTO public.full_dup_rows VALUES ({id}, 'dup')"
         ))
         .await
         .unwrap();
     verify
-        .execute(format!(
+        .execute_checked(format!(
             "INSERT INTO public.full_dup_rows VALUES ({id}, 'dup')"
         ))
         .await
@@ -2390,7 +2393,7 @@ async fn full_identity_update_duplicate_rows() {
 
     // Cleanup.
     verify
-        .execute(format!(
+        .execute_checked(format!(
             "DELETE FROM public.full_dup_rows WHERE id IN ({id}, {id2})"
         ))
         .await
@@ -2413,7 +2416,7 @@ async fn full_identity_delete_duplicate_rows() {
 
     let id = random_id();
     verify
-        .execute(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
+        .execute_checked(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
         .await
         .unwrap();
 
@@ -2430,13 +2433,13 @@ async fn full_identity_delete_duplicate_rows() {
 
     // Seed two identical rows.
     verify
-        .execute(format!(
+        .execute_checked(format!(
             "INSERT INTO public.full_dup_rows VALUES ({id}, 'dup')"
         ))
         .await
         .unwrap();
     verify
-        .execute(format!(
+        .execute_checked(format!(
             "INSERT INTO public.full_dup_rows VALUES ({id}, 'dup')"
         ))
         .await
@@ -2459,7 +2462,7 @@ async fn full_identity_delete_duplicate_rows() {
 
     // Cleanup.
     verify
-        .execute(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
+        .execute_checked(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
         .await
         .unwrap();
 }
@@ -2487,11 +2490,11 @@ async fn full_identity_update_matches_null_column() {
 
     let id = random_id();
     verify
-        .execute(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
+        .execute_checked(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
         .await
         .unwrap();
     verify
-        .execute(format!(
+        .execute_checked(format!(
             "INSERT INTO public.full_dup_rows VALUES ({id}, NULL)"
         ))
         .await
@@ -2533,7 +2536,7 @@ async fn full_identity_update_matches_null_column() {
     );
 
     verify
-        .execute(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
+        .execute_checked(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
         .await
         .unwrap();
 }
@@ -2553,11 +2556,11 @@ async fn full_identity_delete_matches_null_column() {
 
     let id = random_id();
     verify
-        .execute(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
+        .execute_checked(format!("DELETE FROM public.full_dup_rows WHERE id = {id}"))
         .await
         .unwrap();
     verify
-        .execute(format!(
+        .execute_checked(format!(
             "INSERT INTO public.full_dup_rows VALUES ({id}, NULL)"
         ))
         .await

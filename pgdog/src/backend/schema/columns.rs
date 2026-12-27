@@ -197,14 +197,14 @@ mod test {
         let mut conn = pool.get(&Request::default()).await.unwrap();
 
         // Create test tables with FK relationships using different action types
-        conn.execute("DROP TABLE IF EXISTS fk_test_orders CASCADE")
+        conn.execute_checked("DROP TABLE IF EXISTS fk_test_orders CASCADE")
             .await
             .unwrap();
-        conn.execute("DROP TABLE IF EXISTS fk_test_customers CASCADE")
+        conn.execute_checked("DROP TABLE IF EXISTS fk_test_customers CASCADE")
             .await
             .unwrap();
 
-        conn.execute(
+        conn.execute_checked(
             "CREATE TABLE fk_test_customers (
                 id SERIAL PRIMARY KEY,
                 name TEXT NOT NULL
@@ -213,7 +213,7 @@ mod test {
         .await
         .unwrap();
 
-        conn.execute(
+        conn.execute_checked(
             "CREATE TABLE fk_test_orders (
                 id SERIAL PRIMARY KEY,
                 customer_id INTEGER NOT NULL REFERENCES fk_test_customers(id)
@@ -258,10 +258,10 @@ mod test {
         assert!(id_col.foreign_keys.is_empty());
 
         // Clean up
-        conn.execute("DROP TABLE IF EXISTS fk_test_orders CASCADE")
+        conn.execute_checked("DROP TABLE IF EXISTS fk_test_orders CASCADE")
             .await
             .unwrap();
-        conn.execute("DROP TABLE IF EXISTS fk_test_customers CASCADE")
+        conn.execute_checked("DROP TABLE IF EXISTS fk_test_customers CASCADE")
             .await
             .unwrap();
     }
@@ -271,10 +271,10 @@ mod test {
         let pool = pool();
         let mut conn = pool.get(&Request::default()).await.unwrap();
 
-        conn.execute("DROP TABLE IF EXISTS generated_test")
+        conn.execute_checked("DROP TABLE IF EXISTS generated_test")
             .await
             .unwrap();
-        conn.execute(
+        conn.execute_checked(
             "CREATE TABLE generated_test (
                 price INT,
                 doubled INT GENERATED ALWAYS AS (price * 2) STORED
@@ -292,7 +292,9 @@ mod test {
             .collect::<Vec<_>>();
         assert_eq!(generated, [("price", false), ("doubled", true)]);
 
-        conn.execute("DROP TABLE generated_test").await.unwrap();
+        conn.execute_checked("DROP TABLE generated_test")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -301,14 +303,14 @@ mod test {
         let mut conn = pool.get(&Request::default()).await.unwrap();
 
         // Create test tables with composite FK
-        conn.execute("DROP TABLE IF EXISTS fk_comp_child CASCADE")
+        conn.execute_checked("DROP TABLE IF EXISTS fk_comp_child CASCADE")
             .await
             .unwrap();
-        conn.execute("DROP TABLE IF EXISTS fk_comp_parent CASCADE")
+        conn.execute_checked("DROP TABLE IF EXISTS fk_comp_parent CASCADE")
             .await
             .unwrap();
 
-        conn.execute(
+        conn.execute_checked(
             "CREATE TABLE fk_comp_parent (
                 tenant_id INTEGER NOT NULL,
                 id INTEGER NOT NULL,
@@ -319,7 +321,7 @@ mod test {
         .await
         .unwrap();
 
-        conn.execute(
+        conn.execute_checked(
             "CREATE TABLE fk_comp_child (
                 id SERIAL PRIMARY KEY,
                 parent_tenant INTEGER NOT NULL,
@@ -355,10 +357,10 @@ mod test {
         assert_eq!(parent_id_col.foreign_keys[0].column, "id");
 
         // Clean up
-        conn.execute("DROP TABLE IF EXISTS fk_comp_child CASCADE")
+        conn.execute_checked("DROP TABLE IF EXISTS fk_comp_child CASCADE")
             .await
             .unwrap();
-        conn.execute("DROP TABLE IF EXISTS fk_comp_parent CASCADE")
+        conn.execute_checked("DROP TABLE IF EXISTS fk_comp_parent CASCADE")
             .await
             .unwrap();
     }

@@ -35,7 +35,7 @@ impl TwoPcTestClient {
         let txn = TwoPcTransaction::new();
 
         for conn in &mut conns {
-            conn.execute("BEGIN").await.unwrap();
+            conn.execute_checked("BEGIN").await.unwrap();
         }
 
         let _guard = self
@@ -45,7 +45,7 @@ impl TwoPcTestClient {
             .unwrap();
 
         for (shard, conn) in conns.iter_mut().enumerate() {
-            conn.execute(phase_control(txn, shard, TwoPcPhase::Phase1))
+            conn.execute_checked(phase_control(txn, shard, TwoPcPhase::Phase1))
                 .await
                 .unwrap();
         }
@@ -57,7 +57,7 @@ impl TwoPcTestClient {
             .unwrap();
 
         for (shard, conn) in conns.iter_mut().enumerate() {
-            conn.execute(phase_control(txn, shard, TwoPcPhase::Phase2))
+            conn.execute_checked(phase_control(txn, shard, TwoPcPhase::Phase2))
                 .await
                 .unwrap();
         }

@@ -269,7 +269,7 @@ mod tests {
     async fn test_prepared_error_not_found() {
         let mut server = test_server().await;
         let err = server
-            .execute("ROLLBACK PREPARED 'test'")
+            .execute_checked("ROLLBACK PREPARED 'test'")
             .await
             .err()
             .unwrap();
@@ -294,7 +294,7 @@ mod tests {
             let pool = Pool::new_test();
             pool.launch();
             let mut guard = pool.get_test().await.unwrap();
-            guard.execute("BEGIN").await.unwrap();
+            guard.execute_checked("BEGIN").await.unwrap();
             pools.push(pool);
             guards.push(guard);
         }
@@ -305,7 +305,7 @@ mod tests {
     async fn terminate_backend(pid: i32) {
         let mut killer = test_server().await;
         killer
-            .execute(&format!("SELECT pg_terminate_backend({pid})"))
+            .execute_checked(&format!("SELECT pg_terminate_backend({pid})"))
             .await
             .unwrap();
     }
@@ -337,7 +337,7 @@ mod tests {
             );
             let mut server = pool.get_test().await.unwrap();
             server
-                .execute("SELECT 1")
+                .execute_checked("SELECT 1")
                 .await
                 .expect("the pool must not give out the terminated backend");
             drop(server);

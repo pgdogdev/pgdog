@@ -18,7 +18,7 @@ async fn two_pc_client(auto: bool) -> (TestClient, Cluster) {
 
 async fn execute_on_shard(cluster: &Cluster, shard: usize, query: String) -> String {
     let mut server = cluster.primary(shard, &LbRequest::default()).await.unwrap();
-    let messages = server.execute(query).await.unwrap();
+    let messages = server.execute_checked(query).await.unwrap();
     let complete = messages
         .iter()
         .find(|message| message.code() == 'C')

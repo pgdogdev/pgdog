@@ -87,10 +87,10 @@ mod test {
 
         let mut server = test_server().await;
         server
-            .execute("CREATE TEMP TABLE \"customer's table\" (\"id\" SERIAL)")
+            .execute_checked("CREATE TEMP TABLE \"customer's table\" (\"id\" SERIAL)")
             .await?;
         server
-            .execute("INSERT INTO \"customer's table\" VALUES (42)")
+            .execute_checked("INSERT INTO \"customer's table\" VALUES (42)")
             .await?;
         let sql = Sequence::from(Table {
             schema: Some("pg_temp"),
@@ -102,7 +102,7 @@ mod test {
             table: Some("customer's table"),
             name: "id",
         })?;
-        server.execute(sql).await?;
+        server.execute_checked(sql).await?;
         let next: Vec<i32> = server
             .fetch_all("INSERT INTO \"customer's table\" DEFAULT VALUES RETURNING id")
             .await?;

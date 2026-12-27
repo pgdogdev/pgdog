@@ -54,7 +54,7 @@ pub(crate) fn pool_with_prepared_capacity(capacity: usize) -> Pool {
 async fn terminate_backend(pid: i32) {
     let mut killer = crate::backend::server::test::test_server().await;
     killer
-        .execute(&format!("SELECT pg_terminate_backend({})", pid))
+        .execute_checked(&format!("SELECT pg_terminate_backend({})", pid))
         .await
         .unwrap();
     sleep(Duration::from_millis(100)).await;
@@ -257,7 +257,7 @@ async fn test_incomplete_request_recovery() {
 async fn test_force_close() {
     let pool = pool();
     let mut conn = pool.get(&Request::default()).await.unwrap();
-    conn.execute("BEGIN").await.unwrap();
+    conn.execute_checked("BEGIN").await.unwrap();
     assert!(conn.in_transaction());
     conn.stats_mut().state(State::ForceClose);
     drop(conn);
@@ -288,7 +288,7 @@ async fn test_server_force_close_discards_connection() {
     pool.launch();
 
     let mut conn = pool.get(&Request::default()).await.unwrap();
-    conn.execute("BEGIN").await.unwrap();
+    conn.execute_checked("BEGIN").await.unwrap();
     assert!(conn.in_transaction());
 
     assert_eq!(pool.lock().total(), 1);
@@ -318,15 +318,15 @@ async fn test_query_stats() {
             let mut conn = pool.get(&Request::default()).await.unwrap();
 
             for _ in 0..25 {
-                conn.execute("BEGIN").await.unwrap();
-                conn.execute("SELECT 1").await.unwrap();
-                conn.execute("COMMIT").await.unwrap();
+                conn.execute_checked("BEGIN").await.unwrap();
+                conn.execute_checked("SELECT 1").await.unwrap();
+                conn.execute_checked("COMMIT").await.unwrap();
             }
 
             drop(conn);
 
             let mut conn = pool.get(&Request::default()).await.unwrap();
-            conn.execute("SELECT 2").await.unwrap();
+            conn.execute_checked("SELECT 2").await.unwrap();
         });
         tasks.push(handle);
     }

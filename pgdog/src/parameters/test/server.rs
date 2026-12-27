@@ -23,7 +23,7 @@ async fn test_escape_chars() {
 
         assert!(query.query().contains(&param));
 
-        server.execute(query).await.unwrap();
+        server.execute_checked(query).await.unwrap();
 
         let param: Vec<String> = server.fetch_all("SHOW application_name").await.unwrap();
         let param = param.first().unwrap().clone();
@@ -44,7 +44,7 @@ async fn test_set_with_server() {
         .first()
         .unwrap()
         .clone();
-    server.execute(query).await.unwrap();
+    server.execute_checked(query).await.unwrap();
 
     let param: Vec<String> = server.fetch_all("SHOW application_name").await.unwrap();
     let param = param.first().unwrap();
@@ -61,7 +61,7 @@ async fn test_reset_with_server() {
     params.set("statement_timeout", "5000");
 
     for query in ParameterStore::default().sync(&params) {
-        server.execute(query).await.unwrap();
+        server.execute_checked(query).await.unwrap();
     }
 
     // Verify params are set
@@ -78,7 +78,7 @@ async fn test_reset_with_server() {
 
     // Execute reset queries on server
     for query in reset_queries {
-        server.execute(query).await.unwrap();
+        server.execute_checked(query).await.unwrap();
     }
 
     // Update local tracking
@@ -102,7 +102,7 @@ async fn test_reset_all_with_server() {
     params.set("statement_timeout", "5000");
 
     for query in ParameterStore::default().sync(&params) {
-        server.execute(query).await.unwrap();
+        server.execute_checked(query).await.unwrap();
     }
 
     // Verify params are set
@@ -116,7 +116,7 @@ async fn test_reset_all_with_server() {
     let other = ParameterStore::default();
     let reset_queries = params.sync(&other);
     for query in reset_queries {
-        server.execute(query).await.unwrap();
+        server.execute_checked(query).await.unwrap();
     }
 
     // Update local tracking
@@ -132,7 +132,7 @@ async fn test_reset_all_with_server() {
     // Set params again to verify the full synchronization cycle.
     params.set("statement_timeout", "3000");
     for query in ParameterStore::default().sync(&params) {
-        server.execute(query).await.unwrap();
+        server.execute_checked(query).await.unwrap();
     }
 
     let timeout: Vec<String> = server.fetch_all("SHOW statement_timeout").await.unwrap();

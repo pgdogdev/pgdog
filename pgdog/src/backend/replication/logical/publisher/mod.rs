@@ -28,11 +28,11 @@ pub(crate) mod test {
     impl PublicationTest {
         pub(crate) async fn cleanup(&mut self) {
             let drop_publication = format!("DROP PUBLICATION IF EXISTS {}", self.publication);
-            self.server.execute(drop_publication).await.unwrap();
+            self.server.execute_checked(drop_publication).await.unwrap();
 
             for table in self.tables.iter().rev() {
                 let drop_table = format!("DROP TABLE IF EXISTS {}", table);
-                self.server.execute(drop_table).await.unwrap();
+                self.server.execute_checked(drop_table).await.unwrap();
             }
         }
     }
@@ -40,12 +40,12 @@ pub(crate) mod test {
     pub(crate) async fn setup_publication() -> PublicationTest {
         let mut server = test_replication_server().await;
 
-        server.execute("CREATE TABLE IF NOT EXISTS publication_test_one (id BIGSERIAL PRIMARY KEY, email VARCHAR NOT NULL)").await.unwrap();
-        server.execute("CREATE TABLE IF NOT EXISTS publication_test_two (id BIGSERIAL PRIMARY KEY, fk_id BIGINT NOT NULL)").await.unwrap();
+        server.execute_checked("CREATE TABLE IF NOT EXISTS publication_test_one (id BIGSERIAL PRIMARY KEY, email VARCHAR NOT NULL)").await.unwrap();
+        server.execute_checked("CREATE TABLE IF NOT EXISTS publication_test_two (id BIGSERIAL PRIMARY KEY, fk_id BIGINT NOT NULL)").await.unwrap();
 
         for i in 0..25 {
             server
-                .execute(format!(
+                .execute_checked(format!(
                     "INSERT INTO publication_test_one (email) VALUES ('test_{}@test.com')",
                     i
                 ))
@@ -53,7 +53,7 @@ pub(crate) mod test {
                 .unwrap();
 
             server
-                .execute(format!(
+                .execute_checked(format!(
                     "INSERT INTO publication_test_two (fk_id) VALUES ({})",
                     i
                 ))
@@ -61,10 +61,10 @@ pub(crate) mod test {
                 .unwrap();
         }
         server
-            .execute("DROP PUBLICATION IF EXISTS publication_test")
+            .execute_checked("DROP PUBLICATION IF EXISTS publication_test")
             .await
             .unwrap();
-        server.execute("CREATE PUBLICATION publication_test FOR TABLE publication_test_one, publication_test_two").await.unwrap();
+        server.execute_checked("CREATE PUBLICATION publication_test FOR TABLE publication_test_one, publication_test_two").await.unwrap();
 
         PublicationTest {
             server,
@@ -88,7 +88,7 @@ pub(crate) mod test {
         for table in &test.tables {
             let create_table =
                 format!("CREATE TABLE {} (id BIGINT PRIMARY KEY, value TEXT)", table);
-            test.server.execute(create_table).await.unwrap();
+            test.server.execute_checked(create_table).await.unwrap();
         }
 
         let create_publication = format!(
@@ -96,7 +96,10 @@ pub(crate) mod test {
             test.publication,
             test.tables.join(", ")
         );
-        test.server.execute(create_publication).await.unwrap();
+        test.server
+            .execute_checked(create_publication)
+            .await
+            .unwrap();
 
         test
     }
@@ -121,7 +124,7 @@ pub(crate) mod test {
         test.cleanup().await;
 
         test.server
-            .execute(format!(
+            .execute_checked(format!(
                 "CREATE TABLE {} (id {data_type}, value TEXT)",
                 table
             ))
@@ -129,14 +132,14 @@ pub(crate) mod test {
             .unwrap();
 
         test.server
-            .execute(format!(
+            .execute_checked(format!(
                 "INSERT INTO {table} (value) SELECT 'some random text' FROM generate_series(1, 100000)"
             ))
             .await
             .unwrap();
 
         test.server
-            .execute(format!(
+            .execute_checked(format!(
                 "CREATE PUBLICATION {} FOR TABLE {}",
                 test.publication,
                 test.tables.join(", "),

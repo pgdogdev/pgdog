@@ -879,20 +879,22 @@ mod test {
     async fn test_valid_pk() {
         crate::logger();
         let mut s = test_server().await;
-        s.execute("BEGIN").await.unwrap();
-        s.execute("CREATE TABLE public.valid_test_pk (id BIGSERIAL PRIMARY KEY, name TEXT)")
-            .await
-            .unwrap();
+        s.execute_checked("BEGIN").await.unwrap();
+        s.execute_checked(
+            "CREATE TABLE public.valid_test_pk (id BIGSERIAL PRIMARY KEY, name TEXT)",
+        )
+        .await
+        .unwrap();
         assert!(load_table(&mut s, "valid_test_pk").await.valid().is_ok());
-        s.execute("ROLLBACK").await.unwrap();
+        s.execute_checked("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]
     async fn test_valid_no_pk() {
         crate::logger();
         let mut s = test_server().await;
-        s.execute("BEGIN").await.unwrap();
-        s.execute("CREATE TABLE public.valid_test_nopk (id BIGINT, name TEXT)")
+        s.execute_checked("BEGIN").await.unwrap();
+        s.execute_checked("CREATE TABLE public.valid_test_nopk (id BIGINT, name TEXT)")
             .await
             .unwrap();
         assert!(matches!(
@@ -902,35 +904,37 @@ mod test {
                 ..
             })
         ));
-        s.execute("ROLLBACK").await.unwrap();
+        s.execute_checked("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]
     async fn test_valid_replica_identity_full() {
         crate::logger();
         let mut s = test_server().await;
-        s.execute("BEGIN").await.unwrap();
-        s.execute("CREATE TABLE public.valid_test_full (id BIGINT, name TEXT)")
+        s.execute_checked("BEGIN").await.unwrap();
+        s.execute_checked("CREATE TABLE public.valid_test_full (id BIGINT, name TEXT)")
             .await
             .unwrap();
-        s.execute("ALTER TABLE valid_test_full REPLICA IDENTITY FULL")
+        s.execute_checked("ALTER TABLE valid_test_full REPLICA IDENTITY FULL")
             .await
             .unwrap();
         let table = load_table(&mut s, "valid_test_full").await;
         assert_eq!(table.identity.identity, "f");
         assert!(table.valid().is_ok());
-        s.execute("ROLLBACK").await.unwrap();
+        s.execute_checked("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]
     async fn test_valid_replica_identity_nothing() {
         crate::logger();
         let mut s = test_server().await;
-        s.execute("BEGIN").await.unwrap();
-        s.execute("CREATE TABLE public.valid_test_nothing (id BIGSERIAL PRIMARY KEY, name TEXT)")
-            .await
-            .unwrap();
-        s.execute("ALTER TABLE valid_test_nothing REPLICA IDENTITY NOTHING")
+        s.execute_checked("BEGIN").await.unwrap();
+        s.execute_checked(
+            "CREATE TABLE public.valid_test_nothing (id BIGSERIAL PRIMARY KEY, name TEXT)",
+        )
+        .await
+        .unwrap();
+        s.execute_checked("ALTER TABLE valid_test_nothing REPLICA IDENTITY NOTHING")
             .await
             .unwrap();
         let table = load_table(&mut s, "valid_test_nothing").await;
@@ -942,27 +946,29 @@ mod test {
                 ..
             })
         ));
-        s.execute("ROLLBACK").await.unwrap();
+        s.execute_checked("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]
     async fn test_valid_replica_identity_using_index() {
         crate::logger();
         let mut s = test_server().await;
-        s.execute("BEGIN").await.unwrap();
-        s.execute("CREATE TABLE public.valid_test_idx (email TEXT NOT NULL, name TEXT)")
+        s.execute_checked("BEGIN").await.unwrap();
+        s.execute_checked("CREATE TABLE public.valid_test_idx (email TEXT NOT NULL, name TEXT)")
             .await
             .unwrap();
-        s.execute("CREATE UNIQUE INDEX valid_test_idx_uidx ON valid_test_idx (email)")
+        s.execute_checked("CREATE UNIQUE INDEX valid_test_idx_uidx ON valid_test_idx (email)")
             .await
             .unwrap();
-        s.execute("ALTER TABLE valid_test_idx REPLICA IDENTITY USING INDEX valid_test_idx_uidx")
-            .await
-            .unwrap();
+        s.execute_checked(
+            "ALTER TABLE valid_test_idx REPLICA IDENTITY USING INDEX valid_test_idx_uidx",
+        )
+        .await
+        .unwrap();
         let table = load_table(&mut s, "valid_test_idx").await;
         assert_eq!(table.identity.identity, "i");
         assert!(table.valid().is_ok());
-        s.execute("ROLLBACK").await.unwrap();
+        s.execute_checked("ROLLBACK").await.unwrap();
     }
 
     // -------------------------------------------------------------------

@@ -282,7 +282,7 @@ impl ReplicationSlot<Temporary> {
         let mut server = self.connect_for_creation().await?;
 
         server
-            .execute("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
+            .execute_checked("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
             .await?;
 
         let create_slot = format!(
@@ -907,14 +907,16 @@ mod test {
             let mut server = test_server().await;
 
             server
-                .execute("CREATE TABLE IF NOT EXISTS public.test_slot_replication(id BIGINT)")
+                .execute_checked(
+                    "CREATE TABLE IF NOT EXISTS public.test_slot_replication(id BIGINT)",
+                )
                 .await
                 .unwrap();
             let _ = server
-                .execute("DROP PUBLICATION test_slot_replication")
+                .execute_checked("DROP PUBLICATION test_slot_replication")
                 .await;
             server
-            .execute(
+            .execute_checked(
                 "CREATE PUBLICATION test_slot_replication FOR TABLE public.test_slot_replication",
             )
             .await
@@ -937,7 +939,7 @@ mod test {
             let handle = spawn(async move {
                 stream.start_replication().await?;
                 server
-                    .execute("INSERT INTO test_slot_replication (id) VALUES (1)")
+                    .execute_checked("INSERT INTO test_slot_replication (id) VALUES (1)")
                     .await?;
 
                 loop {

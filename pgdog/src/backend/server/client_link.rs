@@ -62,7 +62,7 @@ impl<'a> ClientLinkRequest<'a> {
         let state = self.calculate_sync(&server.client_params);
         server.mark_dirty(state.is_dirty());
 
-        let messages = match server.execute_batch(state.queries()).await {
+        let messages = match server.execute_checked(state.queries()).await {
             Ok(messages) => messages,
             Err(err) => {
                 if !server.error() {

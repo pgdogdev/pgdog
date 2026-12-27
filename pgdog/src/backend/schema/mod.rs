@@ -288,7 +288,7 @@ mod test {
     async fn test_schema() {
         let pool = pool();
         let mut conn = pool.get(&Request::default()).await.unwrap();
-        conn.execute("DROP SCHEMA IF EXISTS pgdog CASCADE")
+        conn.execute_checked("DROP SCHEMA IF EXISTS pgdog CASCADE")
             .await
             .unwrap();
         let _schema = Schema::load(&mut conn).await.unwrap();

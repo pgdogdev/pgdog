@@ -43,7 +43,7 @@ async fn bind_transaction_end(sql: &str) {
 
     let mut server = cluster.primary(0, &LbRequest::default()).await.unwrap();
     let cleanup = server
-        .execute(format!("DELETE FROM sharded WHERE id = {id}"))
+        .execute_checked(format!("DELETE FROM sharded WHERE id = {id}"))
         .await
         .unwrap();
     let deleted = cleanup

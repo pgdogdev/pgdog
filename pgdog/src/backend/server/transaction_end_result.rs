@@ -18,13 +18,8 @@ impl TransactionEndResult {
                 let row = DataRow::from_bytes(message.to_bytes())?;
                 self.lsn = Some(
                     row.get::<Lsn>(0, Format::Text)
-                        .ok_or(Error::Type(pgdog_postgres_types::Error::NotPgLsn))?,
+                        .ok_or_else(|| Error::Type(pgdog_postgres_types::Error::NotPgLsn))?,
                 );
-            }
-            'E' => {
-                return Err(Error::ExecutionError(Box::new(ErrorResponse::try_from(
-                    message,
-                )?)));
             }
             _ => (),
         }

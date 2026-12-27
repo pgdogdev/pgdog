@@ -265,11 +265,11 @@ impl DataSync<'_> {
         // Sets it to use the same snapshot as the slot (thus, maintaining the same view
         // as the table)
         server
-            .execute("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
+            .execute_checked("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
             .await?;
 
         let set_transaction_snapshot = format!("SET TRANSACTION SNAPSHOT '{slot_snapshot}'");
-        server.execute(set_transaction_snapshot).await?;
+        server.execute_checked(set_transaction_snapshot).await?;
 
         // The initial COPY
         publisher::copy::start(&mut server, stmt, slot_index).await?;
@@ -350,7 +350,7 @@ mod test {
             "DROP PUBLICATION IF EXISTS publication_no_pk_validation",
             "CREATE PUBLICATION publication_no_pk_validation FOR TABLE publication_test_no_pk, publication_test_no_pk_2, publication_test_no_pk_3",
         ] {
-            server.execute(*ddl).await.unwrap();
+            server.execute_checked(*ddl).await.unwrap();
         }
 
         let source = Cluster::new_test(&config());
@@ -382,7 +382,7 @@ mod test {
             "DROP TABLE IF EXISTS publication_test_no_pk_2",
             "DROP TABLE IF EXISTS publication_test_no_pk",
         ] {
-            server.execute(*ddl).await.unwrap();
+            server.execute_checked(*ddl).await.unwrap();
         }
     }
 
@@ -400,7 +400,7 @@ mod test {
             "DROP PUBLICATION IF EXISTS pub_full_identity_nothing_test",
             "CREATE PUBLICATION pub_full_identity_nothing_test FOR TABLE pub_test_nothing",
         ] {
-            server.execute(*ddl).await.unwrap();
+            server.execute_checked(*ddl).await.unwrap();
         }
 
         let source = Cluster::new_test(&config());
@@ -426,7 +426,7 @@ mod test {
             "DROP PUBLICATION IF EXISTS pub_full_identity_nothing_test",
             "DROP TABLE IF EXISTS pub_test_nothing",
         ] {
-            server.execute(*ddl).await.unwrap();
+            server.execute_checked(*ddl).await.unwrap();
         }
     }
 
@@ -436,7 +436,7 @@ mod test {
 
         let mut server = test_replication_server().await;
         server
-            .execute("DROP TABLE IF EXISTS public.data_sync_estimate")
+            .execute_checked("DROP TABLE IF EXISTS public.data_sync_estimate")
             .await
             .unwrap();
 
@@ -464,7 +464,7 @@ mod test {
         );
 
         server
-            .execute(
+            .execute_checked(
                 "CREATE TABLE public.data_sync_estimate (id BIGINT PRIMARY KEY, payload TEXT NOT NULL)",
             )
             .await
@@ -480,14 +480,14 @@ mod test {
         );
 
         server
-            .execute(
+            .execute_checked(
                 "INSERT INTO public.data_sync_estimate \
                  SELECT g, repeat('x', 500) FROM generate_series(1, 1000) g",
             )
             .await
             .unwrap();
         server
-            .execute("ANALYZE public.data_sync_estimate")
+            .execute_checked("ANALYZE public.data_sync_estimate")
             .await
             .unwrap();
         let after_insert = estimate_table(&table, &addr).await.unwrap();
@@ -499,14 +499,14 @@ mod test {
         );
 
         server
-            .execute(
+            .execute_checked(
                 "INSERT INTO public.data_sync_estimate \
                  SELECT g, repeat('y', 500) FROM generate_series(1001, 1500) g",
             )
             .await
             .unwrap();
         server
-            .execute("ANALYZE public.data_sync_estimate")
+            .execute_checked("ANALYZE public.data_sync_estimate")
             .await
             .unwrap();
         let after_more = estimate_table(&table, &addr).await.unwrap();
@@ -518,11 +518,11 @@ mod test {
         );
 
         server
-            .execute("DELETE FROM public.data_sync_estimate")
+            .execute_checked("DELETE FROM public.data_sync_estimate")
             .await
             .unwrap();
         server
-            .execute("ANALYZE public.data_sync_estimate")
+            .execute_checked("ANALYZE public.data_sync_estimate")
             .await
             .unwrap();
         let after_delete = estimate_table(&table, &addr).await.unwrap();
@@ -535,7 +535,7 @@ mod test {
         );
 
         server
-            .execute("DROP TABLE public.data_sync_estimate")
+            .execute_checked("DROP TABLE public.data_sync_estimate")
             .await
             .unwrap();
         assert!(

@@ -207,8 +207,14 @@ mod test {
         let role = format!("pgdog_cleanup_role_{}", std::process::id());
 
         let mut guard = pool.get(&Request::default()).await.unwrap();
-        guard.execute(format!("CREATE ROLE {role}")).await.unwrap();
-        guard.execute(format!("SET ROLE {role}")).await.unwrap();
+        guard
+            .execute_checked(format!("CREATE ROLE {role}"))
+            .await
+            .unwrap();
+        guard
+            .execute_checked(format!("SET ROLE {role}"))
+            .await
+            .unwrap();
         assert_eq!(identity(&mut guard).await, format!("pgdog,{role}"));
         guard.mark_dirty(true);
         drop(guard);
@@ -218,7 +224,7 @@ mod test {
         assert_eq!(identity(&mut guard).await, "pgdog,pgdog");
 
         guard
-            .execute(format!("SET SESSION AUTHORIZATION {role}"))
+            .execute_checked(format!("SET SESSION AUTHORIZATION {role}"))
             .await
             .unwrap();
         assert_eq!(identity(&mut guard).await, format!("{role},{role}"));
@@ -227,7 +233,10 @@ mod test {
 
         let mut guard = pool.get(&Request::default()).await.unwrap();
         assert_eq!(identity(&mut guard).await, "pgdog,pgdog");
-        guard.execute(format!("DROP ROLE {role}")).await.unwrap();
+        guard
+            .execute_checked(format!("DROP ROLE {role}"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -272,7 +281,7 @@ mod test {
         {
             let mut guard = pool.get(&Request::default()).await.unwrap();
 
-            guard.execute("BEGIN").await.unwrap();
+            guard.execute_checked("BEGIN").await.unwrap();
             assert!(guard.in_transaction());
 
             guard

@@ -186,7 +186,7 @@ mod test {
             "DROP PUBLICATION IF EXISTS pub_data_sync_leftover_rows",
             "CREATE PUBLICATION pub_data_sync_leftover_rows FOR TABLE data_sync_leftover_rows",
         ] {
-            server.execute(*ddl).await.unwrap();
+            server.execute_checked(*ddl).await.unwrap();
         }
 
         let cluster = Cluster::new_test(&config());
@@ -215,7 +215,7 @@ mod test {
         );
 
         server
-            .execute("INSERT INTO data_sync_leftover_rows VALUES (1)")
+            .execute_checked("INSERT INTO data_sync_leftover_rows VALUES (1)")
             .await
             .unwrap();
         assert!(
@@ -239,7 +239,7 @@ mod test {
             "DROP PUBLICATION IF EXISTS pub_data_sync_leftover_rows",
             "DROP TABLE IF EXISTS data_sync_leftover_rows",
         ] {
-            server.execute(*ddl).await.unwrap();
+            server.execute_checked(*ddl).await.unwrap();
         }
     }
 
@@ -256,7 +256,7 @@ mod test {
             "CREATE TABLE data_sync_partition_rows_p2 PARTITION OF data_sync_partition_rows FOR VALUES FROM (100) TO (200)",
             "CREATE PUBLICATION pub_data_sync_partition_rows FOR TABLE data_sync_partition_rows",
         ] {
-            server.execute(*ddl).await.unwrap();
+            server.execute_checked(*ddl).await.unwrap();
         }
 
         let cluster = Cluster::new_test(&config());
@@ -283,7 +283,7 @@ mod test {
         assert_eq!(p2.table.parent_name, "data_sync_partition_rows");
 
         server
-            .execute("INSERT INTO data_sync_partition_rows VALUES (150)")
+            .execute_checked("INSERT INTO data_sync_partition_rows VALUES (150)")
             .await
             .unwrap();
 
@@ -307,7 +307,7 @@ mod test {
             "DROP PUBLICATION IF EXISTS pub_data_sync_partition_rows",
             "DROP TABLE IF EXISTS data_sync_partition_rows",
         ] {
-            server.execute(*ddl).await.unwrap();
+            server.execute_checked(*ddl).await.unwrap();
         }
     }
 }

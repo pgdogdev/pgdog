@@ -367,9 +367,9 @@ mod test {
     async fn test_logical_publisher_queries() {
         let mut server = test_server().await;
 
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
         server
-            .execute(
+            .execute_checked(
                 "CREATE TABLE
             users_logical_pub_queries (
                 id BIGSERIAL PRIMARY KEY,
@@ -379,7 +379,7 @@ mod test {
             .await
             .unwrap();
         server
-            .execute(
+            .execute_checked(
                 "CREATE TABLE users_logical_pub_profiles (
             id BIGINT PRIMARY KEY,
             user_id BIGINT NOT NULL REFERENCES users_logical_pub_queries(id)
@@ -388,7 +388,7 @@ mod test {
             .await
             .unwrap();
         server
-            .execute(
+            .execute_checked(
                 "CREATE PUBLICATION
             users_logical_pub_queries
             FOR TABLE users_logical_pub_queries, users_logical_pub_profiles",
@@ -407,14 +407,14 @@ mod test {
                 .unwrap();
             assert_eq!(columns.len(), 2);
         }
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]
     async fn test_publication_tables_exclude_resharding_state_tables() {
         let mut server = test_server().await;
 
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
         for query in [
             "SELECT pg_advisory_xact_lock(hashtext('pgdog.resharding'))",
             "CREATE SCHEMA IF NOT EXISTS pgdog",
@@ -425,7 +425,7 @@ mod test {
             "CREATE PUBLICATION users_logical_pub_state
             FOR TABLE public.users_logical_pub_state, pgdog.pub_state_user, pgdog.resharding, pgdog.resharding_copy",
         ] {
-            server.execute(query).await.unwrap();
+            server.execute_checked(query).await.unwrap();
         }
 
         let tables = PublicationTable::load("users_logical_pub_state", &mut server)
@@ -439,16 +439,16 @@ mod test {
             names,
             ["pgdog.pub_state_user", "public.users_logical_pub_state"]
         );
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
     }
 
     /// Table with no unique index: must appear in missing set.
     #[tokio::test]
     async fn test_has_unique_index_no_index() {
         let mut server = test_server().await;
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
         server
-            .execute(
+            .execute_checked(
                 "CREATE TABLE huidx_no_index (
                     a TEXT,
                     b INTEGER
@@ -469,16 +469,16 @@ mod test {
             1,
             "expected missing: table has no unique index"
         );
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
     }
 
     /// Unique index on a NOT NULL column: must not appear in missing set.
     #[tokio::test]
     async fn test_has_unique_index_with_index() {
         let mut server = test_server().await;
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
         server
-            .execute(
+            .execute_checked(
                 "CREATE TABLE huidx_with_index (
                     a TEXT NOT NULL,
                     b INTEGER
@@ -487,7 +487,7 @@ mod test {
             .await
             .unwrap();
         server
-            .execute("CREATE UNIQUE INDEX ON huidx_with_index (a)")
+            .execute_checked("CREATE UNIQUE INDEX ON huidx_with_index (a)")
             .await
             .unwrap();
         let table = PublicationTable {
@@ -502,7 +502,7 @@ mod test {
             result.is_empty(),
             "expected not missing: NOT NULL unique key column is safe for ON CONFLICT dedup"
         );
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
     }
 
     /// Nullable unique index: must appear in missing set (NULLs are not distinct by default).
@@ -511,9 +511,9 @@ mod test {
     #[tokio::test]
     async fn test_has_unique_index_rejects_nullable_unique_column() {
         let mut server = test_server().await;
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
         server
-            .execute(
+            .execute_checked(
                 "CREATE TABLE huidx_nullable (
                     a TEXT,
                     b INTEGER
@@ -522,7 +522,7 @@ mod test {
             .await
             .unwrap();
         server
-            .execute("CREATE UNIQUE INDEX ON huidx_nullable (a)")
+            .execute_checked("CREATE UNIQUE INDEX ON huidx_nullable (a)")
             .await
             .unwrap();
         let table = PublicationTable {
@@ -538,7 +538,7 @@ mod test {
             1,
             "nullable unique column does not enforce NULL-vs-NULL conflict; must be missing"
         );
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
     }
 
     /// `NULLS NOT DISTINCT` unique index on nullable column: must not appear in missing set (PG15+).
@@ -547,9 +547,9 @@ mod test {
     #[tokio::test]
     async fn test_has_unique_index_accepts_nulls_not_distinct() {
         let mut server = test_server().await;
-        server.execute("BEGIN").await.unwrap();
+        server.execute_checked("BEGIN").await.unwrap();
         server
-            .execute(
+            .execute_checked(
                 "CREATE TABLE huidx_nulls_not_distinct (
                     a TEXT,
                     b INTEGER
@@ -558,7 +558,9 @@ mod test {
             .await
             .unwrap();
         server
-            .execute("CREATE UNIQUE INDEX ON huidx_nulls_not_distinct (a) NULLS NOT DISTINCT")
+            .execute_checked(
+                "CREATE UNIQUE INDEX ON huidx_nulls_not_distinct (a) NULLS NOT DISTINCT",
+            )
             .await
             .unwrap();
         let table = PublicationTable {
@@ -573,6 +575,6 @@ mod test {
             result.is_empty(),
             "NULLS NOT DISTINCT index prevents NULL-keyed duplicates; must not be missing"
         );
-        server.execute("ROLLBACK").await.unwrap();
+        server.execute_checked("ROLLBACK").await.unwrap();
     }
 }

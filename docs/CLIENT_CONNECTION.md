@@ -300,7 +300,7 @@ flowchart TD
     C -->|clean| G[no queries]
     D & E & F & G --> H[drain if out of sync]
     H --> I[rollback if in tx]
-    I --> J[execute_batch]
+    I --> J[execute_checked]
     J --> K[Pool::checkin]
     K --> L{still healthy?}
     L -->|yes + waiter| M[send to waiter]
@@ -316,7 +316,7 @@ flowchart TD
    - always: `server.ensure_prepared_capacity()` selects statements to CLOSE to stay within the limit.
 2. **`Server::drain()`** in [`backend/server.rs`](../pgdog/src/backend/server.rs) — discards buffered Postgres data if the connection is out of sync.
 3. **`Server::rollback()`** in [`backend/server.rs`](../pgdog/src/backend/server.rs) — sends `ROLLBACK` if a transaction is open.
-4. **`Server::execute_batch()`** in [`backend/server.rs`](../pgdog/src/backend/server.rs) — runs the cleanup queries.
+4. **`Server::execute_checked()`** in [`backend/server.rs`](../pgdog/src/backend/server.rs) runs the cleanup queries.
 5. **`Server::sync_prepared_statements()`** in [`backend/server.rs`](../pgdog/src/backend/server.rs) — reconciles the local cache against `pg_prepared_statements`.
 6. **`Pool::checkin(server)`** → `Inner::maybe_check_in()` in [`backend/pool/inner.rs`](../pgdog/src/backend/pool/inner.rs):
    - Removes the entry from `Taken` ([`backend/pool/taken.rs`](../pgdog/src/backend/pool/taken.rs)).

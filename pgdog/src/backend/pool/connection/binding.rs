@@ -242,13 +242,13 @@ impl Binding {
         let mut result = vec![];
         match self {
             Binding::Direct(server) => {
-                result.extend(server.execute(query).await?);
+                result.extend(server.execute_checked(query).await?);
             }
 
             Binding::MultiShard(servers) => {
                 let futures = servers
                     .iter_mut()
-                    .map(|server| server.execute(query.clone()));
+                    .map(|server| server.execute_checked(query.clone()));
                 let results = join_all(futures).await;
 
                 for server_result in results {

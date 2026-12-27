@@ -633,7 +633,7 @@ mod test {
         let user = "pgdog_test_origin_denied";
         let mut test = Test::new("denied").await;
         test.admin
-            .execute(format!("DROP ROLE IF EXISTS {user}"))
+            .execute_checked(format!("DROP ROLE IF EXISTS {user}"))
             .await
             .unwrap();
         test.admin

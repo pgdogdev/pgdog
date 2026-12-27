@@ -159,7 +159,7 @@ impl ShardRestore {
         statement: &Statement,
         ignore_errors: bool,
     ) -> Result<StatementOutcome, SchemaSyncError> {
-        let Err(err) = self.primary.execute(&statement.sql).await else {
+        let Err(err) = self.primary.execute_checked(&statement.sql).await else {
             return Ok(StatementOutcome::Applied);
         };
 

@@ -583,7 +583,7 @@ mod test {
         pool.get(&Request::default())
             .await
             .unwrap()
-            .execute("SELECT pg_logical_emit_message(true, 'pgdog', 'lsn_wait')")
+            .execute_checked("SELECT pg_logical_emit_message(true, 'pgdog', 'lsn_wait')")
             .await
             .unwrap();
 
