@@ -34,6 +34,7 @@ pub(crate) mod binding;
 pub(crate) mod binding_test;
 pub(crate) mod buffer;
 pub(crate) mod cluster_connection;
+pub(crate) mod connect_result;
 pub(crate) mod direct;
 pub(crate) mod linked_server;
 pub(crate) mod mirror;
@@ -43,6 +44,7 @@ pub(crate) mod transaction;
 use aggregate::Aggregates;
 use binding::Binding;
 use cluster_connection::ClusterConnection;
+pub(crate) use connect_result::ConnectResult;
 pub(crate) use direct::DirectBinding;
 pub(crate) use linked_server::LinkedServer;
 pub(crate) use transaction::TransactionBinding;
@@ -148,11 +150,14 @@ impl Connection {
     pub(crate) async fn commit_transaction(
         &mut self,
         record_lsn: bool,
+        rollback: bool,
     ) -> Result<TransactionEndResult, Error> {
         Ok(match self.binding {
-            Binding::Direct(ref mut direct) => direct.commit_transaction(record_lsn).await?,
+            Binding::Direct(ref mut direct) => {
+                direct.commit_transaction(record_lsn, rollback).await?
+            }
             Binding::MultiShard(ref mut multi) => {
-                multi.commit_transaction().await?;
+                multi.commit_transaction(rollback).await?;
                 // TODO: Shards will have different LSNs, and they don't
                 // have any meanining between each other. We need a global
                 // LSN for all shards to enforce read-after-write guarantees
@@ -174,10 +179,8 @@ impl Connection {
         &mut self,
         request: &LbRequest<'_>,
         route: &Route,
-    ) -> Result<(), Error> {
-        self.ensure_connected(request, route).await?;
-
-        Ok(())
+    ) -> Result<ConnectResult, Error> {
+        self.ensure_connected(request, route).await
     }
 
     /// Check that we are connected to all required shards to serve this route.
@@ -199,18 +202,16 @@ impl Connection {
         &mut self,
         request: &LbRequest<'_>,
         route: &Route,
-    ) -> Result<(), Error> {
+    ) -> Result<ConnectResult, Error> {
         if matches!(
             self.binding,
             Binding::NotConnected | Binding::Transaction(_)
         ) {
-            self.connect_internal(request, route).await?;
+            self.connect_internal(request, route).await
         } else {
             use multi_shard::MultiShardUpgrade;
-            MultiShardUpgrade::new(self).upgrade(request, route).await?;
+            MultiShardUpgrade::new(self).upgrade(request, route).await
         }
-
-        Ok(())
     }
 
     /// Send client request to mirrors.
@@ -239,7 +240,7 @@ impl Connection {
         &mut self,
         request: &LbRequest<'_>,
         route: &Route,
-    ) -> Result<(), Error> {
+    ) -> Result<ConnectResult, Error> {
         // Start a transaction on the server(s) if client started one.
         let (is_read, transaction_stmt) =
             if let Binding::Transaction(ref mut transaction) = self.binding {
@@ -297,7 +298,7 @@ impl Connection {
             ));
         }
 
-        Ok(())
+        Ok(ConnectResult::new(is_read))
     }
 
     /// Get server parameters.

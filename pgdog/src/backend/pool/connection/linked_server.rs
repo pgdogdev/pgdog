@@ -115,11 +115,9 @@ pub(crate) mod test {
         let linked = link.link_client(request).await.unwrap();
 
         assert_eq!(linked.executed_stmts, 1);
-        assert!(linked.lsn.is_none());
 
         let linked = link.link_client(request).await.unwrap();
 
         assert_eq!(linked.executed_stmts, 0);
-        assert!(linked.lsn.is_none());
     }
 }

@@ -23,6 +23,7 @@ impl QueryEngine {
                 command = command.with_parameter_status(status, None);
             }
             self.backend.end_transaction();
+            self.transaction_markers.end_transaction().await?;
             context.transaction = None; // Clear transaction state
         }
 
@@ -46,71 +47,41 @@ impl QueryEngine {
         client_request: &ClientRequest,
         rollback: bool,
     ) -> Result<(), Error> {
-        self.backend.transaction_complete(rollback);
-        let cluster = self.backend.cluster()?;
-
-        // If we experienced an error and client
-        // tries to commit transaction anyway,
-        // we rollback to prevent cross-shard inconsistencies.
-        if context.in_error() && !rollback {
-            self.temp_tables.finish_transaction(true);
-            self.backend.execute("ROLLBACK").await?;
-
-            // Update stats.
-            let now = Instant::now();
-            self.stats.query(now);
-            self.stats.transaction(true, now);
-
-            // Disconnect from servers.
-            self.cleanup_backend(context).await?;
-
-            // Tell client we finished the transaction.
-            self.end_not_connected(context, client_request, true)
-                .await?;
-
-            return Ok(());
-        }
+        context.rollback = rollback;
 
         // 2pc is used for cross-shard writes and is not needed for rollbacks.
-        let two_pc = cluster.two_pc_enabled()
+        let two_pc = self.backend.cluster()?.two_pc_enabled()
             && client_request.route().is_write()
             && !rollback
             && context.transaction().map(|t| t.write()).unwrap_or(false)
             && self.backend.connected_servers() > 1;
 
-        self.temp_tables.finish_transaction(rollback);
-
         if two_pc {
             self.end_two_pc(false).await?;
-
-            // Update stats.
-            let now = Instant::now();
-            self.stats.query(now);
-            self.stats.transaction(true, now);
-
-            // Disconnect from servers.
-            self.cleanup_backend(context).await?;
-
-            // Tell client we finished the transaction.
-            self.end_not_connected(context, client_request, false)
-                .await?;
         } else {
-            if rollback {
-                self.notify_buffer.clear();
-            }
-            context.rollback = rollback;
+            let result = self
+                .backend
+                .commit_transaction(self.transaction_markers.has_markers(), rollback)
+                .await?;
 
-            self.backend.commit_transaction(false).await?;
-
-            // TODO:
-            // 1. Update transaction stats previously done by handle ready for query
-            // 2. Respond to the client using fake responder.
-
-            // self.backend().commit_trn
-            // self.execute(context, client_request, None).await?;
+            self.transaction_markers.set_lsn(result.lsn);
         }
 
-        Ok(())
+        self.backend.transaction_complete(rollback);
+        self.temp_tables.finish_transaction(rollback);
+        self.sync_lock();
+
+        let now = self
+            .backend
+            .take_last_query_exec_time()
+            .filter(|time| *time >= context.query_start)
+            .unwrap_or_else(Instant::now);
+        self.stats.query(now);
+        self.stats.transaction(two_pc, now);
+
+        self.cleanup_backend(context).await?;
+        self.end_not_connected(context, client_request, rollback)
+            .await
     }
 
     pub(super) async fn end_two_pc(&mut self, rollback: bool) -> Result<(), Error> {

@@ -158,7 +158,9 @@ impl QueryEngine {
             Ok(()) => {
                 let command = self.router.command();
                 client_request.route = Some(command.route().clone());
-                trace!("routing {:#?} to {:#?}", client_request.messages, command,);
+
+                trace!("routing {:#?} to {:#?}", client_request.messages, command);
+
                 match projection::finalize_after_route(
                     client_request,
                     &cluster.schema(),

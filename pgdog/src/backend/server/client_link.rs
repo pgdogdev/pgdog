@@ -1,4 +1,4 @@
-use crate::{backend::server::sync_state::ClientServerSyncState, frontend::router::Route};
+use crate::backend::server::sync_state::ClientServerSyncState;
 
 use super::*;
 
@@ -7,7 +7,6 @@ pub(crate) struct ClientLinkRequest<'a> {
     pub(crate) id: FrontendPid,
     pub(crate) params: &'a ParameterStore,
     pub(crate) transaction_start: Option<&'a str>,
-    pub(crate) record_lsn: bool,
 }
 
 impl<'a> ClientLinkRequest<'a> {
@@ -16,13 +15,7 @@ impl<'a> ClientLinkRequest<'a> {
             id,
             params,
             transaction_start: None,
-            record_lsn: false,
         }
-    }
-
-    pub(crate) fn update_from_route(mut self, route: &Route) -> Self {
-        self.record_lsn = route.transaction_marker.is_some();
-        self
     }
 
     /// Use the binding's buffered transaction when the request has no explicit start.
@@ -39,7 +32,7 @@ impl<'a> ClientLinkRequest<'a> {
         let transaction_sync = sync.transaction_sync();
 
         if !sync.is_empty() {
-            queries.extend(sync.queries_iter().map(|query| query.clone()));
+            queries.extend(sync.queries_iter().cloned());
         }
 
         if let Some(transaction_start) = self.transaction_start {
@@ -56,12 +49,8 @@ impl<'a> ClientLinkRequest<'a> {
         let set_multi = self.params.set_multi_queries();
 
         if !set_multi.is_empty() {
-            // TODO(lev): This assumes all set multi statements are sent using the simple protocol.
-            queries.extend(set_multi.into_iter().map(|query| Query::new(query.query())));
-        }
-
-        if self.record_lsn {
-            queries.push(Query::new("SELECT pg_current_wal_lsn()"));
+            // INVARIANT: We check in the parser that SET TRANSACTION is set via simple protocol.
+            queries.extend(set_multi.iter().map(|query| Query::new(query.query())));
         }
 
         ClientServerSyncState { queries, sync }
@@ -84,7 +73,7 @@ impl<'a> ClientLinkRequest<'a> {
             }
         };
 
-        let result = ClientLinkResult::parse(&messages)?;
+        let result = ClientLinkResult::parse(&messages);
 
         // Sync completed successfully.
         server.client_params.sync_complete(state.sync);

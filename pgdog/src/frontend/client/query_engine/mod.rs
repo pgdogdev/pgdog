@@ -8,7 +8,7 @@ use crate::{
         prepared_statements::Error as PreparedStatementError,
         router::{Route, parser::Shard},
     },
-    net::{ErrorResponse, Message, Parameters},
+    net::{ErrorResponse, Message, Parameters, ProtocolMessage},
     state::State,
 };
 use tokio_util::sync::CancellationToken;
@@ -43,6 +43,7 @@ mod temp_table;
 mod test;
 #[cfg(test)]
 mod testing;
+mod transaction_markers;
 pub(crate) mod two_pc;
 
 use self::query::ExplainResponseState;
@@ -54,6 +55,7 @@ pub(crate) use result::QueryEngineResult;
 pub(crate) use split::Pipeline;
 pub(in crate::frontend) use temp_table::TempTableChange;
 use temp_table::TempTables;
+use transaction_markers::TransactionMarkers;
 use two_pc::TwoPc;
 pub(crate) use two_pc::phase::TwoPcPhase;
 pub(crate) use two_pc::*;
@@ -73,6 +75,7 @@ pub(crate) struct QueryEngine {
     pending_explain: Option<ExplainResponseState>,
     hooks: QueryEngineHooks,
     advisory_locks: AdvisoryLocks,
+    transaction_markers: TransactionMarkers,
     // The client requested we disable transaction mode temporarily.
     // They will remain pinned to their connection until they unpin manually
     // or disconnect.
@@ -98,14 +101,15 @@ impl QueryEngine {
             backend,
             comms: comms.clone(),
             hooks: QueryEngineHooks::new(),
-            stats: Stats::default(),
-            streaming: bool::default(),
+            stats: Default::default(),
+            streaming: Default::default(),
             defer_flush: false,
-            two_pc: TwoPc::default(),
-            notify_buffer: NotifyBuffer::default(),
+            two_pc: Default::default(),
+            notify_buffer: Default::default(),
             pending_explain: None,
             router: Router::default(),
-            advisory_locks: AdvisoryLocks::default(),
+            advisory_locks: Default::default(),
+            transaction_markers: Default::default(),
             manual_lock: false,
             temp_tables: Default::default(),
             result_row_counter: 0,
@@ -248,32 +252,38 @@ impl QueryEngine {
                 )
                 .await?
             }
-            Command::CommitTransaction { .. } => {
-                if self.backend.connected() {
-                    // Transaction control statements should be excluded from cross-shard checks.
-                    context.cross_shard_disabled = Some(false);
-                    self.end_connected(context, client_request, false).await?;
-                } else {
-                    self.end_not_connected(context, client_request, false)
-                        .await?
-                }
-
-                if client_request.is_executable() && context.params.commit() {
-                    self.comms.update_params(context.params);
-                }
+            Command::CommitTransaction { .. } | Command::RollbackTransaction { .. }
+                if !client_request.messages.iter().any(|message| {
+                    matches!(
+                        message,
+                        ProtocolMessage::Query(_) | ProtocolMessage::Execute(_)
+                    )
+                }) =>
+            {
+                // Preparing or binding transaction control does not execute it.
+                self.fake_command_response(
+                    context,
+                    &client_request.messages,
+                    &fake::FakeResponse::new([]),
+                )
+                .await?;
             }
-            Command::RollbackTransaction { .. } => {
+            Command::CommitTransaction { .. } | Command::RollbackTransaction { .. } => {
+                // A COMMIT in an aborted transaction must roll back every shard.
+                let rollback =
+                    matches!(command, Command::RollbackTransaction { .. }) || context.in_error();
                 if self.backend.connected() {
-                    // Transaction control statements should be excluded from cross-shard checks.
-                    context.cross_shard_disabled = Some(false);
-                    self.end_connected(context, client_request, true).await?;
+                    self.end_connected(context, client_request, rollback)
+                        .await?;
                 } else {
-                    self.end_not_connected(context, client_request, true)
-                        .await?
+                    self.end_not_connected(context, client_request, rollback)
+                        .await?;
                 }
 
-                if client_request.is_executable() {
+                if rollback {
                     context.params.rollback();
+                } else if context.params.commit() {
+                    self.comms.update_params(context.params);
                 }
             }
             Command::Query(_) if client_request.is_healthcheck() => {

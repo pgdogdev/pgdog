@@ -108,7 +108,6 @@ pub(crate) mod test {
         let result = binding.link_client(request).await.unwrap();
 
         assert_eq!(result.executed_stmts, 1, "only BEGIN is executed");
-        assert!(result.lsn.is_none());
         assert!(binding.server.in_transaction());
         assert!(binding.server.in_sync());
     }

@@ -131,8 +131,7 @@ async fn test_connection_upgrade() {
 
     let mut connection = test_connection();
     let params = ParameterStore::new(new_test("test_connection_connect_upgrade"));
-    let mut request = ClientLinkRequest::new(FrontendPid::new(), &params);
-    request.record_lsn = true;
+    let request = ClientLinkRequest::new(FrontendPid::new(), &params);
 
     connection
         .connect(&LbRequest::default(), &route(Shard::Direct(0), true))
@@ -143,7 +142,6 @@ async fn test_connection_upgrade() {
     assert!(!connection.in_buffered_transaction());
 
     let direct = connection.link_client(request).await.unwrap();
-    assert!(direct.lsn.is_some());
 
     if let Binding::Direct(ref mut direct) = connection.binding {
         assert!(
@@ -160,12 +158,10 @@ async fn test_connection_upgrade() {
         .unwrap();
     assert_eq!(2, connection.connected_servers());
     let upgraded = connection.link_client(request).await.unwrap();
-    assert!(upgraded.lsn.is_some());
     assert_eq!(upgraded.executed_stmts, direct.executed_stmts);
 
     let repeated = connection.link_client(request).await.unwrap();
     assert_eq!(repeated.executed_stmts, 0);
-    assert!(repeated.lsn.is_none());
 
     if let Binding::MultiShard(ref mut multi) = connection.binding {
         for server in multi.iter_mut() {

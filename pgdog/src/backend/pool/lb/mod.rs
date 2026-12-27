@@ -507,13 +507,13 @@ impl LoadBalancer {
         request: &LbRequest<'_>,
         state: &mut LbRequestState<'_>,
     ) -> bool {
-        if let Some(marker) = request.transaction_marker {
-            if let Some(write_lsn) = transaction_marker::MARKERS.lsn(marker) {
-                state.candidates.retain(|target| {
-                    target.role() == Role::Primary || target.reached_lsn(write_lsn.lsn)
-                });
-                return true;
-            }
+        if let Some(marker) = request.transaction_marker
+            && let Some(write_lsn) = transaction_marker::MARKERS.lsn(marker)
+        {
+            state.candidates.retain(|target| {
+                target.role() == Role::Primary || target.reached_lsn(write_lsn.lsn)
+            });
+            return true;
         }
 
         false

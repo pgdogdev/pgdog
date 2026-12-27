@@ -694,27 +694,21 @@ impl Server {
         request.execute(self).await
     }
 
-    /// Commit a transaction on this server.
+    /// Finish the transaction, optionally sampling the LSN after a commit.
     pub(crate) async fn commit_transaction(
         &mut self,
         record_lsn: bool,
+        rollback: bool,
     ) -> Result<TransactionEndResult, Error> {
-        let mut result = TransactionEndResult::default();
-
-        if !record_lsn {
-            self.send_one(&Query::new("COMMIT").into()).await?;
-            self.flush().await?;
-        } else {
-            self.send_one(&Query::new("COMMIT").into()).await?;
-            self.send_one(&Query::new("SELECT pg_current_wal_lsn()").into())
-                .await?;
-
-            while self.has_more_messages() {
-                let message = self.read().await?;
-                result.handle(message)?;
-            }
+        let mut queries = vec![Query::new(if rollback { "ROLLBACK" } else { "COMMIT" })];
+        if record_lsn && !rollback {
+            queries.push(Query::new("SELECT pg_current_wal_lsn()"));
         }
 
+        let mut result = TransactionEndResult::default();
+        for message in self.execute_batch(queries).await? {
+            result.handle(message)?;
+        }
         Ok(result)
     }
 
@@ -2490,14 +2484,9 @@ pub(crate) mod test {
         )));
         let mut request = ClientLinkRequest::new(FrontendPid::new(), &params);
         request.transaction_start = Some("BEGIN");
-        request.record_lsn = true;
 
         let result = server.link_client(request).await?;
-        assert_eq!(
-            result.executed_stmts, 3,
-            "BEGIN, SET TRANSACTION and the LSN query"
-        );
-        assert!(result.lsn.is_some());
+        assert_eq!(result.executed_stmts, 2, "BEGIN, SET TRANSACTION");
         server.rollback().await?;
         Ok(())
     }

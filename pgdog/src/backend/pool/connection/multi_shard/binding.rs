@@ -140,7 +140,6 @@ impl MultiBinding {
         for shard in join_all(futures).await {
             let shard = shard?;
             result.executed_stmts = result.executed_stmts.max(shard.executed_stmts);
-            result.lsn = result.lsn.max(shard.lsn);
         }
 
         Ok(result)
@@ -188,11 +187,12 @@ impl MultiBinding {
 
     pub(in crate::backend::pool::connection) async fn commit_transaction(
         &mut self,
+        rollback: bool,
     ) -> Result<(), Error> {
         let futures = self
             .servers
             .iter_mut()
-            .map(|server| server.commit_transaction(false))
+            .map(|server| server.commit_transaction(false, rollback))
             .collect::<Vec<_>>();
 
         for future in join_all(futures).await {
@@ -537,7 +537,6 @@ pub(crate) mod test {
             result.executed_stmts, 2,
             "each shard executes SET application_name and BEGIN"
         );
-        assert!(result.lsn.is_none());
         assert!(
             binding.servers.iter().all(|server| server.in_transaction()),
             "link_client starts transaction"
@@ -548,7 +547,6 @@ pub(crate) mod test {
         );
         let result = binding.link_client(request).await.unwrap();
         assert_eq!(result.executed_stmts, 0, "link_client is idempotent");
-        assert!(result.lsn.is_none());
 
         assert!(
             binding.required_shards_connected(

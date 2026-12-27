@@ -127,8 +127,7 @@ impl QueryParser {
                     .router_context
                     .comment
                     .as_ref()
-                    .map(|comment| comment.txn_id.clone())
-                    .flatten();
+                    .and_then(|comment| comment.txn_id.clone());
 
                 if route.is_cross_shard() && context.shards == 1 {
                     context

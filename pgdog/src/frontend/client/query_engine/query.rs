@@ -76,6 +76,10 @@ impl QueryEngine {
 
         self.hooks.after_connected(context, &self.backend)?;
 
+        // Record transaction marker, if any set.
+        self.transaction_markers
+            .check_for_marker(client_request.route());
+
         // Set response format.
         for msg in &client_request.messages {
             if let ProtocolMessage::Bind(bind) = msg {
@@ -430,6 +434,7 @@ impl QueryEngine {
 
         if !context.in_transaction() {
             self.stats.transaction(two_pc_auto, now);
+            self.transaction_markers.end_transaction().await?;
         }
 
         Ok(())

@@ -35,11 +35,14 @@ async fn test_transaction_marker_records_lsn() {
 
     let query = Query::new(format!("/* pgdog_txn_id: {marker} */ SELECT 42"));
     select_in_transaction(&mut client, "BEGIN", query).await;
-    let recorded = MARKERS.lsn(marker).expect("transaction marker LSN");
-    assert!(recorded > Lsn::default());
+    assert!(MARKERS.lsn(marker).is_none());
 
     client.send_simple(Query::new("COMMIT")).await;
     client.read_until('Z').await.expect("transaction committed");
+    let recorded = MARKERS
+        .lsn(marker)
+        .expect("transaction marker LSN after commit");
+    assert!(recorded > Lsn::default());
 }
 
 #[tokio::test]

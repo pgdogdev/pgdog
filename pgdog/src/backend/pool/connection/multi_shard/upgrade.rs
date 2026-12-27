@@ -28,13 +28,13 @@ impl<'a> MultiShardUpgrade<'a> {
         &mut self,
         request: &LbRequest<'_>,
         route: &Route,
-    ) -> Result<(), Error> {
+    ) -> Result<ConnectResult, Error> {
         // Don't switch to a replica or to a primary
         // between shard connection upgrades.
         let is_read = match self.connection.binding {
             Binding::Direct(ref server) => server.is_read,
             Binding::MultiShard(ref servers) => servers.is_read,
-            _ => return Ok(()),
+            _ => return Ok(ConnectResult::default()),
         };
 
         let MissingShards {
@@ -43,7 +43,7 @@ impl<'a> MultiShardUpgrade<'a> {
         } = self.missing_shards(route)?;
 
         if missing.is_empty() {
-            return Ok(());
+            return Ok(ConnectResult::default());
         }
 
         let servers = self
@@ -88,14 +88,14 @@ impl<'a> MultiShardUpgrade<'a> {
                 binding
             }
 
-            _ => return Ok(()),
+            _ => return Ok(ConnectResult::default()),
         };
 
         binding.sort();
 
         self.connection.binding = Binding::MultiShard(binding);
 
-        Ok(())
+        Ok(ConnectResult::new(is_read))
     }
 
     /// Compute shards required to serve the route,
