@@ -555,15 +555,15 @@ mod tests {
                 .await?;
             fixture.stop_with(true).await?;
 
-            let row: Option<String> = fixture
+            let rows: Vec<String> = fixture
                 .server
-                .fetch_one(format!(
+                .fetch_all(format!(
                     "SELECT val FROM {} ORDER BY id",
                     fixture.destination_table
                 ))
                 .await?;
-            if row.as_deref() != Some("before_stop") {
-                return Err(format!("destination has {row:?} after the drain stop").into());
+            if rows != ["before_stop"] {
+                return Err(format!("destination has {rows:?} after the drain stop").into());
             }
             Ok(())
         })
@@ -600,11 +600,9 @@ mod tests {
             if after.is_some() {
                 return Err("replication slot remains after shutdown".into());
             }
-            let row: Option<String> = fixture.server.fetch_one(query).await?;
-            if row.as_deref() != Some("committed") {
-                return Err(
-                    format!("committed destination row changed during shutdown: {row:?}").into(),
-                );
+            let rows: Vec<String> = fixture.server.fetch_all(query).await?;
+            if rows != ["committed"] {
+                return Err(format!("destination has {rows:?} after shutdown").into());
             }
             Ok(())
         })
