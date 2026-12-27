@@ -5,7 +5,6 @@ use std::{borrow::Cow, ops::Deref, slice, sync::Arc, time::Duration};
 use bytes::{BufMut, BytesMut};
 use pgdog_config::Tcp;
 use rustls_pki_types::ServerName;
-use smallvec::{SmallVec, smallvec};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -701,19 +700,30 @@ impl Server {
         record_lsn: bool,
         rollback: bool,
     ) -> Result<TransactionEndResult, Error> {
-        let mut queries: SmallVec<[Query; 2]> = smallvec![if rollback {
+        self.sending_request = true;
+        let query = if rollback {
             Query::new_rollback()
         } else {
             Query::new_commit()
-        }];
+        };
+        self.send_one(&query.into()).await?;
         if record_lsn && !rollback {
-            queries.push(Query::new_get_lsn());
+            self.send_one(&Query::new_get_lsn().into()).await?;
         }
+        self.flush().await?;
+        self.sending_request = false;
+        self.stats.state(State::ReceivingData);
 
         let mut result = TransactionEndResult::default();
-        for message in self.execute_batch(queries).await? {
-            result.handle(message)?;
+        let mut status = Ok(());
+        // Drain both queries even if the first one fails.
+        while self.has_more_messages() {
+            let message = self.read().await?;
+            if status.is_ok() {
+                status = result.handle(message);
+            }
         }
+        status?;
         Ok(result)
     }
 

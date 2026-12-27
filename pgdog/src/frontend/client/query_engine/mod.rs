@@ -8,7 +8,7 @@ use crate::{
         prepared_statements::Error as PreparedStatementError,
         router::{Route, parser::Shard},
     },
-    net::{ErrorResponse, Message, Parameters, ProtocolMessage},
+    net::{ErrorResponse, Message, Parameters},
     state::State,
 };
 use tokio_util::sync::CancellationToken;
@@ -267,13 +267,8 @@ impl QueryEngine {
                 // A COMMIT in an aborted transaction must roll back every shard.
                 let rollback =
                     matches!(command, Command::RollbackTransaction { .. }) || context.in_error();
-                if self.backend.connected() {
-                    self.end_connected(context, client_request, rollback)
-                        .await?;
-                } else {
-                    self.end_not_connected(context, client_request, rollback)
-                        .await?;
-                }
+                self.end_transaction(context, client_request, rollback)
+                    .await?;
 
                 if rollback {
                     context.params.rollback();

@@ -1,25 +1,29 @@
 use tokio::time::Instant;
 
-use crate::net::NoticeResponse;
+use crate::net::{NoticeResponse, ParameterStatus};
 
 use super::fake::{FakeCommand, FakeResponse};
 use super::*;
 
 impl QueryEngine {
-    pub(super) async fn end_not_connected(
+    pub(super) async fn end_transaction(
         &mut self,
         context: &mut QueryEngineContext<'_>,
         client_request: &ClientRequest,
         rollback: bool,
     ) -> Result<(), Error> {
-        let executable = client_request.is_executable();
-
         let mut command = FakeCommand::new(if rollback { "ROLLBACK" } else { "COMMIT" });
         if !context.in_transaction() {
             command = command.with_notice(NoticeResponse::from(ErrorResponse::no_transaction()));
         }
-        if executable {
-            for status in context.params.transaction_end_status(rollback) {
+        if client_request.is_executable() {
+            let statuses = if self.backend.connected() {
+                self.end_connected(context, client_request, rollback)
+                    .await?
+            } else {
+                context.params.transaction_end_status(rollback).collect()
+            };
+            for status in statuses {
                 command = command.with_parameter_status(status, None);
             }
             self.backend.transaction_ended();
@@ -41,12 +45,12 @@ impl QueryEngine {
         Ok(())
     }
 
-    pub(super) async fn end_connected(
+    async fn end_connected(
         &mut self,
         context: &mut QueryEngineContext<'_>,
         client_request: &ClientRequest,
         rollback: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<ParameterStatus>, Error> {
         context.rollback = rollback;
 
         // 2pc is used for cross-shard writes and is not needed for rollbacks.
@@ -56,8 +60,9 @@ impl QueryEngine {
             && context.transaction().map(|t| t.write()).unwrap_or(false)
             && self.backend.connected_servers() > 1;
 
-        if two_pc {
+        let mut statuses = if two_pc {
             self.end_two_pc(false).await?;
+            vec![]
         } else {
             let result = self
                 .backend
@@ -65,6 +70,15 @@ impl QueryEngine {
                 .await?;
 
             self.transaction_markers.set_lsn(result.lsn);
+            result.parameter_status
+        };
+
+        if statuses.is_empty() {
+            // Capture SET LOCAL changes before cleanup applies restored values.
+            statuses.extend(context.params.transaction_end_status(rollback));
+        } else {
+            // FakeResponse emits parameter changes in reverse order.
+            statuses.reverse();
         }
 
         self.backend.transaction_complete(rollback);
@@ -80,8 +94,7 @@ impl QueryEngine {
         self.stats.transaction(two_pc, now);
 
         self.cleanup_backend(context).await?;
-        self.end_not_connected(context, client_request, rollback)
-            .await
+        Ok(statuses)
     }
 
     pub(super) async fn end_two_pc(&mut self, rollback: bool) -> Result<(), Error> {
@@ -144,7 +157,7 @@ mod tests {
         client_request.messages.push(Query::new("COMMIT").into());
 
         let result = engine
-            .end_not_connected(&mut context, client_request, false)
+            .end_transaction(&mut context, client_request, false)
             .await;
         assert!(result.is_ok(), "end_transaction should succeed");
 

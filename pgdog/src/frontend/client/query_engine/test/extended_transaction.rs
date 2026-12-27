@@ -80,7 +80,7 @@ async fn begin_multiple_describes() {
     assert_eq!(rfq.status, 'T');
 }
 
-/// Deferred COMMIT with a statement Describe, driven through end_not_connected.
+/// Deferred COMMIT with a statement Describe.
 #[tokio::test]
 async fn commit_statement_describe() {
     let mut client = TestClient::new_replicas(Parameters::default()).await;
@@ -96,7 +96,7 @@ async fn commit_statement_describe() {
     let (mut context, client_request) = QueryEngineContext::new(&mut client.client);
     client
         .engine
-        .end_not_connected(&mut context, client_request, false)
+        .end_transaction(&mut context, client_request, false)
         .await
         .unwrap();
 
@@ -125,7 +125,7 @@ async fn rollback_without_transaction_describe() {
     let (mut context, client_request) = QueryEngineContext::new(&mut client.client);
     client
         .engine
-        .end_not_connected(&mut context, client_request, true)
+        .end_transaction(&mut context, client_request, true)
         .await
         .unwrap();
 

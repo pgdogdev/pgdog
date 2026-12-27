@@ -1,4 +1,5 @@
 use super::*;
+use smallvec::SmallVec;
 
 /// A request executed on a server connection: simple-protocol queries,
 /// or an extended-protocol message batch ending in a Sync.

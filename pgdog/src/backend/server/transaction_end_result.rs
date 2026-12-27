@@ -1,16 +1,19 @@
 use pgdog_stats::Lsn;
 
 use super::*;
-// use crate::net::{DataRow, ErrorResponse, Message, Protocol};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct TransactionEndResult {
     pub(crate) lsn: Option<Lsn>,
+    pub(crate) parameter_status: Vec<ParameterStatus>,
 }
 
 impl TransactionEndResult {
     pub(super) fn handle(&mut self, message: Message) -> Result<(), Error> {
         match message.code() {
+            'S' => self
+                .parameter_status
+                .push(ParameterStatus::from_bytes(message.to_bytes())?),
             'D' => {
                 let row = DataRow::from_bytes(message.to_bytes())?;
                 self.lsn = Some(
