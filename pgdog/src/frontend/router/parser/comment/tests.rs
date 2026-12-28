@@ -7,7 +7,6 @@ use crate::config::database::Role;
 use crate::frontend::router::sharding::ShardOrLookup;
 
 use super::super::Shard;
-use super::directive::{SHARDING_KEY, get_matched_value};
 use super::parse_edge_comment;
 
 fn test_schema() -> ShardingSchema {
@@ -72,66 +71,48 @@ fn test_invalid_or_missing_lsn_directive() {
 }
 
 #[test]
-fn test_sharding_key_regex() {
-    // Test unquoted integer
-    let comment = "/* pgdog_sharding_key: 123 */";
-    let caps = SHARDING_KEY.captures(comment);
-    assert!(caps.is_some());
-    assert_eq!(get_matched_value(&caps.unwrap()).unwrap(), "123");
+fn test_sharding_key_values() {
+    let schema = lookup_schema();
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    for (value, expected) in [
+        ("123", "123"),
+        ("user123", "user123"),
+        (uuid, uuid),
+        (r#""user with spaces""#, "user with spaces"),
+        ("'another user'", "another user"),
+        ("'pgdog_role: primary '", "pgdog_role: primary "),
+        (r#""550e8400-e29b-41d4-a716-446655440000""#, uuid),
+        ("'550e8400-e29b-41d4-a716-446655440000'", uuid),
+        ("  abc-123  ", "abc-123"),
+    ] {
+        let query = format!("/* pgdog_sharding_key: {value} */ SELECT 1");
+        let result = parse_edge_comment(&query, &schema).expect("valid sharding key");
+        assert_eq!(result.comment.sharding_key.as_deref(), Some(expected));
+        assert_eq!(result.comment.role, None);
+        assert_eq!(result.comment.label, None);
+    }
+}
 
-    // Test unquoted string
-    let comment = "/* pgdog_sharding_key: user123 */";
-    let caps = SHARDING_KEY.captures(comment);
-    assert!(caps.is_some());
-    assert_eq!(get_matched_value(&caps.unwrap()).unwrap(), "user123");
-
-    // Test unquoted UUID
-    let comment = "/* pgdog_sharding_key: 550e8400-e29b-41d4-a716-446655440000 */";
-    let caps = SHARDING_KEY.captures(comment);
-    assert!(caps.is_some());
-    assert_eq!(
-        get_matched_value(&caps.unwrap()).unwrap(),
-        "550e8400-e29b-41d4-a716-446655440000"
-    );
-
-    // Test double quoted string
-    let comment = r#"/* pgdog_sharding_key: "user with spaces" */"#;
-    let caps = SHARDING_KEY.captures(comment);
-    assert!(caps.is_some());
-    assert_eq!(
-        get_matched_value(&caps.unwrap()).unwrap(),
-        "user with spaces"
-    );
-
-    // Test single quoted string
-    let comment = "/* pgdog_sharding_key: 'another user' */";
-    let caps = SHARDING_KEY.captures(comment);
-    assert!(caps.is_some());
-    assert_eq!(get_matched_value(&caps.unwrap()).unwrap(), "another user");
-
-    // Test double quoted UUID
-    let comment = r#"/* pgdog_sharding_key: "550e8400-e29b-41d4-a716-446655440000" */"#;
-    let caps = SHARDING_KEY.captures(comment);
-    assert!(caps.is_some());
-    assert_eq!(
-        get_matched_value(&caps.unwrap()).unwrap(),
-        "550e8400-e29b-41d4-a716-446655440000"
-    );
-
-    // Test single quoted UUID
-    let comment = "/* pgdog_sharding_key: '550e8400-e29b-41d4-a716-446655440000' */";
-    let caps = SHARDING_KEY.captures(comment);
-    assert!(caps.is_some());
-    assert_eq!(
-        get_matched_value(&caps.unwrap()).unwrap(),
-        "550e8400-e29b-41d4-a716-446655440000"
-    );
-
-    // Test with spaces around key
-    let comment = "/* pgdog_sharding_key:   abc-123   */";
-    let caps = SHARDING_KEY.captures(comment);
-    assert!(caps.is_some());
-    assert_eq!(get_matched_value(&caps.unwrap()).unwrap(), "abc-123");
+#[test]
+fn test_mixed_directives_keep_first_values_and_prefer_key() {
+    let schema = lookup_schema();
+    for directives in [
+        "pgdog_shard: 1 pgdog_sharding_key: 'org child' pgdog_role: replica pgdog_lsn: 1/0",
+        "pgdog_lsn: 1/0 pgdog_role: replica pgdog_sharding_key: 'org child' pgdog_shard: 1",
+    ] {
+        let query = format!(
+            "/* {directives} pgdog_role: analytics pgdog_lsn: 2/0 pgdog_sharding_key: other */ SELECT 1"
+        );
+        let result = parse_edge_comment(&query, &schema).expect("valid directives");
+        assert_eq!(result.comment.role, Some(Role::Replica));
+        assert_eq!(result.comment.label, None);
+        assert_eq!(result.comment.lsn, Some(Lsn::from_u64(1 << 32)));
+        assert_eq!(result.comment.sharding_key.as_deref(), Some("org child"));
+        assert!(matches!(
+            result.comment.shard,
+            Some(ShardOrLookup::Lookup(_))
+        ));
+    }
 }
 
 #[test]

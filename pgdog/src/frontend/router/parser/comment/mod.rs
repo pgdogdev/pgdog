@@ -1,4 +1,4 @@
-mod directive;
+mod parse;
 mod strip;
 
 #[cfg(test)]
@@ -10,7 +10,6 @@ use crate::backend::ShardingSchema;
 
 use super::Error;
 use crate::frontend::RoutingComment;
-use crate::frontend::router::parser::comment::directive::Directive;
 pub(crate) use strip::{leading_block_comment, trailing_block_comment};
 
 #[derive(Default, Debug, Clone)]
@@ -88,35 +87,15 @@ pub(crate) fn parse_edge_comment<'a>(
         trailing: trailing.map(|comment| span_of(query, comment)),
     };
 
-    // Leading wins per-field: extract from leading first, then fill in any
-    // fields the leading didn't provide from trailing.
-    let mut directive = match leading {
-        Some(c) => directive::shard_role_from_comment(c, schema)?,
-        None => Directive {
-            shard_or_lookup: None,
-            role: None,
-            label: None,
-            sharding_key: None,
-            lsn: None,
-        },
-    };
-    if let Some(c) = trailing {
-        let t_directive = directive::shard_role_from_comment(c, schema)?;
-        if directive.shard_or_lookup.is_none() {
-            directive.shard_or_lookup = t_directive.shard_or_lookup;
-        }
-        if directive.role.is_none() {
-            directive.role = t_directive.role;
-        }
-        if directive.label.is_none() {
-            directive.label = t_directive.label;
-        }
-        if directive.sharding_key.is_none() {
-            directive.sharding_key = t_directive.sharding_key;
-        }
-        if directive.lsn.is_none() {
-            directive.lsn = t_directive.lsn;
-        }
+    // Leading directives take precedence independently for each field.
+    let mut comment = RoutingComment::default();
+    for text in [leading, trailing].into_iter().flatten() {
+        let parsed = parse::directives(text, schema)?;
+        comment.shard = comment.shard.or(parsed.shard);
+        comment.role = comment.role.or(parsed.role);
+        comment.label = comment.label.or(parsed.label);
+        comment.sharding_key = comment.sharding_key.or(parsed.sharding_key);
+        comment.lsn = comment.lsn.or(parsed.lsn);
     }
 
     Ok(QueryAndComment {
@@ -128,13 +107,7 @@ pub(crate) fn parse_edge_comment<'a>(
             (None, Some(t)) => t.to_string(),
             (None, None) => String::new(),
         },
-        comment: RoutingComment {
-            sharding_key: directive.sharding_key,
-            shard: directive.shard_or_lookup,
-            role: directive.role,
-            lsn: directive.lsn,
-            label: directive.label,
-        },
+        comment,
         spans,
     })
 }
