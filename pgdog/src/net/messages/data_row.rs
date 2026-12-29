@@ -2,15 +2,37 @@
 
 use crate::net::Decoder;
 use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
 
 use super::{Datum, Format, FromDataType, code, prelude::*};
 pub(crate) use pgdog_postgres_types::{Data, ToDataRowColumn};
 use pgdog_stats::Lsn;
 
 /// DataRow message.
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct DataRow {
     columns: Vec<Data>,
+    /// The message the row was parsed from. It's sent as-is until a column
+    /// changes, so a row that's only reordered or filtered isn't encoded again.
+    /// The columns point into the same buffer, so keeping it costs no memory
+    /// beyond this field.
+    message: Option<Bytes>,
+}
+
+/// Rows are equal when their columns are: whether a row was parsed or built
+/// doesn't matter.
+impl PartialEq for DataRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.columns == other.columns
+    }
+}
+
+impl Eq for DataRow {}
+
+impl Hash for DataRow {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.columns.hash(state);
+    }
 }
 
 impl Default for DataRow {
@@ -22,7 +44,10 @@ impl Default for DataRow {
 impl DataRow {
     /// New data row.
     pub(crate) fn new() -> Self {
-        Self { columns: vec![] }
+        Self {
+            columns: vec![],
+            message: None,
+        }
     }
 
     /// Returns the number of columns in a DataRow message.
@@ -37,6 +62,7 @@ impl DataRow {
 
     /// Add a column to the data row.
     pub(crate) fn add(&mut self, value: impl ToDataRowColumn) -> &mut Self {
+        self.message = None;
         self.columns.push(value.to_data_row_column());
         self
     }
@@ -49,6 +75,7 @@ impl DataRow {
         value: impl ToDataRowColumn,
         is_null: bool,
     ) -> &mut Self {
+        self.message = None;
         while self.columns.len() <= index {
             self.columns.push(Data::null());
         }
@@ -62,11 +89,15 @@ impl DataRow {
     // FIXME(sage): Fairly certain this is never a disjoint set of indices,
     // just a number of columns to remove at the end
     pub(crate) fn drop_columns(&mut self, drop: &BTreeSet<usize>) {
+        let len = self.columns.len();
         let mut idx = 0;
         self.columns.retain(|_| {
             idx += 1;
             !drop.contains(&(idx - 1))
         });
+        if self.columns.len() != len {
+            self.message = None;
+        }
     }
 
     /// Create data row from columns.
@@ -155,6 +186,7 @@ pub(crate) struct Column {
 
 impl FromBytes for DataRow {
     fn from_bytes(mut bytes: Bytes) -> Result<Self, Error> {
+        let message = bytes.clone();
         code!(bytes, 'D');
         let _len = bytes.get_i32();
         let columns = (0..bytes.get_i16())
@@ -171,12 +203,19 @@ impl FromBytes for DataRow {
             .map(Data::from)
             .collect();
 
-        Ok(Self { columns })
+        Ok(Self {
+            columns,
+            message: Some(message),
+        })
     }
 }
 
 impl ToBytes for DataRow {
     fn to_bytes(&self) -> Bytes {
+        if let Some(message) = &self.message {
+            return message.clone();
+        }
+
         // Column count, then each column's length and bytes (none for NULL).
         let size = 2 + self
             .columns
@@ -364,5 +403,47 @@ mod test {
 
         let column = row.get_column_checked(1, &decoder);
         assert_matches!(column, Err(Error::RequiredColumnMissing(1)));
+    }
+
+    #[test]
+    fn unchanged_row_is_sent_as_parsed() {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let mut built = DataRow::new();
+        built.add("a").add(Data::null()).add("bc");
+        let message = built.to_bytes();
+        let parsed = DataRow::from_bytes(message.clone()).unwrap();
+
+        // The same buffer, not a copy.
+        assert_eq!(parsed.to_bytes().as_ptr(), message.as_ptr());
+        // Parsed and built rows with the same columns are the same row.
+        assert_eq!(parsed, built);
+        let state = RandomState::new();
+        assert_eq!(state.hash_one(&parsed), state.hash_one(&built));
+
+        // Dropping nothing keeps the message.
+        let mut row = parsed.clone();
+        row.drop_columns(&BTreeSet::from([7]));
+        assert_eq!(row.to_bytes().as_ptr(), message.as_ptr());
+
+        // Any change encodes the new columns.
+        let mut row = parsed.clone();
+        row.drop_columns(&BTreeSet::from([1]));
+        let mut expected = DataRow::new();
+        expected.add("a").add("bc");
+        assert_eq!(row.to_bytes(), expected.to_bytes());
+
+        let mut row = parsed.clone();
+        row.insert(1, "x", false);
+        let mut expected = DataRow::new();
+        expected.add("a").add("x").add("bc");
+        assert_eq!(row.to_bytes(), expected.to_bytes());
+
+        let mut row = parsed;
+        row.add("d");
+        let mut expected = built;
+        expected.add("d");
+        assert_eq!(row.to_bytes(), expected.to_bytes());
     }
 }
