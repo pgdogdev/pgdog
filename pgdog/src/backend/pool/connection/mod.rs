@@ -39,6 +39,7 @@ pub(crate) mod linked_server;
 pub(crate) mod mirror;
 pub(crate) mod multi_shard;
 pub(crate) mod transaction;
+mod transaction_end;
 
 use aggregate::Aggregates;
 use binding::Binding;
@@ -128,19 +129,20 @@ impl Connection {
         Ok(())
     }
 
-    /// When a transaction is finished, remove the transaction statement,
-    /// so connections in session mode don't double-start a transaction again.
-    ///
-    /// TODO(lev): Refactor the binding into an enum for Session and Transaction mode,
-    /// so this doesn't leak.
-    pub(crate) fn end_transaction(&mut self) {
-        match self.binding {
-            Binding::Transaction(_) => {
-                self.binding = Binding::NotConnected;
+    /// Finalize server parameters and forget the buffered BEGIN on every participant.
+    pub(crate) fn transaction_complete(&mut self, rollback: bool) {
+        match &mut self.binding {
+            Binding::Transaction(_) => self.binding = Binding::NotConnected,
+            Binding::Direct(direct) => {
+                direct.transaction_stmt = None;
+                direct.transaction_complete(rollback);
             }
-
-            Binding::Direct(ref mut direct) => direct.transaction_stmt = None,
-            Binding::MultiShard(ref mut multi) => multi.transaction_stmt = None,
+            Binding::MultiShard(multi) => {
+                multi.transaction_stmt = None;
+                for server in multi.iter_mut() {
+                    server.transaction_complete(rollback);
+                }
+            }
             _ => (),
         }
     }

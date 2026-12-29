@@ -1,9 +1,8 @@
 use crate::{
     expect_message,
-    frontend::client::{Transaction, TransactionType},
     net::{
-        BindComplete, CommandComplete, NoData, NoticeResponse, ParameterDescription, ParseComplete,
-        ReadyForQuery,
+        BindComplete, CommandComplete, NoData, NoticeResponse, ParameterDescription,
+        ParameterStatus, ParseComplete, ReadyForQuery,
     },
 };
 
@@ -80,65 +79,90 @@ async fn begin_multiple_describes() {
     assert_eq!(rfq.status, 'T');
 }
 
-/// Deferred COMMIT with a statement Describe, driven through end_not_connected.
+async fn execute_transaction_end(client: &mut TestClient, sql: &str) {
+    client.send(Parse::named("tx", sql)).await;
+    client.send(Bind::new_statement("tx")).await;
+    client.send(Describe::new_statement("tx")).await;
+    client.send(Execute::new()).await;
+    client.send(Sync).await;
+    client.try_process().await.expect("execute transaction end");
+
+    expect_message!(client.read().await, ParseComplete);
+    expect_message!(client.read().await, BindComplete);
+    expect_message!(client.read().await, ParameterDescription);
+    expect_message!(client.read().await, NoData);
+}
+
 #[tokio::test]
 async fn commit_statement_describe() {
     let mut client = TestClient::new_replicas(Parameters::default()).await;
-    client.client.transaction = Some(Transaction::new(TransactionType::ReadWrite));
-    client.client.client_request = ClientRequest::from(vec![
-        Parse::named("c", "COMMIT").into(),
-        Bind::new_statement("c").into(),
-        Describe::new_statement("c").into(),
-        Execute::new().into(),
-        Sync.into(),
-    ]);
+    client.send_simple(Query::new("BEGIN")).await;
+    client.read_until('Z').await.expect("buffered BEGIN");
+    assert!(!client.backend_connected());
 
-    let (mut context, client_request) = QueryEngineContext::new(&mut client.client);
-    client
-        .engine
-        .end_not_connected(&mut context, client_request, false)
-        .await
-        .unwrap();
-
-    expect_message!(client.read().await, ParseComplete);
-    expect_message!(client.read().await, BindComplete);
-    expect_message!(client.read().await, ParameterDescription);
-    expect_message!(client.read().await, NoData);
+    execute_transaction_end(&mut client, "COMMIT").await;
     expect_message!(client.read().await, CommandComplete);
-    let rfq = expect_message!(client.read().await, ReadyForQuery);
-    assert_eq!(rfq.status, 'I');
+    assert_eq!(
+        expect_message!(client.read().await, ReadyForQuery).status,
+        'I'
+    );
+    assert!(client.client().transaction.is_none());
 }
 
-/// Deferred ROLLBACK outside a transaction keeps the no-transaction notice.
 #[tokio::test]
 async fn rollback_without_transaction_describe() {
-    let mut client = TestClient::new_replicas(Parameters::default()).await;
-    client.client.transaction = None;
-    client.client.client_request = ClientRequest::from(vec![
-        Parse::named("r", "ROLLBACK").into(),
-        Bind::new_statement("r").into(),
-        Describe::new_statement("r").into(),
-        Execute::new().into(),
-        Sync.into(),
-    ]);
+    let mut client = TestClient::new_sharded(Parameters::default()).await;
+    for connected in [false, true] {
+        if connected {
+            for sql in ["SET pgdog.pin TO true", "SELECT * FROM sharded WHERE false"] {
+                client.send_simple(Query::new(sql)).await;
+                client.read_until('Z').await.expect("pin both shards");
+            }
+            assert_eq!(client.engine.backend().connected_servers(), 2);
+        }
+        execute_transaction_end(&mut client, "ROLLBACK").await;
+        let notice = expect_message!(client.read().await, NoticeResponse);
+        assert_eq!(notice.message.code, "25P01");
+        assert_eq!(
+            expect_message!(client.read().await, CommandComplete).command(),
+            "ROLLBACK"
+        );
+        assert_eq!(
+            expect_message!(client.read().await, ReadyForQuery).status,
+            'I'
+        );
+    }
+}
 
-    let (mut context, client_request) = QueryEngineContext::new(&mut client.client);
-    client
-        .engine
-        .end_not_connected(&mut context, client_request, true)
-        .await
-        .unwrap();
+#[tokio::test]
+async fn connected_transaction_end_reports_parameter_once() {
+    let mut client = TestClient::new_sharded(Parameters::default()).await;
+    for sql in ["COMMIT", "ROLLBACK"] {
+        for query in ["BEGIN", "SELECT * FROM sharded WHERE false"] {
+            client.send_simple(Query::new(query)).await;
+            client.read_until('Z').await.expect("connect both shards");
+        }
+        assert_eq!(client.engine.backend().connected_servers(), 2);
+        // Only PostgreSQL knows about this change, so the status must come from the servers.
+        client
+            .engine
+            .backend()
+            .execute("SET LOCAL application_name = 'local_name'")
+            .await
+            .expect("set local");
 
-    expect_message!(client.read().await, ParseComplete);
-    expect_message!(client.read().await, BindComplete);
-    expect_message!(client.read().await, ParameterDescription);
-    expect_message!(client.read().await, NoData);
-    let notice = expect_message!(client.read().await, NoticeResponse);
-    assert_eq!(notice.message.code, "25P01");
-    assert_eq!(
-        expect_message!(client.read().await, CommandComplete).command(),
-        "ROLLBACK"
-    );
-    let rfq = expect_message!(client.read().await, ReadyForQuery);
-    assert_eq!(rfq.status, 'I');
+        execute_transaction_end(&mut client, sql).await;
+        assert_eq!(
+            expect_message!(client.read().await, CommandComplete).command(),
+            sql
+        );
+        let status = expect_message!(client.read().await, ParameterStatus);
+        assert_eq!(status.name, "application_name");
+        assert_ne!(status.value.as_str(), Some("local_name"));
+        assert_eq!(
+            expect_message!(client.read().await, ReadyForQuery).status,
+            'I'
+        );
+        assert!(!client.backend_connected());
+    }
 }
