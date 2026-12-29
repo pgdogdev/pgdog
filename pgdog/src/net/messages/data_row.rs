@@ -216,7 +216,13 @@ impl ToBytes for DataRow {
             return message.clone();
         }
 
-        let mut payload = Payload::named(self.code());
+        // Column count, then each column's length and bytes (none for NULL).
+        let size = 2 + self
+            .columns
+            .iter()
+            .map(|column| 4 + if column.is_null { 0 } else { column.len() })
+            .sum::<usize>();
+        let mut payload = Payload::named_with_capacity(self.code(), size);
         payload.put_i16(self.columns.len() as i16);
 
         for column in &self.columns {
@@ -334,6 +340,19 @@ mod test {
         );
 
         assert_eq!(dr, deserialized);
+    }
+
+    #[test]
+    fn test_data_row_encodes_into_one_exact_buffer() {
+        let mut dr = DataRow::new();
+        dr.add("hello").add(Data::null()).add("").add(42i64);
+
+        let bytes = dr.to_bytes();
+        // 'D', length, column count, then a length and bytes per column.
+        assert_eq!(bytes.len(), 1 + 4 + 2 + (4 + 5) + 4 + 4 + (4 + 2));
+        // The buffer was sized once, with no room left over from growing.
+        let buffer = bytes.try_into_mut().expect("only reference");
+        assert_eq!(buffer.capacity(), buffer.len());
     }
 
     #[test]
