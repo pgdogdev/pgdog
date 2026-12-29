@@ -187,15 +187,13 @@ impl ReplicationSlot<Permanent> {
 
     pub(crate) async fn reuse_or_create(&self) -> Result<(), Error> {
         match self.verify_exists().await {
-            Err(Error::MissingReplicationSlot(_)) => {
-                self.existing.store(false, Ordering::Release);
-                self.create().await
-            }
+            Err(Error::MissingReplicationSlot(_)) => self.create().await,
             result => result,
         }
     }
 
     pub(crate) async fn create(&self) -> Result<(), Error> {
+        self.existing.store(false, Ordering::Release);
         let _permit = self.acquire()?;
         let mut server = self.connect_for_creation().await?;
 

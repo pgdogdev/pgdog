@@ -502,8 +502,13 @@ mod test {
         let created = slot_count(&mut publication.server, name).await;
         assert!(created > 0);
 
-        let reused = created_slots(&source, name).await;
-        assert!(reused.owned().slots.is_empty());
+        let reused = state_for(&source, name);
+        reused
+            .create_slots(&CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(reused.take_objects().owned().slots.is_empty());
+        reused.close_run().await.unwrap();
         assert_eq!(slot_count(&mut publication.server, name).await, created);
 
         owner.remove().await.unwrap();

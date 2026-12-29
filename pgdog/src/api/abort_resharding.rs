@@ -1,3 +1,5 @@
+#![allow(clippy::large_futures)]
+
 use pgdog_stats::{AbortReshardingDefinition, CommandKind, TaskDefinition, TaskStatus};
 use tracing::info;
 

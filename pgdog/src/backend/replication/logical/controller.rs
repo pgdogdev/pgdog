@@ -1,3 +1,5 @@
+#![allow(clippy::large_futures)]
+
 use pgdog_stats::{CommandKind, Databases, TaskId};
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -8,11 +10,10 @@ use super::resharding_state::ReshardingState;
 use super::resharding_target::ReshardingTarget;
 use super::run::copy;
 use super::run::{
-    RecordCluster, ReshardingCommand, ReshardingKey, ReshardingRecord, ReshardingRunState,
-    ReshardingStore, RunMode, Stage, TaskOwner,
+    RecordCluster, ReshardingCommand, ReshardingRecord, ReshardingRunState, ReshardingStore,
+    RunMode, Stage, TaskOwner,
 };
 use super::*;
-use crate::backend::Cluster;
 use crate::tasks;
 use crate::util::random_string;
 
@@ -106,7 +107,7 @@ impl ReshardingController<Raw> {
     }
 
     async fn start_new_run(&self, command: ReshardingCommand) -> Result<OpenedRun, Error> {
-        if let Some(stored) = self.locate_run_record().await? {
+        if let Some(stored) = self.locate_run_record(None).await? {
             stored.store.release().await;
             return Err(Error::ReshardingExists {
                 key: stored.record.key.to_string(),
@@ -166,7 +167,7 @@ impl ReshardingController<Raw> {
             store,
             mut record,
         } = self
-            .locate_run_record()
+            .locate_run_record(Some(command.kind()))
             .await?
             .ok_or_else(|| Error::NoResharding(self.target.run_key().to_string()))?;
         let objects = unlock_on_error(&store, async {
@@ -234,18 +235,21 @@ impl ReshardingController<Raw> {
         })
     }
 
-    /// Find the record of this run on shard 0 of the destination and of the source,
-    /// and hold its lock.
-    async fn locate_run_record(&self) -> Result<Option<StoredRunRecord>, Error> {
-        let key = self.target.run_key();
+    /// Find the record of this run on shard 0 of the destination and of the source
+    /// Locks the lock if it's a free run and errors if the run is locked.
+    async fn locate_run_record(
+        &self,
+        command: Option<CommandKind>,
+    ) -> Result<Option<StoredRunRecord>, Error> {
         let clusters = self.target.clusters();
-        let destination = lock_run_record(&clusters.destination, &key, RecordCluster::Destination);
+        let destination = self.lock_run_record(RecordCluster::Destination, command);
         if clusters.source.identifier() == clusters.destination.identifier() {
             return destination.await;
         }
-        let source = lock_run_record(&clusters.source, &key, RecordCluster::Source);
+        let source = self.lock_run_record(RecordCluster::Source, command);
         match futures::try_join!(destination, source)? {
             (Some(destination), Some(source)) => {
+                let key = self.target.run_key();
                 warn!(
                     "resharding {key} has a record in pgdog.resharding on both {} and {}; delete the stale record by hand",
                     source.store.address(),
@@ -257,19 +261,49 @@ impl ReshardingController<Raw> {
         }
     }
 
+    async fn lock_run_record(
+        &self,
+        cluster: RecordCluster,
+        command: Option<CommandKind>,
+    ) -> Result<Option<StoredRunRecord>, Error> {
+        let key = self.target.run_key();
+        let address = run::state_address(self.target.clusters().record_cluster(cluster)).await?;
+        let mut server = ReshardingStore::connect(&address).await?;
+        if let Some(record) = ReshardingStore::read(&mut server, &key).await? {
+            if let Some(command) = command {
+                record.matches(command, self.inner.replication_slot.as_deref())?;
+            }
+            if let Some(owner) = ReshardingStore::lock_owner(&mut server, &key).await? {
+                return Err(Error::ReshardingLocked {
+                    key: key.to_string(),
+                    owner,
+                });
+            }
+        }
+        drop(server);
+
+        let store = ReshardingStore::open(&address, key).await?;
+        let Some(record) = store.load().await? else {
+            store.release().await;
+            return Ok(None);
+        };
+
+        Ok(Some(StoredRunRecord {
+            cluster,
+            store,
+            record,
+        }))
+    }
+
     pub(crate) async fn stopped_run_record(
         &self,
         command: CommandKind,
     ) -> Result<ReshardingRecord, Error> {
         let stored = self
-            .locate_run_record()
+            .locate_run_record(Some(command))
             .await?
             .ok_or_else(|| Error::NoResharding(self.target.run_key().to_string()))?;
         stored.store.release().await;
-        stored
-            .record
-            .matches(command, self.inner.replication_slot.as_deref())?;
-
         Ok(stored.record)
     }
 
@@ -280,14 +314,11 @@ impl ReshardingController<Raw> {
             store,
             record,
         } = self
-            .locate_run_record()
+            .locate_run_record(Some(command))
             .await?
             .ok_or_else(|| Error::NoResharding(self.target.run_key().to_string()))?;
         let clusters = self.target.clusters();
-        let record_cluster = match cluster {
-            RecordCluster::Destination => &clusters.destination,
-            RecordCluster::Source => &clusters.source,
-        };
+        let record_cluster = clusters.record_cluster(cluster);
         let result = async {
             record.matches(command, self.inner.replication_slot.as_deref())?;
             copy::clean_up(record_cluster, record.id).await?;
@@ -402,24 +433,6 @@ struct OpenedRun {
     store: ReshardingStore,
     record: ReshardingRecord,
     objects: ReplicationObjects,
-}
-
-async fn lock_run_record(
-    cluster: &Cluster,
-    key: &ReshardingKey,
-    record_cluster: RecordCluster,
-) -> Result<Option<StoredRunRecord>, Error> {
-    let store = ReshardingStore::open(&run::state_address(cluster).await?, key.clone()).await?;
-    let Some(record) = store.load().await? else {
-        store.release().await;
-        return Ok(None);
-    };
-
-    Ok(Some(StoredRunRecord {
-        cluster: record_cluster,
-        store,
-        record,
-    }))
 }
 
 async fn unlock_on_error<T>(

@@ -1,5 +1,7 @@
 //! RESHARD command.
 
+#![allow(clippy::large_futures)]
+
 use tracing::info;
 
 use crate::api::abort_resharding::AbortReshardingTask;

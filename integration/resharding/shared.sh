@@ -106,7 +106,7 @@ initialize_resharding() {
 
     start_pgbench
 
-    sleep 10
+    sleep "${LOAD_SECONDS:-10}"
 }
 
 run_logged() {
@@ -175,7 +175,7 @@ wait_for_pgdog_admin() {
             echo "ERROR: PgDog did not accept admin connections within 60s after restart"
             return 1
         fi
-        sleep 1
+        sleep 0.2
     done
 }
 
@@ -239,12 +239,12 @@ wait_for_value() {
     local expected="$1"
     shift
     local value=""
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 150); do
         value=$("$@") || value=""
         if [ "${value}" = "${expected}" ]; then
             return 0
         fi
-        sleep 1
+        sleep 0.2
     done
     echo "$* returned ${value}, expected ${expected} within 30s"
     psql admin -c 'SHOW TASKS'
@@ -307,7 +307,7 @@ wait_admin_inner_status() {
     local expected="$2"
     shift 2
     local row status inner
-    for _ in $(seq 1 120); do
+    for _ in $(seq 1 600); do
         row=$("$@")
         status=${row%%|*}
         inner=${row#*|}
@@ -321,7 +321,7 @@ wait_admin_inner_status() {
                 return 1
                 ;;
         esac
-        sleep 1
+        sleep 0.2
     done
     echo "${label} did not reach ${expected} within 120s"
     psql admin -c 'SHOW TASKS'
@@ -351,7 +351,7 @@ replace_copy_with_replicate() {
 }
 
 prepare_resharding_verification() {
-    sleep 10
+    sleep "${LOAD_SECONDS:-10}"
 
     stop_pgbench
 
@@ -414,7 +414,7 @@ wait_for_replication_catchup() {
             done
             return 1
         fi
-        sleep 1
+        sleep 0.2
     done
     echo "Replication caught up on all four shards"
 }
@@ -707,8 +707,9 @@ cli_fails_with() {
 }
 
 create_bulk_table() {
+    local rows="${2:-200000}"
     pg_sql 15432 "CREATE TABLE $1 (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, payload TEXT NOT NULL)" > /dev/null
     pg_sql 15433 "CREATE TABLE $1 (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, payload TEXT NOT NULL)" > /dev/null
-    pg_sql 15432 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(1, 200000) g" > /dev/null
-    pg_sql 15433 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(200001, 400000) g" > /dev/null
+    pg_sql 15432 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(1, ${rows}) g" > /dev/null
+    pg_sql 15433 "INSERT INTO $1 SELECT g, g, repeat(md5(g::text), 4) FROM generate_series(${rows} + 1, ${rows} * 2) g" > /dev/null
 }

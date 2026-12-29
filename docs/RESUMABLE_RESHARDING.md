@@ -492,9 +492,9 @@ Nothing from the old process survives: no task tree, no in-memory state, no open
 How resume rebuilds the run:
 
 1. The command builds the run state in resume mode. Before it registers the task, it reads the row and checks the command kind, the slot and the lock. A held lock refuses with the lock owner. Without a slot argument, the run takes the stored slot.
-2. The task takes the lock and reads the row again. It validates the full command, the slot, the config snapshot and the stage.
+2. The command takes the lock and reads the row again. It validates the full command, the slot, the config snapshot and the stage.
 3. It loads the slots and the origins in parallel. Every slot must exist and still have its WAL. At stage `replication`, every origin must exist. The resume never resets origin progress. At `copy_tables`, the resume loads the slots only, see Stage 3. At `initializing`, it loads nothing: the run starts again under the same row, runs pre-data again, reuses the slots that exist and creates the missing ones. A resume at a later stage never creates a slot.
-4. Only after these checks, the task writes the new owner and `resumed_at`. A failed check leaves the row unchanged and releases the lock.
+4. Only after these checks, the command writes the new owner and `resumed_at`. A failed check leaves the row unchanged and releases the lock.
 5. The loaded slots and origins go into the shared run state. Replication finds them and skips creation. A resumed run is always resumable: a stop or an error keeps its slots, origins and row.
 6. A REPLICATE run has no copy, so its table watermarks start at zero. A replicate-only RESHARD run runs its pre-data and post-data schema sync again. Both skip existing objects.
 
@@ -792,7 +792,7 @@ The write of `reverse_replication` is the commit point. Clients write to the new
 
 The row never moves. It stays on shard 0 of the new cluster. Before the swap, the new cluster is the destination. After the swap, it is the source. A rollback cutover makes it the destination again.
 
-Resume, abort and the start check take the lock on shard 0 of both clusters at the same time, then read the row. They keep the lock only where the row is. The location and the stage decide a resume:
+Resume, abort and the start check first read the row on shard 0 of both clusters without the lock. They refuse at once when another session holds the lock of the row. Resume and abort also refuse at once when the row does not match the command or the slot. Then they take the lock on both clusters at the same time and read the row again. They keep the lock only where the row is. The location and the stage decide a resume:
 
 |Row found on|Stage|Meaning|Resume|
 |---|---|---|---|

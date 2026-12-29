@@ -2,7 +2,7 @@ use parking_lot::Mutex;
 use pgdog_stats::Databases;
 use std::sync::Arc;
 
-use super::run::{ConfigSnapshot, ReshardingKey, RunMode};
+use super::run::{ConfigSnapshot, RecordCluster, ReshardingKey, RunMode};
 use super::{Error, databases};
 use crate::backend::Cluster;
 use crate::config::config;
@@ -14,6 +14,15 @@ pub(crate) struct Clusters {
     pub(crate) source: Cluster,
     /// Cluster the data is copied to.
     pub(crate) destination: Cluster,
+}
+
+impl Clusters {
+    pub(super) fn record_cluster(&self, cluster: RecordCluster) -> &Cluster {
+        match cluster {
+            RecordCluster::Destination => &self.destination,
+            RecordCluster::Source => &self.source,
+        }
+    }
 }
 
 /// What a resharding targets, shared by the controllers and every state.

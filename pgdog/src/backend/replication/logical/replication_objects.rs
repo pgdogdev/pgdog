@@ -61,18 +61,17 @@ impl ReplicationObjects {
         })
     }
 
-    /// Create the slots, then the origins. On an error, some of them can exist.
+    /// Create the slots, then the origins. Fails when a slot already exists.
+    /// On an error, some of them can exist.
     pub(crate) async fn create(&self, cancel: &CancellationToken) -> Result<(), Error> {
         if cancel.is_cancelled() {
             return Err(Error::ReplicationAborted);
         }
 
-        let create_slots = self.slots.values().map(|slot| slot.reuse_or_create());
-        try_join_all(create_slots).await?;
+        try_join_all(self.slots.values().map(|slot| slot.create())).await?;
 
         let origins = self.origins.values().flatten();
-        let create_origins = origins.map(ReplicationOrigin::recreate);
-        try_join_all(create_origins).await?;
+        try_join_all(origins.map(ReplicationOrigin::recreate)).await?;
 
         Ok(())
     }
@@ -89,16 +88,14 @@ impl ReplicationObjects {
 
     /// Leave out the slots that do not exist. A slot that lost its WAL still exists.
     pub(super) async fn existing(self) -> Result<Self, Error> {
-        let mut slots = Slots::new();
-        for (number, slot) in self.slots {
+        let lookups = self.slots.into_iter().map(|(number, slot)| async move {
             match slot.verify_exists().await {
-                Ok(()) | Err(Error::ReplicationSlotWalLost(_)) => {
-                    slots.insert(number, slot);
-                }
-                Err(Error::MissingReplicationSlot(_)) => (),
-                Err(err) => return Err(err),
+                Ok(()) | Err(Error::ReplicationSlotWalLost(_)) => Ok(Some((number, slot))),
+                Err(Error::MissingReplicationSlot(_)) => Ok(None),
+                Err(err) => Err(err),
             }
-        }
+        });
+        let slots = try_join_all(lookups).await?.into_iter().flatten().collect();
         Ok(Self {
             slots,
             origins: self.origins,
