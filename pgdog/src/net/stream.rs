@@ -311,18 +311,18 @@ impl Stream {
     ///
     /// # Performance
     ///
-    /// The stream is buffered, so this is quite fast. The pooler will perform exactly
-    /// one memory allocation per protocol message. It can be optimized to re-use an existing
-    /// buffer but it's not worth the complexity.
-    pub(crate) async fn read(&mut self) -> Result<Message, crate::net::Error> {
+    /// The stream is buffered, so this is quite fast, however this does call malloc twice for each call.
+    /// Consider using [`crate::net::MessageBuffer`] instead.
+    ///
+    pub(crate) async fn read(&mut self, max_bytes: usize) -> Result<Message, crate::net::Error> {
         let mut buf = BytesMut::with_capacity(5);
-        self.read_buf(&mut buf).await
+        self.read_buf(&mut buf, max_bytes).await
     }
 
-    /// Read data into a buffer, avoiding unnecessary allocations.
-    pub(crate) async fn read_buf(
+    async fn read_buf(
         &mut self,
         bytes: &mut BytesMut,
+        max_bytes: usize,
     ) -> Result<Message, crate::net::Error> {
         let result = async {
             let code = eof(self.read_u8().await)?;
@@ -334,6 +334,13 @@ impl Stream {
             // Length must be at least 4 bytes.
             if len < 4 {
                 return Err(crate::net::Error::UnexpectedEof);
+            }
+
+            if len as usize > max_bytes {
+                return Err(crate::net::Error::MessageTooLarge {
+                    size: len as usize,
+                    limit: max_bytes,
+                });
             }
 
             let capacity = len as usize + 1;

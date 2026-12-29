@@ -45,7 +45,7 @@ async fn serve(mut stream: Stream) -> Result<(), Error> {
     let mut skip_until_sync = false;
 
     loop {
-        let message = ProtocolMessage::from_bytes(stream.read().await?.to_bytes())?;
+        let message = ProtocolMessage::from_bytes(stream.read(usize::MAX).await?.to_bytes())?;
 
         if skip_until_sync && !matches!(message, ProtocolMessage::Sync(_)) {
             continue;
