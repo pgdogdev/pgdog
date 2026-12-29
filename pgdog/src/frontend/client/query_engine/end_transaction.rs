@@ -30,7 +30,7 @@ impl QueryEngine {
             self.end_two_pc(false).await?;
             Default::default()
         } else {
-            self.backend.transaction_end(rollback).await?
+            self.backend.end_transaction(rollback).await?
         };
 
         let rollback = rollback || end.error.is_some();

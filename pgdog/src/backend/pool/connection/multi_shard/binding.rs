@@ -20,7 +20,7 @@ use crate::parameters::ParameterStore;
 use crate::util::safe_sleep;
 
 use super::{
-    super::{Guard, LinkedServer, buffer::having::HavingInputs},
+    super::{Guard, LinkedServer, TransactionEnd, buffer::having::HavingInputs},
     MultiShard,
     describe::describe_portals,
 };
@@ -33,40 +33,40 @@ pub(crate) struct MultiBinding {
     // Handle all the cross-shard complexity: aggregates, sorting, deduping server messages, etc.
     pub(super) state: Box<MultiShard>,
     // Transaction statement, e.g., `BEGIN`, `BEGIN READ ONLY`, etc.
-    pub(in crate::backend::pool::connection) transaction_stmt: Option<BufferedQuery>,
+    pub(in super::super) transaction_stmt: Option<BufferedQuery>,
     // Is the transaction read-only (replicas) or write (primary)?
-    pub(in crate::backend::pool::connection) is_read: bool,
+    pub(in super::super) is_read: bool,
     pub(super) pending_error: Option<Error>,
 }
 
 impl MultiBinding {
     /// Iterate over the connected servers.
-    pub(crate) fn iter(&self) -> Iter<'_, LinkedServer> {
+    pub(in super::super) fn iter(&self) -> Iter<'_, LinkedServer> {
         self.servers.iter()
     }
 
     /// Mutably iterate over the connected servers.
-    pub(crate) fn iter_mut(&mut self) -> IterMut<'_, LinkedServer> {
+    pub(in super::super) fn iter_mut(&mut self) -> IterMut<'_, LinkedServer> {
         self.servers.iter_mut()
     }
 
     /// Returns true when binding is not connected to any servers.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(in super::super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Number of connected servers.
-    pub(crate) fn len(&self) -> usize {
+    pub(in super::super) fn len(&self) -> usize {
         self.servers.len()
     }
 
     /// Sort servers in shard number order.
-    pub(super) fn sort(&mut self) {
+    pub(in super::super) fn sort(&mut self) {
         self.servers.sort_by_key(|server| server.shard);
     }
 
     /// Get currently connected shard numbers for this multi-shard binding.
-    pub(crate) fn connected_shards(&self) -> impl Iterator<Item = usize> + Clone {
+    pub(in super::super) fn connected_shards(&self) -> impl Iterator<Item = usize> + Clone {
         self.servers.iter().map(|server| server.shard)
     }
 
@@ -80,7 +80,7 @@ impl MultiBinding {
     /// - `transaction_stmt`: `BEGIN`, `BEGIN READ ONLY`, etc.
     /// - `is_read`: Are we reading from a replica or writing to a primary?
     ///
-    pub(crate) fn new(
+    pub(in super::super) fn new(
         servers: Vec<Guard>,
         shard_indices: Vec<usize>,
         route: &Route,
@@ -98,6 +98,7 @@ impl MultiBinding {
                     server,
                     shard,
                     linked: false,
+                    transaction_markers: Default::default(),
                 })
                 .collect(),
             transaction_stmt,
@@ -108,7 +109,7 @@ impl MultiBinding {
 
     /// Given the execution plan in `route` and the total number of configured `shards`,
     /// do we have all the necessary connections to serve this request?
-    pub(crate) fn required_shards_connected(&self, route: &Route, shards: usize) -> bool {
+    pub(in super::super) fn required_shards_connected(&self, route: &Route, shards: usize) -> bool {
         match route.shard() {
             Shard::Direct(shard) => self
                 .servers
@@ -127,7 +128,7 @@ impl MultiBinding {
     ///
     /// Each server is handled in parallel, so this is quick.
     ///
-    pub(crate) async fn link_client(
+    pub(in super::super) async fn link_client(
         &mut self,
         client_id: FrontendPid,
         params: &ParameterStore,
@@ -157,30 +158,25 @@ impl MultiBinding {
         self.state.query_complete();
     }
 
-    pub(in crate::backend::pool::connection) fn take_having_inputs(
-        &mut self,
-    ) -> Option<HavingInputs> {
+    pub(in super::super) fn take_having_inputs(&mut self) -> Option<HavingInputs> {
         self.state.take_having_inputs()
     }
 
     /// Handle a [`Bind`] message received from the client. In cross-shard
     /// pipelines, we need to make sure we track these to know which parameters
     /// to decode for a given statement.
-    pub(in crate::backend::pool::connection) fn bind(&mut self, bind: &Bind) {
+    pub(in super::super) fn bind(&mut self, bind: &Bind) {
         self.state.push_bind(bind);
     }
 
     /// See `Connection::set_binds`.
-    pub(in crate::backend::pool::connection) fn set_binds<'a>(
-        &mut self,
-        binds: impl Iterator<Item = &'a Bind>,
-    ) {
+    pub(in super::super) fn set_binds<'a>(&mut self, binds: impl Iterator<Item = &'a Bind>) {
         self.state.set_binds(binds);
     }
 
     /// Indicates that the backend(s) have more messages for the client
     /// so it should continue to pull them from the connection (until this returns false).
-    pub(in crate::backend::pool::connection) fn has_more_messages(&self) -> bool {
+    pub(in super::super) fn has_more_messages(&self) -> bool {
         self.state.has_more_messages()
             || self.servers.iter().any(|server| server.has_more_messages())
             || self.pending_error.is_some()
@@ -197,7 +193,7 @@ impl MultiBinding {
     /// This handles everything, incl. sorting, aggregation, etc. When no server
     /// owes a response, wait for a message any server sends without a request,
     /// e.g., a FATAL error before Postgres closes the connection.
-    pub(crate) async fn read(&mut self) -> Result<Message, Error> {
+    pub(in super::super) async fn read(&mut self) -> Result<Message, Error> {
         loop {
             // If we couldn't calculate some kind of cross-shard response,
             // e.g., the aggregate the user requested is not supported,
@@ -270,7 +266,10 @@ impl MultiBinding {
     }
 
     /// Send client request to the shard(s) it should go to.
-    pub(crate) async fn send(&mut self, client_request: &ClientRequest) -> Result<(), Error> {
+    pub(in super::super) async fn send(
+        &mut self,
+        client_request: &ClientRequest,
+    ) -> Result<(), Error> {
         let route = client_request.route();
         let shards_sent = match route.shard() {
             Shard::Direct(_) => 1,
@@ -326,7 +325,7 @@ impl MultiBinding {
     }
 
     /// Send a message the reply for which we will ignore to the shard(s) it needs to go to.
-    pub(crate) async fn send_ignore(
+    pub(in super::super) async fn send_ignore(
         &mut self,
         message: &ProtocolMessage,
         route: &Route,
@@ -357,7 +356,7 @@ impl MultiBinding {
     }
 
     /// Send COPY rows to all shards.
-    pub(crate) async fn send_copy(&mut self, rows: Vec<CopyRow>) -> Result<(), Error> {
+    pub(in super::super) async fn send_copy(&mut self, rows: Vec<CopyRow>) -> Result<(), Error> {
         for row in rows {
             for server in self.servers.iter_mut() {
                 let shard = server.shard;
@@ -391,7 +390,7 @@ impl MultiBinding {
     }
 
     /// Execute a 2pc exchange on all shards, given the 2pc transaction phase.
-    pub(crate) async fn two_pc(
+    pub(in super::super) async fn two_pc(
         &mut self,
         transaction: TwoPcTransaction,
         phase: TwoPcPhase,
@@ -425,6 +424,24 @@ impl MultiBinding {
         }
 
         Ok(())
+    }
+
+    pub(in super::super) async fn end_transaction(
+        &mut self,
+        rollback: bool,
+    ) -> Result<TransactionEnd, Error> {
+        let futures = self
+            .servers
+            .iter_mut()
+            .map(|server| server.end_transaction(rollback));
+
+        let mut end = TransactionEnd::default();
+
+        for future in join_all(futures).await {
+            end.merge(future?);
+        }
+
+        Ok(end)
     }
 }
 

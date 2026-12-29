@@ -61,6 +61,7 @@ impl<'a> MultiShardUpgrade<'a> {
                 server,
                 shard,
                 linked: false,
+                transaction_markers: Default::default(),
             })
             .collect::<Vec<_>>();
 

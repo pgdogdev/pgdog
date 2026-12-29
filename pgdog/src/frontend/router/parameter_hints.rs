@@ -26,6 +26,7 @@ pub(crate) struct ParameterHints<'a> {
     pub(crate) pgdog_shard: Option<&'a ParameterValue>,
     pub(crate) pgdog_sharding_key: Option<&'a ParameterValue>,
     pub(crate) pgdog_role: Option<&'a ParameterValue>,
+    pub(crate) pgdog_txn_marker: Option<&'a ParameterValue>,
     hooks: ParserHooks,
 }
 
@@ -36,6 +37,7 @@ impl<'a> From<&'a ParameterStore> for ParameterHints<'a> {
             pgdog_shard: value.get_known(KnownParameter::PgdogShard),
             pgdog_role: value.get_known(KnownParameter::PgdogRole),
             pgdog_sharding_key: value.get_known(KnownParameter::PgdogShardingKey),
+            pgdog_txn_marker: value.get_known(KnownParameter::PgdogTransactionMarker),
             hooks: ParserHooks::default(),
         }
     }

@@ -6,16 +6,18 @@ pub(crate) enum KnownParameter {
     PgdogShard,
     PgdogShardingKey,
     PgdogRole,
+    PgdogTransactionMarker,
 }
 
 impl KnownParameter {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::TimeZone,
         Self::SearchPath,
         Self::ApplicationName,
         Self::PgdogShard,
         Self::PgdogShardingKey,
         Self::PgdogRole,
+        Self::PgdogTransactionMarker,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -26,6 +28,7 @@ impl KnownParameter {
             Self::PgdogShard => "pgdog.shard",
             Self::PgdogShardingKey => "pgdog.sharding_key",
             Self::PgdogRole => "pgdog.role",
+            Self::PgdogTransactionMarker => "pgdog.txn_marker",
         }
     }
 

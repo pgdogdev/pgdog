@@ -5,7 +5,11 @@ use crate::{
     frontend::{
         BufferedQuery, ClientRequest,
         client::Sticky,
-        router::{Ast, RoutingComment, parser::StatementParameters, sharding::ResolvedLookups},
+        router::{
+            Ast, RoutingComment,
+            parser::{StatementParameters, TransactionMarker},
+            sharding::ResolvedLookups,
+        },
     },
 };
 
@@ -94,5 +98,20 @@ impl<'a> RouterContext<'a> {
 
     pub(crate) fn transaction(&self) -> &Option<Transaction> {
         &self.transaction
+    }
+
+    /// Transaction marker from the routing comment or `SET pgdog.txn_marker`.
+    /// The comment takes precedence.
+    pub(super) fn transaction_marker(&self) -> Option<TransactionMarker> {
+        self.comment
+            .as_ref()
+            .and_then(|comment| comment.txn_marker.clone())
+            .or_else(|| {
+                self.parameter_hints
+                    .pgdog_txn_marker
+                    .and_then(|marker| marker.as_str())
+                    .filter(|marker| !marker.is_empty())
+                    .map(TransactionMarker::from)
+            })
     }
 }

@@ -95,6 +95,8 @@ impl DataRow {
     }
 
     /// Get column at index given format encoding.
+    ///
+    /// This uses 0-index, not 1-index like Postgres parameters/arrays.
     pub(crate) fn get<T: FromDataType>(&self, index: usize, format: Format) -> Option<T> {
         self.column(index)
             .and_then(|col| T::decode(&col, format).ok())

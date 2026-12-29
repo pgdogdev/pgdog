@@ -29,6 +29,7 @@ impl DirectBinding {
                 server,
                 shard,
                 linked: false,
+                transaction_markers: Default::default(),
             },
             transaction_stmt,
             is_read,

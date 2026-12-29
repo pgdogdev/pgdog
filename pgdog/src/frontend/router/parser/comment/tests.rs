@@ -18,6 +18,56 @@ fn test_schema() -> ShardingSchema {
 }
 
 #[test]
+fn test_txn_marker_directive() {
+    let schema = test_schema();
+    for (query, expected) in [
+        ("/* pgdog_txn_marker: req-42 */ SELECT 1", Some("req-42")),
+        (
+            "SELECT 1 /*pgdog_txn_marker:東京/a*b:c_1+=*/",
+            Some("東京/a*b:c_1+="),
+        ),
+        (
+            "/* pgdog_txn_marker: \"first second\" */ SELECT 1",
+            Some("first second"),
+        ),
+        (
+            "SELECT 1 /* pgdog_txn_marker: 'third fourth' */",
+            Some("third fourth"),
+        ),
+        (
+            "/* pgdog_txn_marker: first second */ SELECT 1",
+            Some("first"),
+        ),
+        (
+            "/* pgdog_txn_marker: first\tsecond */ SELECT 1",
+            Some("first"),
+        ),
+        (
+            "/* pgdog_txn_marker: first\nsecond */ SELECT 1",
+            Some("first"),
+        ),
+        ("/* pgdog_txn_marker: */ SELECT 1", None),
+        ("SELECT 1 /*pgdog_txn_marker:*/", None),
+    ] {
+        let result = parse_edge_comment(query, &schema).expect("valid query");
+        assert_eq!(result.comment.txn_marker.as_deref(), expected, "{query}");
+    }
+}
+
+#[test]
+fn test_txn_marker_precedence() {
+    let result = parse_edge_comment(
+        "/* pgdog_txn_marker: first pgdog_role: replica pgdog_txn_marker: second */
+         SELECT 1 /* pgdog_txn_marker: third pgdog_lsn: 0/1 */",
+        &test_schema(),
+    )
+    .expect("valid directives");
+    assert_eq!(result.comment.txn_marker.as_deref(), Some("first"));
+    assert_eq!(result.comment.role, Some(Role::Replica));
+    assert_eq!(result.comment.lsn, Some(Lsn::from_u64(1)));
+}
+
+#[test]
 fn test_lsn_directive() {
     let schema = test_schema();
     for query in [

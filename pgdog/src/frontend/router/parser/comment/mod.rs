@@ -96,6 +96,7 @@ pub(crate) fn parse_edge_comment<'a>(
         comment.label = comment.label.or(parsed.label);
         comment.sharding_key = comment.sharding_key.or(parsed.sharding_key);
         comment.lsn = comment.lsn.or(parsed.lsn);
+        comment.txn_marker = comment.txn_marker.or(parsed.txn_marker);
     }
 
     Ok(QueryAndComment {
