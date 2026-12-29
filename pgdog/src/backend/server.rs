@@ -252,6 +252,8 @@ impl Server {
             .await?;
         stream.flush().await?;
 
+        let mut stream_buffer = MessageBuffer::new(config.config.memory.message_buffer, None);
+
         // Perform authentication.
         let mut scram = Client::new(user, auth_secret);
         let mut auth_type = if addr.server_auth.is_external_identity() {
@@ -260,7 +262,7 @@ impl Server {
             AuthType::Trust
         };
         loop {
-            let message = stream.read().await?;
+            let message = stream_buffer.read(&mut stream).await?;
 
             match message.code() {
                 'E' => {
@@ -312,7 +314,7 @@ impl Server {
         let mut key_data: Option<BackendKeyData> = None;
 
         loop {
-            let message = stream.read().await?;
+            let message = stream_buffer.read(&mut stream).await?;
 
             match message.code() {
                 // ReadyForQuery (B)
@@ -380,7 +382,7 @@ impl Server {
             re_synced: false,
             sending_request: false,
             pooler_mode: PoolerMode::Transaction,
-            stream_buffer: MessageBuffer::new(config.config.memory.message_buffer, None),
+            stream_buffer,
             disconnect_reason: None,
             password_attempts: 1, // This is going to be changed by parent caller.
             max_age: None,
@@ -1144,7 +1146,10 @@ impl Server {
         self.stream().send_many(&buf).await?;
 
         for close in close {
-            let response = self.stream().read().await?;
+            let response = self
+                .stream_buffer
+                .read(self.stream.as_mut().unwrap())
+                .await?;
             match response.code() {
                 '3' => self.prepared_statements.remove(close.name()),
                 'E' => {
@@ -1158,10 +1163,15 @@ impl Server {
             };
         }
 
-        let rfq = self.stream().read().await?;
+        let rfq = self
+            .stream_buffer
+            .read(self.stream.as_mut().unwrap())
+            .await?;
         if rfq.code() != 'Z' {
             return Err(Error::UnexpectedMessage(rfq.code()));
         }
+
+        self.stream_buffer.shrink_to_fit();
 
         Ok(())
     }

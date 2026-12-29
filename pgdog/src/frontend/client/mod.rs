@@ -44,6 +44,9 @@ use query_engine::QueryEngine;
 pub(crate) use sticky::Sticky;
 pub(crate) use transaction_type::{QueryTimestamps, StatementStart, Transaction, TransactionType};
 
+// Same as Postgres (see pg source at src/include/libpq/auth.h)
+const MAX_AUTH_TOKEN_LENGTH: usize = 65535;
+
 /// PostgreSQL client.
 ///
 /// It thinks it's talking to a real Postgres server, but actually it's talking to PgDog :-).
@@ -196,7 +199,8 @@ impl Client {
                     &passwords.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
                 );
                 stream.send_flush(&md5.challenge()).await?;
-                let password = Password::from_bytes(stream.read().await?.to_bytes())?;
+                let password =
+                    Password::from_bytes(stream.read(MAX_AUTH_TOKEN_LENGTH).await?.to_bytes())?;
                 if let Password::PasswordMessage { response } = password {
                     if md5.check(&response) {
                         AuthResult::Ok
@@ -224,7 +228,7 @@ impl Client {
                 stream
                     .send_flush(&Authentication::ClearTextPassword)
                     .await?;
-                let response = stream.read().await?;
+                let response = stream.read(MAX_AUTH_TOKEN_LENGTH).await?;
                 let response = Password::from_bytes(response.to_bytes())?;
                 let is_match = response.password().is_some_and(|provided| {
                     passwords.iter().any(|p| {
@@ -249,7 +253,7 @@ impl Client {
                 // since it's short-lived? Also, they assume you connect via TLS. Either
                 // way we don't have a choice since we need to pass it as-is to RDS
                 // so we can't SCRAM it.
-                let response = stream.read().await?;
+                let response = stream.read(MAX_AUTH_TOKEN_LENGTH).await?;
                 if let Some(password) = Password::from_bytes(response.to_bytes())?.password() {
                     if AUTH_TOKEN_CACHE.check(user, database, password).await? {
                         AuthResult::Ok
@@ -318,7 +322,7 @@ impl Client {
             stream
                 .send_flush(&Authentication::ClearTextPassword)
                 .await?;
-            let password = stream.read().await?;
+            let password = stream.read(MAX_AUTH_TOKEN_LENGTH).await?;
             let password = Password::from_bytes(password.to_bytes())?;
             let user = user_from_params(&params, &password).ok();
             if let Some(user) = user {

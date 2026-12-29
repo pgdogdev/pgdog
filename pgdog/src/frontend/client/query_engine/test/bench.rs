@@ -285,7 +285,7 @@ impl BenchClient {
 
         let mut ok = true;
         loop {
-            let Ok(message) = self.stream.read().await else {
+            let Ok(message) = self.stream.read(usize::MAX).await else {
                 return false;
             };
             ok &= message.code() != 'E';

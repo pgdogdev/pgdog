@@ -83,7 +83,7 @@ pub(crate) enum Error {
     RequiredColumnMissing(usize),
 
     #[error("message size {size} bytes exceeds query_size_limit of {limit} bytes")]
-    MessageTooLarge { size: usize, limit: usize },
+    QueryTooLarge { size: usize, limit: usize },
 
     /// The length field counts itself, so it can never be below 4. A message
     /// declaring less than that can't be framed, and the peer is out of sync.
@@ -92,6 +92,9 @@ pub(crate) enum Error {
 
     #[error("invalid length of startup packet: {0} bytes")]
     InvalidStartupLength(i32),
+
+    #[error("protocol message with size {size} bytes exceeds maximum {limit} bytes")]
+    MessageTooLarge { size: usize, limit: usize },
 }
 
 impl Error {
@@ -100,7 +103,7 @@ impl Error {
     /// that are not surfaced to the client.
     pub(crate) fn as_fatal_error_response(&self) -> Option<super::messages::ErrorResponse> {
         match self {
-            Self::MessageTooLarge { size, limit } => Some(
+            Self::QueryTooLarge { size, limit } => Some(
                 super::messages::ErrorResponse::query_too_large(*size, *limit),
             ),
             Self::MalformedMessageLength(len) => Some(

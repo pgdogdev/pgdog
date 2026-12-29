@@ -72,7 +72,7 @@ impl MessageBuffer {
                     // We may actually recover the connection
                     // instead - drain the remain message from socket
                     // and return the error.
-                    return Err(Error::MessageTooLarge { size, limit });
+                    return Err(Error::QueryTooLarge { size, limit });
                 }
 
                 if self.buffer.len() >= size {
@@ -418,7 +418,7 @@ mod test {
             .read(&mut Cursor::new(large_msg.to_vec()))
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::MessageTooLarge { limit: 1024, .. }));
+        assert!(matches!(err, Error::QueryTooLarge { limit: 1024, .. }));
 
         // Under the limit: passes.
         let mut buf = MessageBuffer::new(4096, Some(1_000_000));
@@ -457,7 +457,7 @@ mod test {
             .read(&mut Cursor::new(vec![b'Q', 0, 0, 0, 4]))
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::MessageTooLarge { limit: 3, .. }));
+        assert!(matches!(err, Error::QueryTooLarge { limit: 3, .. }));
     }
 
     #[tokio::test]

@@ -20,6 +20,9 @@ enum Provider {
     Hashed(HashedPassword),
 }
 
+/// Same as PostgreSQL (see Postgres source at src/include/libpq/sasl.h).
+const MAX_SASL_MESSAGE_LENGTH: usize = 1024;
+
 /// Derive the SCRAM-SHA-256 auth from one or more plain text passwords.
 ///
 /// Multiple passwords share a single salt and iteration count so the SCRAM
@@ -157,7 +160,7 @@ impl Server {
     /// Read the next password message from the client, ignoring error
     /// responses by logging them.
     async fn read_password(stream: &mut Stream) -> Result<Option<Password>, Error> {
-        let message = stream.read().await?;
+        let message = stream.read(MAX_SASL_MESSAGE_LENGTH).await?;
         match message.code() {
             'p' => Ok(Some(Password::from_bytes(message.to_bytes())?)),
             'E' => {
@@ -588,7 +591,10 @@ mod tests {
     }
 
     async fn read_auth(stream: &mut Stream) -> Authentication {
-        let message = stream.read().await.expect("auth message");
+        let message = stream
+            .read(MAX_SASL_MESSAGE_LENGTH)
+            .await
+            .expect("auth message");
         Authentication::from_bytes(message.to_bytes()).expect("parse auth")
     }
 
