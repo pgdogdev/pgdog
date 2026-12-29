@@ -9,7 +9,6 @@ impl QueryEngine {
         &mut self,
         context: &mut QueryEngineContext<'_>,
         client_request: &ClientRequest,
-        begin: BufferedQuery,
         transaction_type: TransactionType,
     ) -> Result<(), Error> {
         context.transaction = Some(Transaction::started_at(
@@ -19,7 +18,7 @@ impl QueryEngine {
         context.params.begin();
 
         self.backend
-            .start_transaction(transaction_type.read_only(), begin)?;
+            .start_transaction(transaction_type.read_only(), client_request)?;
 
         if self.backend.connected() {
             self.execute(context, client_request, None).await?;

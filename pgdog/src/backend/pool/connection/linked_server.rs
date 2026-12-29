@@ -53,6 +53,8 @@ impl LinkedServer {
     ) -> Result<TransactionEnd, Error> {
         let end = TransactionEndServer::send(self, rollback, !self.transaction_markers.is_empty())
             .await?;
+        // Session mode and pinned connections don't drop LinkedServer.
+        self.transaction_markers.clear();
         Ok(end.into())
     }
 }

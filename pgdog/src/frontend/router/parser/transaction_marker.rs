@@ -34,4 +34,12 @@ impl TransactionMarkers {
             self.markers.insert(marker);
         }
     }
+
+    pub(crate) fn new(marker: Option<TransactionMarker>) -> Self {
+        let mut markers = HashSet::new();
+        if let Some(marker) = marker {
+            markers.insert(marker);
+        }
+        Self { markers }
+    }
 }

@@ -10,6 +10,7 @@ use crate::backend::Error;
 use crate::frontend::client::query_engine::{
     TwoPcPhase, TwoPcTransaction, statement::phase_control,
 };
+use crate::frontend::router::parser::{TransactionMarker, TransactionMarkers};
 use crate::frontend::{
     BufferedQuery, ClientRequest,
     router::{CopyRow, Route, parser::Shard},
@@ -86,6 +87,7 @@ impl MultiBinding {
         route: &Route,
         transaction_stmt: Option<BufferedQuery>,
         is_read: bool,
+        transaction_marker: Option<TransactionMarker>,
     ) -> Self {
         debug_assert_eq!(servers.len(), shard_indices.len());
 
@@ -98,7 +100,7 @@ impl MultiBinding {
                     server,
                     shard,
                     linked: false,
-                    transaction_markers: Default::default(),
+                    transaction_markers: TransactionMarkers::new(transaction_marker.clone()),
                 })
                 .collect(),
             transaction_stmt,
@@ -442,6 +444,35 @@ impl MultiBinding {
         }
 
         Ok(end)
+    }
+
+    /// Make all servers have the same transaction markers.
+    ///
+    /// This should only be called during connection upgrade. We are okay
+    /// with markers from direct-to-shard transactions "leaking" into
+    /// cross-shard transactions, to simplify implementation.
+    ///
+    pub(in super::super) fn sync_transaction_markers(&mut self) {
+        let mut markers = TransactionMarkers::default();
+
+        self.servers.iter_mut().for_each(|server| {
+            markers.extend(
+                server
+                    .transaction_markers
+                    .iter()
+                    .map(|marker| marker.clone()),
+            );
+        });
+
+        self.servers.iter_mut().for_each(|server| {
+            server.transaction_markers = markers.clone();
+        });
+    }
+
+    pub(in super::super) fn add_transaction_marker(&mut self, marker: TransactionMarker) {
+        self.servers.iter_mut().for_each(|server| {
+            server.transaction_markers.insert(marker.clone());
+        })
     }
 }
 

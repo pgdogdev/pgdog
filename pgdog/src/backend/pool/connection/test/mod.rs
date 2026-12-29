@@ -12,16 +12,16 @@ pub(crate) use setup::*;
 #[tokio::test]
 async fn two_pc_subset_commit_counts() {
     use crate::{
-        frontend::{
-            BufferedQuery,
-            client::query_engine::{TwoPcPhase, TwoPcTransaction},
-        },
+        frontend::client::query_engine::{TwoPcPhase, TwoPcTransaction},
         parameters::ParameterStore,
     };
 
     let mut connection = test_connection();
     connection
-        .start_transaction(false, BufferedQuery::Query(Query::new("BEGIN")))
+        .start_transaction(
+            false,
+            &ClientRequest::from(vec![Query::new("BEGIN").into()]),
+        )
         .unwrap();
     let pid = FrontendPid::new();
     for shard in [1, 2] {
@@ -78,14 +78,11 @@ async fn two_pc_missing_participants_not_counted() {
 
 #[tokio::test]
 async fn two_pc_recovery_subset() {
-    use crate::frontend::{
-        BufferedQuery,
-        client::query_engine::{TwoPcPhase, TwoPcTransaction},
-    };
+    use crate::frontend::client::query_engine::{TwoPcPhase, TwoPcTransaction};
     use crate::parameters::ParameterStore;
     let mut connection = test_connection();
     connection
-        .start_transaction(false, BufferedQuery::Query(Query::new("BEGIN")))
+        .start_transaction(false, &vec![Query::new("BEGIN").into()].into())
         .unwrap();
     let pid = FrontendPid::new();
     for shard in [1, 2] {

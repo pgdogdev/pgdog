@@ -13,7 +13,7 @@ static COMMIT_WITH_LSN: Lazy<ClientRequest> = Lazy::new(|| {
         Query::new(
             "SELECT CASE WHEN pg_is_in_recovery()
                    THEN pg_last_wal_replay_lsn()
-                   ELSE pg_current_wal_lsn()
+                   ELSE pg_current_wal_insert_lsn()
               END",
         )
         .into(),
@@ -53,7 +53,9 @@ impl TransactionEndServer {
             match message.code() {
                 'N' if end.notice.is_none() => end.notice = Some(message.try_into()?),
                 'S' => end.parameter_statuses.push(message.try_into()?),
-                'E' if end.error.is_none() => end.error = Some(message.try_into()?),
+                'E' if end.error.is_none() && (!fetch_lsn || end.lsn.is_none()) => {
+                    end.error = Some(message.try_into()?)
+                }
                 'D' if fetch_lsn => {
                     end.lsn = DataRow::try_from(message)?.get(0, Format::Text);
                 }

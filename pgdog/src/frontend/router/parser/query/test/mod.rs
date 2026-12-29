@@ -543,7 +543,7 @@ fn test_set() {
 fn test_transaction() {
     let (command, mut qp) = command!("BEGIN");
     match command {
-        Command::StartTransaction { query: q, .. } => assert_eq!(q.query(), "BEGIN"),
+        Command::StartTransaction { .. } => (),
         _ => panic!("not a query"),
     };
 

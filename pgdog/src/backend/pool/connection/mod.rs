@@ -10,7 +10,7 @@ use crate::{
     backend::{PubSubClient, pool},
     config::PoolerMode,
     frontend::{
-        BufferedQuery, ClientRequest, Router,
+        ClientRequest, Router,
         router::{CopyRow, Route, parser::Shard},
     },
     net::{Bind, Message, Parameters, Protocol, ProtocolMessage, Query},
@@ -84,10 +84,14 @@ impl Connection {
     pub(crate) fn start_transaction(
         &mut self,
         read_only: bool,
-        transaction_stmt: BufferedQuery,
+        client_request: &ClientRequest,
     ) -> Result<(), Error> {
         let rw_aggressive = self.cluster()?.read_write_strategy().is_aggressive();
         let cluster_read_only = self.cluster()?.read_only();
+        let transaction_stmt = client_request
+            .query()
+            .expect("start_transaction received empty query");
+        let transaction_marker = client_request.route().transaction_marker.clone();
 
         match self.binding {
             Binding::NotConnected => {
@@ -108,6 +112,7 @@ impl Connection {
                         None
                     },
                     transaction_stmt: Some(transaction_stmt),
+                    transaction_marker,
                 });
             }
 
@@ -119,10 +124,16 @@ impl Connection {
             // The query engine will start the transaction on any currently connected shards.
             Binding::Direct(ref mut direct) => {
                 direct.transaction_stmt = Some(transaction_stmt);
+                if let Some(marker) = transaction_marker {
+                    direct.transaction_markers.insert(marker.clone());
+                }
             }
 
             Binding::MultiShard(ref mut multi) => {
                 multi.transaction_stmt = Some(transaction_stmt);
+                if let Some(marker) = transaction_marker {
+                    multi.add_transaction_marker(marker.clone());
+                }
             }
 
             _ => (),
@@ -227,11 +238,15 @@ impl Connection {
         route: &Route,
     ) -> Result<(), Error> {
         // Start a transaction on the server(s) if client started one.
-        let (is_read, transaction_stmt) =
+        let (is_read, transaction_stmt, transaction_marker) =
             if let Binding::Transaction(ref mut transaction) = self.binding {
-                (transaction.is_read, transaction.transaction_stmt.take())
+                (
+                    transaction.is_read,
+                    transaction.transaction_stmt.take(),
+                    transaction.transaction_marker.take(),
+                )
             } else {
-                (None, None)
+                (None, None, None)
             };
 
         // `read_write_split = "aggressive"` lets the first statement
@@ -255,6 +270,7 @@ impl Connection {
                 *shard,
                 transaction_stmt,
                 is_read,
+                transaction_marker,
             ));
         } else {
             // TODO(lev): Shard::Multi intentionally ignored because it's stupid
@@ -280,6 +296,7 @@ impl Connection {
                 route,
                 transaction_stmt,
                 is_read,
+                transaction_marker,
             ));
         }
 
