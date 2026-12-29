@@ -1,4 +1,4 @@
-use crate::frontend::BufferedQuery;
+use crate::frontend::{BufferedQuery, router::parser::TransactionMarker};
 
 /// Transaction state binding. Keeps track of what the client
 /// wants while we wait for a real query.
@@ -12,4 +12,6 @@ pub(crate) struct TransactionBinding {
     pub(super) is_read: Option<bool>,
     // Avoid cloning when we transform.
     pub(super) transaction_stmt: Option<BufferedQuery>,
+    // Transaction marker, if any.
+    pub(super) transaction_marker: Option<TransactionMarker>,
 }

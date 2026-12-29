@@ -11,7 +11,7 @@ fn test_begin_simple() {
     let command = test.execute(vec![Query::new("BEGIN").into()]);
 
     match command {
-        Command::StartTransaction { query: q, .. } => assert_eq!(q.query(), "BEGIN"),
+        Command::StartTransaction { .. } => (),
         _ => panic!("expected StartTransaction, got {command:?}"),
     }
 }

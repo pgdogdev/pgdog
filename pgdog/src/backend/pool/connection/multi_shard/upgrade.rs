@@ -24,7 +24,7 @@ impl<'a> MultiShardUpgrade<'a> {
     }
 
     /// Change the binding by connecting to required shards to serve the request.
-    pub(crate) async fn upgrade(
+    pub(in super::super) async fn upgrade(
         &mut self,
         request: &LbRequest<'_>,
         route: &Route,
@@ -61,29 +61,35 @@ impl<'a> MultiShardUpgrade<'a> {
                 server,
                 shard,
                 linked: false,
+                transaction_markers: Default::default(),
             })
             .collect::<Vec<_>>();
 
         let mut binding = match mem::take(&mut self.connection.binding) {
             Binding::Direct(server) => {
-                // NOTE: the server can be in a partially comitted state, e.g.,
+                // NOTE: the server can be in a partially committed state, e.g.,
                 // implicit transaction. We expect the client to send a final `Sync`
                 // in this case.
                 servers.push(server.server);
 
-                MultiBinding {
+                let mut binding = MultiBinding {
                     servers,
                     state: MultiShard::new(total_shards, route).boxed(),
                     transaction_stmt: server.transaction_stmt,
                     is_read: server.is_read,
                     pending_error: None,
-                }
+                };
+
+                binding.sync_transaction_markers();
+
+                binding
             }
 
             Binding::MultiShard(mut binding) => {
                 // NOTE: same note on partial state as above.
                 binding.servers.extend(servers);
                 binding.state.update(total_shards, route);
+                binding.sync_transaction_markers();
 
                 binding
             }

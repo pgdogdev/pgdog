@@ -122,6 +122,8 @@ impl QueryParser {
                         .map(str::to_owned),
                 };
 
+                route.transaction_marker = context.router_context.transaction_marker();
+
                 if route.is_cross_shard() && context.shards == 1 {
                     context
                         .shards_calculator

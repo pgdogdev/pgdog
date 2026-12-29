@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    frontend::{BufferedQuery, client::TransactionType},
-    net::parameter::ParameterValue,
-};
+use crate::{frontend::client::TransactionType, net::parameter::ParameterValue};
 use lazy_static::lazy_static;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,7 +32,6 @@ pub(crate) enum Command {
         route: Route,
     },
     StartTransaction {
-        query: Box<BufferedQuery>,
         transaction_type: TransactionType,
         route: Route,
     },

@@ -2,8 +2,8 @@ use crate::{
     backend::pool::{Connection, LbRequest},
     config::config,
     frontend::{
-        BufferedQuery, Client, ClientComms, ClientRequest, Command, DiscardTarget, Error, Router,
-        RouterContext, Stats, UnlistenTarget,
+        Client, ClientComms, ClientRequest, Command, DiscardTarget, Error, Router, RouterContext,
+        Stats, UnlistenTarget,
         client::query_engine::{hooks::QueryEngineHooks, route_query::ClusterCheck},
         prepared_statements::Error as PreparedStatementError,
         router::{Route, parser::Shard},
@@ -235,17 +235,10 @@ impl QueryEngine {
                     .await?
             }
             Command::StartTransaction {
-                query,
-                transaction_type,
-                ..
+                transaction_type, ..
             } => {
-                self.start_transaction(
-                    context,
-                    client_request,
-                    query.as_ref().clone(),
-                    *transaction_type,
-                )
-                .await?
+                self.start_transaction(context, client_request, *transaction_type)
+                    .await?
             }
             Command::CommitTransaction { .. } | Command::RollbackTransaction { .. } => {
                 let rollback = matches!(command, Command::RollbackTransaction { .. });

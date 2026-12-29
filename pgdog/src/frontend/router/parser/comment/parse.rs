@@ -4,6 +4,7 @@ use regex::Regex;
 use crate::backend::ShardingSchema;
 use crate::config::database::Role;
 use crate::frontend::RoutingComment;
+use crate::frontend::router::parser::TransactionMarker;
 use crate::frontend::router::sharding::{ShardOrLookup, lookup::shard_for_bare_key};
 
 use super::super::{Error, Shard};
@@ -18,6 +19,11 @@ static DIRECTIVE: Lazy<Regex> = Lazy::new(|| {
               | (?<bare>[0-9a-zA-Z-]+)
             )
           | role:\x20*         (?<role>\S*?)(?:\s|\*/|$)
+          | txn_marker:\x20*   (?:
+                "(?<txn_marker_double_quoted>[^"]*)"
+              | '(?<txn_marker_single_quoted>[^']*)'
+              | (?<txn_marker_bare>\S*?)(?:\s|\*/|$)
+            )
           | lsn:\x20*          (?<lsn>[0-9a-fA-F]{1,8}/[0-9a-fA-F]{1,8})(?:\s|\*/|$)
         )"#,
     )
@@ -28,6 +34,7 @@ pub(super) fn directives(comment: &str, schema: &ShardingSchema) -> Result<Routi
     let mut shard = None;
     let mut sharding_key = None;
     let mut role = None;
+    let mut txn_marker = None;
     let mut lsn = None;
 
     // Keep the first match for each directive, regardless of their order.
@@ -40,6 +47,12 @@ pub(super) fn directives(comment: &str, schema: &ShardingSchema) -> Result<Routi
                 .or_else(|| value("bare"))
         });
         role = role.or_else(|| value("role"));
+        txn_marker = txn_marker.or_else(|| {
+            value("txn_marker_double_quoted")
+                .or_else(|| value("txn_marker_single_quoted"))
+                .or_else(|| value("txn_marker_bare"))
+                .filter(|v| !v.is_empty())
+        });
         lsn = lsn.or_else(|| value("lsn"));
     }
 
@@ -67,5 +80,6 @@ pub(super) fn directives(comment: &str, schema: &ShardingSchema) -> Result<Routi
         label,
         sharding_key: sharding_key.map(str::to_owned),
         lsn: lsn.and_then(|value| value.parse().ok()),
+        txn_marker: txn_marker.map(TransactionMarker::from),
     })
 }

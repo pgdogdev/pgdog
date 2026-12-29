@@ -1,7 +1,8 @@
-use crate::net::FrontendPid;
+use crate::frontend::router::parser::TransactionMarkers;
 use crate::parameters::ParameterStore;
+use crate::{frontend::ClientRequest, net::FrontendPid};
 
-use super::Guard;
+use super::{Error, Guard, TransactionEnd, TransactionEndServer};
 use std::ops::{Deref, DerefMut};
 
 /// Postgres connection with link state,
@@ -14,6 +15,8 @@ pub(crate) struct LinkedServer {
     pub(super) shard: usize,
     // Parameters were sync'ed.
     pub(super) linked: bool,
+    // Transaction identifiers currently tracked on this connection.
+    pub(super) transaction_markers: TransactionMarkers,
 }
 
 impl LinkedServer {
@@ -23,7 +26,7 @@ impl LinkedServer {
         id: FrontendPid,
         params: &ParameterStore,
         transaction_stmt: Option<&str>,
-    ) -> Result<usize, super::Error> {
+    ) -> Result<usize, Error> {
         if self.linked {
             return Ok(0);
         }
@@ -36,6 +39,23 @@ impl LinkedServer {
         self.linked = true;
 
         Ok(params)
+    }
+
+    pub(super) async fn send(&mut self, client_request: &ClientRequest) -> Result<(), Error> {
+        self.transaction_markers
+            .check_and_save(client_request.route());
+        self.server.send(client_request).await
+    }
+
+    pub(super) async fn end_transaction(
+        &mut self,
+        rollback: bool,
+    ) -> Result<TransactionEnd, Error> {
+        let end = TransactionEndServer::send(self, rollback, !self.transaction_markers.is_empty())
+            .await?;
+        // Session mode and pinned connections don't drop LinkedServer.
+        self.transaction_markers.clear();
+        Ok(end.into())
     }
 }
 
@@ -94,6 +114,7 @@ pub(crate) mod test {
                 server,
                 shard,
                 linked: false,
+                transaction_markers: Default::default(),
             };
 
             TestLinkedServer {

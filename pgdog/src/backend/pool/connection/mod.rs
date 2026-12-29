@@ -2,7 +2,7 @@
 
 use futures::future::try_join_all;
 use tokio::select;
-use tokio::time::Instant;
+
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
     backend::{PubSubClient, pool},
     config::PoolerMode,
     frontend::{
-        BufferedQuery, ClientRequest, Router, SetParam,
+        ClientRequest, Router,
         router::{CopyRow, Route, parser::Shard},
     },
     net::{Bind, Message, Parameters, Protocol, ProtocolMessage, Query},
@@ -47,6 +47,8 @@ use cluster_connection::ClusterConnection;
 pub(crate) use direct::DirectBinding;
 pub(crate) use linked_server::LinkedServer;
 pub(crate) use transaction::TransactionBinding;
+pub(crate) use transaction_end::TransactionEnd;
+use transaction_end::TransactionEndServer;
 
 use multi_shard::MultiBinding;
 
@@ -82,10 +84,14 @@ impl Connection {
     pub(crate) fn start_transaction(
         &mut self,
         read_only: bool,
-        transaction_stmt: BufferedQuery,
+        client_request: &ClientRequest,
     ) -> Result<(), Error> {
         let rw_aggressive = self.cluster()?.read_write_strategy().is_aggressive();
         let cluster_read_only = self.cluster()?.read_only();
+        let transaction_stmt = client_request
+            .query()
+            .expect("start_transaction received empty query");
+        let transaction_marker = client_request.route().transaction_marker.clone();
 
         match self.binding {
             Binding::NotConnected => {
@@ -106,6 +112,7 @@ impl Connection {
                         None
                     },
                     transaction_stmt: Some(transaction_stmt),
+                    transaction_marker,
                 });
             }
 
@@ -117,10 +124,16 @@ impl Connection {
             // The query engine will start the transaction on any currently connected shards.
             Binding::Direct(ref mut direct) => {
                 direct.transaction_stmt = Some(transaction_stmt);
+                if let Some(marker) = transaction_marker {
+                    direct.transaction_markers.insert(marker.clone());
+                }
             }
 
             Binding::MultiShard(ref mut multi) => {
                 multi.transaction_stmt = Some(transaction_stmt);
+                if let Some(marker) = transaction_marker {
+                    multi.add_transaction_marker(marker.clone());
+                }
             }
 
             _ => (),
@@ -225,11 +238,15 @@ impl Connection {
         route: &Route,
     ) -> Result<(), Error> {
         // Start a transaction on the server(s) if client started one.
-        let (is_read, transaction_stmt) =
+        let (is_read, transaction_stmt, transaction_marker) =
             if let Binding::Transaction(ref mut transaction) = self.binding {
-                (transaction.is_read, transaction.transaction_stmt.take())
+                (
+                    transaction.is_read,
+                    transaction.transaction_stmt.take(),
+                    transaction.transaction_marker.take(),
+                )
             } else {
-                (None, None)
+                (None, None, None)
             };
 
         // `read_write_split = "aggressive"` lets the first statement
@@ -253,6 +270,7 @@ impl Connection {
                 *shard,
                 transaction_stmt,
                 is_read,
+                transaction_marker,
             ));
         } else {
             // TODO(lev): Shard::Multi intentionally ignored because it's stupid
@@ -278,6 +296,7 @@ impl Connection {
                 route,
                 transaction_stmt,
                 is_read,
+                transaction_marker,
             ));
         }
 
@@ -473,26 +492,9 @@ impl Connection {
         }
     }
 
-    /// Execute an internal query on all connected servers.
-    pub(crate) async fn execute(
-        &mut self,
-        query: impl Into<Query> + Clone,
-    ) -> Result<Vec<Message>, Error> {
-        self.binding.execute(query).await
-    }
-
-    /// Record a successfully executed parser-classified statement.
-    pub(crate) fn statement_completed(&mut self, route: &Route) {
-        self.binding.statement_completed(route);
-    }
-
     /// We are done and can disconnect from this server.
     pub(crate) fn done(&self) -> bool {
         self.binding.done() && !self.binding.is_locked()
-    }
-
-    pub(crate) fn take_last_query_exec_time(&mut self) -> Option<Instant> {
-        self.binding.take_last_query_exec_time()
     }
 
     /// Lock this connection to the client, preventing it's
@@ -500,18 +502,8 @@ impl Connection {
     pub(crate) fn lock(&mut self, lock: bool) {
         self.binding.set_locked(lock);
         if lock {
-            self.binding.dirty();
+            self.binding.mark_dirty();
         }
-    }
-
-    /// Clean up held server connections when they go back to the pool.
-    pub(crate) fn mark_dirty(&mut self) {
-        self.binding.dirty();
-    }
-
-    /// Record a SET the server confirmed on every held server connection.
-    pub(crate) fn record_set(&mut self, param: &SetParam, in_transaction: bool) {
-        self.binding.record_set(param, in_transaction);
     }
 
     /// Check if any held server connection is currently locked to a client.

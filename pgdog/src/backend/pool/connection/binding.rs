@@ -113,6 +113,17 @@ impl Binding {
         }
     }
 
+    pub(crate) async fn end_transaction(
+        &mut self,
+        rollback: bool,
+    ) -> Result<TransactionEnd, Error> {
+        match self {
+            Binding::Direct(server) => server.end_transaction(rollback).await,
+            Binding::MultiShard(servers) => servers.end_transaction(rollback).await,
+            _ => Ok(Default::default()),
+        }
+    }
+
     /// Record successful parser-classified statements on each target pool.
     pub(crate) fn statement_completed(&mut self, route: &Route) {
         let Some(statement_type) = route.statement_type() else {
@@ -304,7 +315,7 @@ impl Binding {
         }
     }
 
-    pub(super) fn record_set(&mut self, param: &SetParam, in_transaction: bool) {
+    pub(crate) fn record_set(&mut self, param: &SetParam, in_transaction: bool) {
         match self {
             Binding::Direct(server, ..) => server.record_set(param, in_transaction),
             Binding::MultiShard(servers) => servers
@@ -314,7 +325,7 @@ impl Binding {
         }
     }
 
-    pub(super) fn dirty(&mut self) {
+    pub(crate) fn mark_dirty(&mut self) {
         match self {
             Binding::Direct(server, ..) => server.mark_dirty(true),
             Binding::MultiShard(servers) => servers.iter_mut().for_each(|s| s.mark_dirty(true)),

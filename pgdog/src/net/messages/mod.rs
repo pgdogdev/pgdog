@@ -144,13 +144,13 @@ impl Source {
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Message {
     payload: Bytes,
-    stream: bool,
-    source: Source,
+    streaming: bool,
+    origin: Source,
 }
 
 impl MemoryUsage for Message {
     fn memory_usage(&self) -> usize {
-        std::mem::size_of::<Bytes>() + self.stream.memory_usage() + std::mem::size_of::<Source>()
+        std::mem::size_of::<Bytes>() + self.streaming.memory_usage() + std::mem::size_of::<Source>()
     }
 }
 
@@ -158,7 +158,7 @@ impl std::fmt::Debug for Message {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.code() {
             'Q' => Query::from_bytes(self.payload()).unwrap().fmt(f),
-            'D' => match self.source {
+            'D' => match self.origin {
                 Source::Frontend => Describe::from_bytes(self.payload()).unwrap().fmt(f),
                 Source::Backend(_) | Source::Internal => {
                     DataRow::from_bytes(self.payload()).unwrap().fmt(f)
@@ -166,7 +166,7 @@ impl std::fmt::Debug for Message {
             },
             'P' => Parse::from_bytes(self.payload()).unwrap().fmt(f),
             'B' => Bind::from_bytes(self.payload()).unwrap().fmt(f),
-            'S' => match self.source {
+            'S' => match self.origin {
                 Source::Frontend => f.debug_struct("Sync").finish(),
                 Source::Backend(_) | Source::Internal => {
                     ParameterStatus::from_bytes(self.payload()).unwrap().fmt(f)
@@ -175,7 +175,7 @@ impl std::fmt::Debug for Message {
             '1' => ParseComplete::from_bytes(self.payload()).unwrap().fmt(f),
             '2' => BindComplete::from_bytes(self.payload()).unwrap().fmt(f),
             '3' => f.debug_struct("CloseComplete").finish(),
-            'E' => match self.source {
+            'E' => match self.origin {
                 Source::Frontend => f.debug_struct("Execute").finish(),
                 Source::Backend(_) | Source::Internal => {
                     ErrorResponse::from_bytes(self.payload()).unwrap().fmt(f)
@@ -183,7 +183,7 @@ impl std::fmt::Debug for Message {
             },
             'T' => RowDescription::from_bytes(self.payload()).unwrap().fmt(f),
             'Z' => ReadyForQuery::from_bytes(self.payload()).unwrap().fmt(f),
-            'C' => match self.source {
+            'C' => match self.origin {
                 Source::Frontend => Close::from_bytes(self.payload()).unwrap().fmt(f),
                 Source::Backend(_) | Source::Internal => {
                     CommandComplete::from_bytes(self.payload()).unwrap().fmt(f)
@@ -219,7 +219,7 @@ impl Protocol for Message {
     }
 
     fn streaming(&self) -> bool {
-        self.stream
+        self.streaming
     }
 }
 
@@ -227,8 +227,8 @@ impl FromBytes for Message {
     fn from_bytes(bytes: Bytes) -> Result<Self, Error> {
         Ok(Self {
             payload: bytes,
-            stream: false,
-            source: Source::default(),
+            streaming: false,
+            origin: Source::default(),
         })
     }
 }
@@ -238,14 +238,14 @@ impl Message {
     pub(crate) fn new(payload: Bytes) -> Self {
         Self {
             payload,
-            stream: false,
-            source: Source::default(),
+            streaming: false,
+            origin: Source::default(),
         }
     }
 
     /// This message is part of a stream and should be flushed asap.
     pub(crate) fn stream(mut self, stream: bool) -> Self {
-        self.stream = stream;
+        self.streaming = stream;
         self
     }
 
@@ -265,19 +265,19 @@ impl Message {
 
     /// This message is coming from the backend.
     pub(crate) fn backend(mut self, id: BackendPid) -> Self {
-        self.source = Source::Backend(id);
+        self.origin = Source::Backend(id);
         self
     }
 
     /// This message is coming from the frontend.
     pub(crate) fn frontend(mut self) -> Self {
-        self.source = Source::Frontend;
+        self.origin = Source::Frontend;
         self
     }
 
     /// Where is this message coming from?
     pub(crate) fn source(&self) -> Source {
-        self.source
+        self.origin
     }
 
     #[cfg(test)]

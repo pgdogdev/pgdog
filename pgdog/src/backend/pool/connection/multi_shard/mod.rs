@@ -23,7 +23,7 @@ mod test;
 mod upgrade;
 mod validator;
 
-pub(crate) use binding::MultiBinding;
+pub(super) use binding::MultiBinding;
 use describe::DescribedBy;
 pub(crate) use error::Error;
 pub(crate) use upgrade::MultiShardUpgrade;

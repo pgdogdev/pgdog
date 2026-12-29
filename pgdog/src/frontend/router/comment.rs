@@ -1,6 +1,7 @@
 use pgdog_stats::Lsn;
 
 use crate::config::Role;
+use crate::frontend::router::parser::TransactionMarker;
 use crate::frontend::router::sharding::ShardOrLookup;
 
 /// Information that was parsed from a comment on the query string received
@@ -12,6 +13,7 @@ pub(in crate::frontend) struct RoutingComment {
     pub(super) sharding_key: Option<String>,
     pub(super) lsn: Option<Lsn>,
     pub(super) label: Option<String>,
+    pub(super) txn_marker: Option<TransactionMarker>,
 }
 
 impl RoutingComment {
@@ -23,6 +25,7 @@ impl RoutingComment {
             sharding_key: None,
             lsn: None,
             label: None,
+            txn_marker: None,
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::frontend::router::parser::{TransactionMarker, TransactionMarkers};
 use crate::parameters::ParameterStore;
 use crate::{frontend::BufferedQuery, net::FrontendPid};
 use std::ops::{Deref, DerefMut};
@@ -23,12 +24,14 @@ impl DirectBinding {
         shard: usize,
         transaction_stmt: Option<BufferedQuery>,
         is_read: bool,
+        transaction_marker: Option<TransactionMarker>,
     ) -> Self {
         Self {
             server: LinkedServer {
                 server,
                 shard,
                 linked: false,
+                transaction_markers: TransactionMarkers::new(transaction_marker),
             },
             transaction_stmt,
             is_read,

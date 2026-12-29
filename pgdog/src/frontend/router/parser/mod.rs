@@ -30,6 +30,7 @@ mod sequence;
 pub(crate) mod statement;
 pub(crate) mod statement_type;
 mod table;
+mod transaction_marker;
 pub(crate) mod value;
 mod where_clause;
 
@@ -59,5 +60,6 @@ pub(crate) use sequence::Sequence;
 pub(crate) use statement::{SchemaLookupContext, StatementParser};
 pub(crate) use statement_type::StatementType;
 pub(crate) use table::Table;
+pub(crate) use transaction_marker::{TransactionMarker, TransactionMarkers};
 pub(crate) use value::Value;
 pub(crate) use where_clause::{TablesSource, WhereClause};

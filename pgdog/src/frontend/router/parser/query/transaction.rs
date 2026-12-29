@@ -42,7 +42,6 @@ impl QueryParser {
             TRANS_STMT_BEGIN | TRANS_STMT_START => {
                 let transaction_type = Self::transaction_type(stmt.options());
                 return Ok(Command::StartTransaction {
-                    query: Box::new(context.query()?.clone()),
                     transaction_type,
                     route: route
                         .with_read(transaction_type == TransactionType::ReadOnly)

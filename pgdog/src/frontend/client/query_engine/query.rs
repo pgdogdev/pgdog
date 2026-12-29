@@ -630,7 +630,7 @@ impl QueryEngine {
             debug!("[2pc] enabling automatic transaction");
             self.two_pc.set_auto();
             self.backend
-                .start_transaction(false, BufferedQuery::Query(Query::new("BEGIN")))?;
+                .start_transaction(false, &vec![Query::new("BEGIN").into()].into())?;
         }
 
         Ok(())
