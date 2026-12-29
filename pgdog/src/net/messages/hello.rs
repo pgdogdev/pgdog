@@ -13,6 +13,13 @@ use std::{marker::Unpin, ops::Deref};
 
 use super::{super::Parameter, FromBytes, Payload, Protocol, ToBytes};
 
+/// Maximum startup packet payload size, matching PostgreSQL.
+const STARTUP_SIZE_LIMIT: i32 = 10_000 + 4; // +4 matches Postgres' implementation, excluding itself.
+
+/// Minimum total startup packet size: 4-byte length prefix plus at least
+/// a 4-byte protocol version or request code.
+const STARTUP_MIN_PACKET_LEN: i32 = 8;
+
 /// First message a client sends to the server
 /// and a server expects from a client.
 ///
@@ -37,6 +44,11 @@ impl Startup {
     /// Read Startup message from a stream.
     pub(crate) async fn from_stream(stream: &mut (impl AsyncRead + Unpin)) -> Result<Self, Error> {
         let len = stream.read_i32().await?;
+
+        if !(STARTUP_MIN_PACKET_LEN..=STARTUP_SIZE_LIMIT + 4).contains(&len) {
+            return Err(Error::InvalidStartupLength(len));
+        }
+
         let code = stream.read_i32().await?;
 
         debug!("📡 => {}", code);
@@ -505,6 +517,21 @@ mod test {
         .map(|(n, v)| (n.to_string(), v.to_string()))
         .collect();
         assert_eq!(parsed, expected);
+    }
+
+    #[tokio::test]
+    async fn test_startup_packet_size_limit() {
+        let (mut write, mut read) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            // One byte over the maximum total packet length (payload limit + 4-byte prefix).
+            buf.put_i32(STARTUP_SIZE_LIMIT + 4 + 1);
+            buf.put_i32(ProtocolVersion::V3_0.as_i32());
+            write.write_all(&buf).await.unwrap();
+        });
+
+        let result = Startup::from_stream(&mut read).await;
+        assert!(matches!(result, Err(Error::InvalidStartupLength(_))));
     }
 
     #[tokio::test]
