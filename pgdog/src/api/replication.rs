@@ -256,18 +256,30 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
             self.state.databases(),
             self.validation_stage
         );
-        self.replicate_until_cutover(ctx, cutover, PostDataValidationStage::DuringReplication)
-            .await?;
-        self.sync_schema(
-            ctx,
-            self.schema_sync
-                .clone()
-                .phase(SchemaSyncPhase::Cutover)
-                .ignore_errors(true)
-                .direction(self.state.direction())
-                .build(),
-        )
-        .await?;
+        let replicated = self
+            .replicate_until_cutover(ctx, cutover, PostDataValidationStage::DuringReplication)
+            .await;
+
+        if replicated.is_err() && cutover != CutoverMode::Disabled {
+            return replicated;
+        }
+
+        // On the cancellation call the cutover schema_sync.
+        // That will still sync the sequences on stop in case
+        // we have run the replication without actual cutover.
+        let synced = self
+            .sync_schema(
+                ctx,
+                self.schema_sync
+                    .clone()
+                    .phase(SchemaSyncPhase::Cutover)
+                    .ignore_errors(true)
+                    .direction(self.state.direction())
+                    .build(),
+            )
+            .await;
+
+        replicated.and(synced)?;
         self.post_data_validation(ctx, PostDataValidationStage::BeforeCutover)
             .await?;
 

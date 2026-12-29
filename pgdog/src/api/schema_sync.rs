@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::OnceCell;
+use tokio_util::sync::CancellationToken;
 
 use futures::future::try_join_all;
 use pgdog_stats::{
@@ -69,6 +70,20 @@ pub(crate) type SchemaSyncBuilder = SchemaSyncTaskBuilder<
     >,
 >;
 
+impl SchemaSyncTask {
+    /// Returns the cancellation tokens suitable for the specific run.
+    /// In some cases we ignore the parent cancellation token to
+    /// execute the finish steps of the run (like for --tables_only)
+    fn cancellation_token(&self, ctx: &TaskContext<Self>) -> CancellationToken {
+        let token = ctx.cancellation_token();
+        if self.phase == SchemaSyncPhase::Cutover && token.is_cancelled() {
+            CancellationToken::new()
+        } else {
+            token
+        }
+    }
+}
+
 impl Task for SchemaSyncTask {
     type Status = SchemaSyncStatus;
     type Output = ();
@@ -90,7 +105,7 @@ impl Task for SchemaSyncTask {
 
     #[allow(clippy::print_stdout)]
     async fn run(self, ctx: TaskContext<Self>) -> Result<(), SchemaSyncError> {
-        let cancel = ctx.cancellation_token();
+        let cancel = self.cancellation_token(&ctx);
 
         // Pools reload between phases, so resolve late.
         let mut schema_sync = SchemaSync::new(
@@ -140,6 +155,7 @@ impl Task for SchemaSyncTask {
                 statements: &statements,
                 ignore_errors: self.ignore_errors,
                 restore,
+                cancel: cancel.clone(),
             })
         });
 
@@ -165,6 +181,7 @@ struct SchemaShardTask<'a> {
     statements: &'a [Statement],
     ignore_errors: bool,
     restore: ShardRestore,
+    cancel: CancellationToken,
 }
 
 impl Task for SchemaShardTask<'_> {
@@ -181,7 +198,7 @@ impl Task for SchemaShardTask<'_> {
     }
 
     async fn run(self, ctx: TaskContext<Self>) -> Result<(), SchemaSyncError> {
-        let cancel = ctx.cancellation_token();
+        let cancel = self.cancel;
         if cancel.is_cancelled() {
             return Err(SchemaSyncError::Aborted);
         }

@@ -14,7 +14,7 @@ use crate::api::replication::{ReplicationOptions, ReplicationTask};
 use crate::api::schema_sync::{SchemaSyncPhase, SchemaSyncTask};
 use crate::api::synchronize_tables::SynchronizeTablesTask;
 use crate::api::task::TaskContext;
-use crate::api::{ReshardingError, Task, run_task};
+use crate::api::{ReshardingError, Task};
 use crate::backend::replication::logical::controller::ReshardingController;
 use crate::backend::replication::logical::run::ReshardOptions;
 use crate::config::config;
@@ -62,7 +62,6 @@ impl Task for ReshardTask {
             .databases(state.databases())
             .publication(state.publication().to_owned());
 
-        let mut copied = false;
         let mut replicated = false;
         let mut result: Result<(), ReshardingError> = Box::pin(async {
             run.claim(ctx.root_id()).await?;
@@ -86,9 +85,6 @@ impl Task for ReshardTask {
                 state.reload()?;
             }
 
-            // Replicate-only continues an earlier copy.
-            copied = options.replicate_only;
-
             // Copy the data, unless replicate-only.
             if !options.replicate_only {
                 ctx.set_status(ReshardStatus::SyncingData);
@@ -99,7 +95,6 @@ impl Task for ReshardTask {
                         .build(),
                 )
                 .await?;
-                copied = true;
             }
 
             // Post-data schema sync (secondary indexes, constraints): the
@@ -143,7 +138,7 @@ impl Task for ReshardTask {
                     &run,
                     ReplicationOptions::builder()
                         .cutover(cutover)
-                        .schema_sync(schema_sync.clone())
+                        .schema_sync(schema_sync)
                         .validate(!options.skip_schema_sync && !options.replicate_only)
                         .build(),
                     &ctx,
@@ -174,22 +169,6 @@ impl Task for ReshardTask {
                 warn!("failed to clean up the resharding run: {err}");
             } else {
                 result = Err(err.into());
-            }
-        }
-
-        if options.tables_only && copied {
-            // There's no cutover, so run the cutover phase here to set the
-            // tables' sequences. It's a separate task because a stop cancels
-            // this one and every subtask.
-            let sequences = run_task(
-                schema_sync
-                    .phase(SchemaSyncPhase::Cutover)
-                    .ignore_errors(true)
-                    .build(),
-            )
-            .await;
-            if let Err(err) = sequences {
-                warn!("failed to sync sequences: {err}");
             }
         }
 

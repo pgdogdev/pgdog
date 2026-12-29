@@ -323,6 +323,7 @@ const TASK_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) struct TaskStorage {
     tasks: Arc<TasksMap>,
     retention: Duration,
+    shutdown: CancellationToken,
 }
 
 impl Default for TaskStorage {
@@ -455,6 +456,7 @@ impl TaskStorage {
         Self {
             tasks: Arc::default(),
             retention,
+            shutdown: CancellationToken::new(),
         }
     }
 
@@ -472,7 +474,7 @@ impl TaskStorage {
 
         let subtasks = Arc::new(tasks.child());
 
-        let cancellation_token = CancellationToken::new();
+        let cancellation_token = self.shutdown.child_token();
         let entry = TaskEntry {
             id,
             started_at: SystemTime::now(),
@@ -579,12 +581,6 @@ impl TaskStorage {
         Some(state)
     }
 
-    fn cancel_all(&self) {
-        for task in &self.tasks.map {
-            task.value().cancel();
-        }
-    }
-
     /// Number of root tasks that did not reach a terminal state yet.
     fn running_tasks(&self) -> usize {
         let mut running = 0;
@@ -600,13 +596,14 @@ impl TaskStorage {
     }
 
     pub(crate) async fn shutdown(&self, limit: Duration) {
+        self.shutdown.cancel();
+
         let mut running = self.running_tasks();
         if running == 0 {
             return;
         }
 
         info!("stopping {running} running tasks");
-        self.cancel_all();
 
         let deadline = Instant::now() + limit;
         while running > 0 && Instant::now() < deadline {
@@ -1625,6 +1622,18 @@ mod tests {
 
         // Aborted right away: the paused clock did not advance.
         assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[test(start_paused = true)]
+    async fn test_task_started_after_shutdown_is_cancelled() {
+        let storage = TaskStorage::default();
+        storage.shutdown(Duration::from_secs(1)).await;
+
+        let task = storage.run(Gate {
+            gate: Arc::new(Notify::new()),
+        });
+
+        assert!(matches!(task.await, Err(TaskError::Cancelled)));
     }
 
     #[test]
