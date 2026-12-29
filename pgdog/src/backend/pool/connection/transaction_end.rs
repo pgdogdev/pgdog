@@ -1,5 +1,12 @@
+use once_cell::sync::Lazy;
+
 use super::*;
 use crate::net::{ErrorResponse, NoticeResponse, ParameterStatus};
+
+static COMMIT: Lazy<ClientRequest> =
+    Lazy::new(|| ClientRequest::from(vec![Query::new("COMMIT").into()]));
+static ROLLBACK: Lazy<ClientRequest> =
+    Lazy::new(|| ClientRequest::from(vec![Query::new("ROLLBACK").into()]));
 
 #[derive(Default, Debug)]
 pub(crate) struct TransactionEnd {
@@ -20,10 +27,8 @@ impl Connection {
         }
 
         // The default route targets all participants, regardless of client routing hints.
-        let query = Query::new(if rollback { "ROLLBACK" } else { "COMMIT" });
-        self.binding
-            .send(&ClientRequest::from(vec![query.into()]))
-            .await?;
+        let req = if rollback { &ROLLBACK } else { &COMMIT };
+        self.binding.send(req).await?;
 
         while self.binding.has_more_messages() {
             let message = self.binding.read().await?;
