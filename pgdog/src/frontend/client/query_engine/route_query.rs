@@ -171,6 +171,7 @@ impl QueryEngine {
                         | RewriteError::UnsupportedGroupBy(_)
                         | RewriteError::UnsupportedLimit(_)
                         | RewriteError::UnsupportedDistinctOn(_)
+                        | RewriteError::UnsupportedWindowFunction
                         | RewriteError::OrderByExpressionUnsupported),
                     ) => {
                         if let Some(transaction) = context.transaction.as_mut() {

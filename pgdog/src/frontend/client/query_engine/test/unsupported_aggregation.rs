@@ -41,6 +41,12 @@ async fn test_unsupported_aggregation_keeps_connection_usable() {
              FETCH FIRST 1 ROWS WITH TIES",
             "FETCH FIRST ... WITH TIES is not supported across shards",
         ),
+        (
+            // Each shard would number its own rows from 1.
+            "SELECT id, row_number() OVER (ORDER BY id) FROM sharded",
+            "cross-shard window functions are unsupported unless PARTITION BY \
+             includes the sharding key",
+        ),
     ] {
         for begin in [None, Some("BEGIN"), Some("BEGIN READ ONLY")] {
             timeout(Duration::from_secs(5), async {
