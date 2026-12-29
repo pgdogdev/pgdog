@@ -351,6 +351,8 @@ impl Server {
         let key = key_data.unwrap_or_else(BackendKeyData::random_legacy);
         let params = Arc::new(Parameters::from(params));
 
+        stream_buffer.shrink_to_fit();
+
         info!(
             "new server connection: auth={}, source={}, reason={} [{}] {}",
             auth_type,
