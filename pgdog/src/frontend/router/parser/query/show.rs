@@ -13,7 +13,6 @@ impl QueryParser {
                 name: "shards".into(),
                 value: context.shards.to_string(),
             },
-            Some("pgdog.unique_id") => Command::UniqueId,
             _ => {
                 context
                     .shards_calculator

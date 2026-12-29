@@ -234,7 +234,6 @@ impl QueryEngine {
                 self.show_internal_value(context, name.clone(), value.clone())
                     .await?
             }
-            Command::UniqueId => self.unique_id(context).await?,
             Command::StartTransaction {
                 query,
                 transaction_type,

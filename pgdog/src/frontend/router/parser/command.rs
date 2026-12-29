@@ -71,7 +71,6 @@ pub(crate) enum Command {
         shard: Shard,
     },
     Unlisten(UnlistenTarget),
-    UniqueId,
 }
 
 impl Command {
