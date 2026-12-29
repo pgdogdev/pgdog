@@ -456,12 +456,7 @@ impl MultiBinding {
         let mut markers = TransactionMarkers::default();
 
         self.servers.iter_mut().for_each(|server| {
-            markers.extend(
-                server
-                    .transaction_markers
-                    .iter()
-                    .map(|marker| marker.clone()),
-            );
+            markers.extend(server.transaction_markers.iter().cloned());
         });
 
         self.servers.iter_mut().for_each(|server| {

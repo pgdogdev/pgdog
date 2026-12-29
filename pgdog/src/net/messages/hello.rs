@@ -25,6 +25,10 @@ const STARTUP_MIN_PACKET_LEN: i32 = 8;
 ///
 /// See: <https://www.postgresql.org/docs/current/protocol-message-formats.html>
 #[derive(Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Startup is by far the most common variant"
+)]
 pub(crate) enum Startup {
     /// SSLRequest (F)
     Ssl,
