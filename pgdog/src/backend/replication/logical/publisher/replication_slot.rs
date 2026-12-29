@@ -120,8 +120,21 @@ impl<K> Deref for ReplicationSlot<K> {
     }
 }
 
+const MAX_SLOT_NAME_LEN: usize = 63;
+
 pub(crate) fn reverse_slot_name(base: &str) -> String {
-    format!("{base}_reverse")
+    format!("{base}_rev")
+}
+
+pub(crate) fn check_slot_name(base: &str, shards: usize) -> Result<(), Error> {
+    let longest = format!("{}_{}", reverse_slot_name(base), shards.saturating_sub(1));
+    if longest.len() > MAX_SLOT_NAME_LEN {
+        return Err(Error::SlotNameTooLong {
+            name: base.to_owned(),
+            max: MAX_SLOT_NAME_LEN - (longest.len() - base.len()),
+        });
+    }
+    Ok(())
 }
 
 impl ReplicationSlot<Permanent> {
@@ -814,6 +827,19 @@ mod test {
         assert_eq!(lsn.high, 1);
         let lsn = lsn.to_string();
         assert_eq!(lsn, original);
+    }
+
+    #[test]
+    fn slot_name_leaves_room_for_the_reverse_postfix_and_the_shard() {
+        for (shards, longest) in [(1, 57), (10, 57), (11, 56)] {
+            check_slot_name(&"a".repeat(longest), shards).unwrap();
+
+            let refused = check_slot_name(&"a".repeat(longest + 1), shards);
+            assert!(
+                matches!(refused, Err(Error::SlotNameTooLong { max, .. }) if max == longest),
+                "{refused:?}"
+            );
+        }
     }
 
     #[tokio::test]

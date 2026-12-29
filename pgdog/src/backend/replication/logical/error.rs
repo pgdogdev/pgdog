@@ -3,7 +3,7 @@ use std::num::ParseIntError;
 
 use derive_more::{Display, Error};
 
-use crate::util::sync::worker_pool;
+use crate::util::{docs_url, sync::worker_pool};
 use crate::{backend::replication::publisher::PublicationTable, net::ErrorResponse};
 
 use super::run::snapshot::ConfigMismatch;
@@ -43,7 +43,8 @@ impl ResumeRefusal {
         } = databases;
         match self {
             Self::ConfigNotSwapped => format!(
-                "swap \"{source}\" and \"{destination}\" in all sections of pgdog.toml and users.toml"
+                "the saved state says the cutover is complete, but the config does not match it; for troubleshooting, see {}",
+                docs_url(CUTOVER_DOCS)
             ),
             Self::ReversePhase => "abort it with WITH (abort)".to_owned(),
             Self::RecordOnSource => format!(
@@ -52,6 +53,8 @@ impl ResumeRefusal {
         }
     }
 }
+
+pub(crate) const CUTOVER_DOCS: &str = "features/sharding/resharding/cutover/";
 
 /// The kind of validation failure, decoupled from which table it occurred on.
 #[derive(Debug, Display)]
@@ -213,6 +216,9 @@ pub(crate) enum Error {
 
     #[error("replication slot \"{0}\" is in use")]
     SlotInUse(String),
+
+    #[error("replication slot name \"{name}\" is too long, it can have at most {max} bytes")]
+    SlotNameTooLong { name: String, max: usize },
 
     #[error("replication slot \"{slot}\" confirmed {confirmed}, expected at least {expected}")]
     SlotLsnNotConfirmed {

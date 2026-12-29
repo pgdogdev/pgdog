@@ -29,7 +29,7 @@ use crate::backend::replication::logical::resharding_state::ReshardingState;
 use crate::backend::replication::logical::run::replication::prepare_replication;
 use crate::backend::replication::logical::run::{ReplicateOptions, ReshardOptions};
 use crate::backend::replication::logical::subscriber::replication_origin::ReplicationOrigin;
-use crate::backend::replication::logical::{Error, ResumeRefusal};
+use crate::backend::replication::logical::{CUTOVER_DOCS, Error};
 use crate::backend::schema::sync::SchemaSyncError;
 use crate::backend::{
     databases::{cancel_all, cutover},
@@ -37,7 +37,7 @@ use crate::backend::{
 };
 use crate::config::config;
 use crate::tasks;
-use crate::util::{safe_interval, safe_timeout};
+use crate::util::{docs_url, safe_interval, safe_timeout};
 use pgdog_config::resharding::PostDataValidationStage;
 use pgdog_stats::{
     Databases, MissedRows, ReplicationClusterDefinition, ReplicationClusterStatus,
@@ -228,12 +228,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
             && matches!(result, Err(Error::ReplicationAborted));
 
         if stopped_in_rollback_window {
-            let databases = self.state.databases();
             info!("[replication] stopped in the rollback window, migration complete");
-            warn!(
-                "resharding {databases}: the config swap is in memory only; if you did not update the config files after the cutover, the next start sends traffic back to the old cluster; to prevent this, {}",
-                ResumeRefusal::ConfigNotSwapped.help(&databases)
-            );
             return Ok(());
         }
 
@@ -532,8 +527,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         ctx.set_status(ReplicationStatus::PreparingReverseReplication.into());
 
         let committed = async {
-            let objects = state.opposite_objects().await?;
-            objects.create(&token).await?;
+            state.create_opposite_objects(&token).await?;
             if token.is_cancelled() {
                 return Err(Error::ReplicationAborted);
             }
@@ -576,9 +570,10 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
                 }
             }
             maintenance.resume_traffic().await;
-            if swapped && let Err(save) = state.set_cutover_stage().await {
+            if swapped && let Err(error) = state.set_cutover_stage().await {
+                error!("Failed to switch to cutover stage, due to {error}");
                 warn!(
-                    "resharding {databases}: the cutover failed and traffic is back on \"{}\", but pgdog could not save this result: {save};",
+                    "resharding {databases}: the cutover failed and traffic is back on \"{}\", but pgdog could not save this result",
                     databases.source
                 );
             }
@@ -588,8 +583,8 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
         let old_objects = state.switch_direction();
         maintenance.resume_traffic().await;
         warn!(
-            "resharding {databases}: the config swap is in memory only; {} before the next restart",
-            ResumeRefusal::ConfigNotSwapped.help(&databases)
+            "resharding {databases}: the running config changed, but the config files did not; make sure they match before the next restart or RELOAD, see {}",
+            docs_url(CUTOVER_DOCS)
         );
         if let Err(err) = old_objects.remove().await {
             let slot = match state.direction() {
@@ -597,7 +592,7 @@ impl<T: Task<Status: From<ReplicationStatus>>> Replication<T> {
                 ReshardingDirection::Reverse => state.replication_slot().to_owned(),
             };
             warn!(
-                "resharding {databases}: drop the slots \"{slot}_<shard>\" and origins \"__pgdog_origin_{slot}_<shard>\" of the old direction by hand: {err}"
+                "resharding {databases}: drop the slots \"{slot}_<shard>\" and origins \"__pgdog_origin_{slot}_<slot shard>_<origin shard>\" of the old direction by hand: {err}"
             );
         }
         Ok(())

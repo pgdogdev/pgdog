@@ -198,10 +198,12 @@ impl ReshardingState {
         }
     }
 
-    /// The slots and origins of the opposite direction: the slots on the
-    /// destination, the origins on the source. Creates nothing in Postgres.
-    /// The state owns them from here, so the end of the run removes them.
-    pub(crate) async fn opposite_objects(&self) -> Result<ReplicationObjects, Error> {
+    /// Create the slots and origins of the opposite direction.
+    /// The old objects from previous runs are cleaned up.
+    pub(crate) async fn create_opposite_objects(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         self.check_not_ended()?;
         let clusters = self.clusters();
         let slot_name = match self.direction() {
@@ -216,7 +218,13 @@ impl ReshardingState {
         )
         .await?;
         self.inner.lock().opposite = objects.clone();
-        Ok(objects)
+        ReplicationObjects::with_slots(&clusters.destination, self.publication(), &slot_name)
+            .await?
+            .existing()
+            .await?
+            .remove()
+            .await?;
+        objects.create(cancel).await
     }
 
     /// Write the stage that commits the cutover: the reverse phase after a
@@ -356,6 +364,7 @@ mod test {
         REPLICATE, keyed, keyed_publication, origin_count, remove_resumable, resharding_rows,
         resume, slot_count, start, state_with_publication, stored_stage, wait_until_removed,
     };
+    use crate::backend::replication::logical::publisher::reverse_slot_name;
     use crate::backend::replication::logical::publisher::test::setup_publication;
     use crate::backend::replication::logical::replication_objects::ReplicationObjects;
     use crate::backend::replication::logical::run::Stage;
@@ -521,9 +530,7 @@ mod test {
             let state = run.state().clone();
             prepare_replication(&state, &cancel).await.unwrap();
             state.set_cutover_stage().await.unwrap();
-            let objects = state.opposite_objects().await.unwrap();
-            objects.create(&cancel).await.unwrap();
-            drop(objects);
+            state.create_opposite_objects(&cancel).await.unwrap();
             assert_eq!(slot_count(&mut publication.server, name).await, shards * 2);
 
             run.stop().await.unwrap();
@@ -561,10 +568,8 @@ mod test {
         state.set_cutover_stage().await.unwrap();
         assert_eq!(stored_stage(&mut publication.server, name).await, "cutover");
 
-        let objects = state.opposite_objects().await.unwrap();
-        objects.create(&cancel).await.unwrap();
+        state.create_opposite_objects(&cancel).await.unwrap();
         state.commit_cutover().await.unwrap();
-        drop(objects);
         state.switch_direction().remove().await.unwrap();
         prepare_replication(&state, &cancel).await.unwrap();
         assert_eq!(
@@ -583,6 +588,45 @@ mod test {
         assert_eq!(resharding_rows(&mut publication.server, name).await, 0);
         wait_until_removed(&mut publication.server, name).await;
         assert_eq!(origin_count(&mut publication.server, name).await, 0);
+
+        remove_resumable(&mut publication.server, name).await;
+        source.shutdown();
+        publication.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn cutover_replaces_leftover_opposite_slots() {
+        crate::logger();
+        let name = "state_cutover_leftover";
+        let mut publication = keyed_publication(name).await;
+        let source = Cluster::new_test(&config());
+        source.launch();
+        let shards = source.shards().len();
+        remove_resumable(&mut publication.server, name).await;
+        let cancel = CancellationToken::new();
+
+        let run = start(keyed(&source, name, false), 1).await.unwrap();
+        let state = run.state().clone();
+        prepare_replication(&state, &cancel).await.unwrap();
+
+        let leftover =
+            ReplicationObjects::with_slots(&source, state.publication(), &reverse_slot_name(name))
+                .await
+                .unwrap();
+        leftover.create(&cancel).await.unwrap();
+        drop(leftover);
+
+        state.create_opposite_objects(&cancel).await.unwrap();
+        let created = state.inner.lock().opposite.clone().owned();
+        assert_eq!(created.slots.len(), shards);
+        drop(created);
+        assert_eq!(
+            slot_count(&mut publication.server, name).await,
+            shards as i64 * 2
+        );
+
+        run.close().await.unwrap();
+        wait_until_removed(&mut publication.server, name).await;
 
         remove_resumable(&mut publication.server, name).await;
         source.shutdown();

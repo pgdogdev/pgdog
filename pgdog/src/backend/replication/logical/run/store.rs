@@ -551,6 +551,26 @@ pub(super) mod test {
     }
 
     #[tokio::test]
+    async fn opens_while_another_session_reads_the_table() {
+        let addr = Address::new_test();
+        drop(
+            ReshardingStore::open(&addr, key("store_reader"))
+                .await
+                .unwrap(),
+        );
+
+        let mut reader = test_server().await;
+        reader.execute("BEGIN").await.unwrap();
+        reader
+            .execute("LOCK TABLE pgdog.resharding IN ACCESS SHARE MODE")
+            .await
+            .unwrap();
+
+        drop(open_after_drop(&addr, key("store_reader")).await);
+        reader.execute("ROLLBACK").await.unwrap();
+    }
+
+    #[tokio::test]
     async fn row_round_trips_and_lists() {
         let addr = Address::new_test();
         let key = key("store_rows");

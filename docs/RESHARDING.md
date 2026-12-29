@@ -278,11 +278,14 @@ on a detached task. A failed stop returns `Error::DrainTimeout`.
 
 **Point of no return** — `Replication::cutover()` runs these steps in order:
 
-1. `ReplicationObjects::create()` — creates the reverse slots on the destination and their origins on the source.
+1. `ReshardingState::create_opposite_objects()` — drops the reverse slots that an earlier cutover of the run left,
+   then creates the reverse slots on the destination and their origins on the source.
 2. `cutover(source_db, dest_db)` in [`pgdog/src/backend/databases.rs`](../pgdog/src/backend/databases.rs) —
    atomically swaps the two clusters' logical identity in the routing table (and config refs via
    `Config::cutover`/`Users::cutover`); no data moves. The swap is in memory only. The config files
-   do not change, so the operator must update them before the next restart.
+   do not change, so the operator must update them before the next restart or `RELOAD`. A `RELOAD` with old
+   files sends traffic back to the old source. See "Config after the cutover" in
+   [RESUMABLE_RESHARDING.md](./RESUMABLE_RESHARDING.md) for the entries to change.
 3. `ReshardingState::reload()` — re-fetches both clusters from `databases()`.
 4. `ReshardingState::commit_cutover()` — writes the stage `reverse_replication`. This is the commit point.
 5. `MaintenanceMode::resume_traffic()` — releases the barrier; queued and new queries flow to the
@@ -290,6 +293,7 @@ on a detached task. A failed stop returns `Error::DrainTimeout`.
 6. Logs the config change, then drops the forward slots and origins.
 
 A failure before step 4 completes swaps the config back and resumes traffic on the old cluster.
+If the swap back fails, traffic stays stopped until pgdog restarts.
 
 The replication loop then streams in reverse, from the new cluster to the old one.
 The reverse phase runs in the same task, not in a separate one. A `STOP_TASK` during the reverse
@@ -389,6 +393,9 @@ caller can call it safely. Three paths release the barrier:
 
 `Replication::run` calls `resume_traffic()` again after the replication loop returns. The `Drop`
 impl is the last backstop, for a panic or for an aborted task future.
+
+There is one exception. If a cutover fails and the config swap back also fails, `cutover()` calls
+`keep_traffic_stopped()`. The barrier then stays until pgdog restarts, because the live config can be wrong.
 
 ### AbortTimeout
 

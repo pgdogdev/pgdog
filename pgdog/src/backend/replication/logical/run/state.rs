@@ -5,7 +5,7 @@ use tracing::{info, warn};
 
 use super::super::Error;
 use super::super::replication_objects::ReplicationObjects;
-use super::{ReshardingKey, ReshardingRecord, ReshardingStore, Stage, copy};
+use super::{ReshardingKey, ReshardingRecord, ReshardingStore, Stage, copy, scan};
 use crate::backend::Cluster;
 
 #[derive(Debug)]
@@ -97,7 +97,8 @@ impl ReshardingRunState {
         self.keep_on_stop && !inner.ended && inner.record.stage < Stage::ReverseReplication
     }
 
-    /// Record the task as the owner of the run, and keep its lock alive.
+    /// Record the task as the owner of the run, keep its lock alive, and log
+    /// the other unfinished runs.
     pub(in super::super) async fn claim(&self, task_id: TaskId) -> Result<(), Error> {
         let store = {
             let inner = self.inner.lock();
@@ -109,11 +110,14 @@ impl ReshardingRunState {
             }
             inner.store.clone()
         };
-        if let Some(store) = store {
+        if let Some(store) = &store {
             store.set_task(self.id, task_id).await?;
             store.start_heartbeat(task_id);
         }
         self.inner.lock().record.owner.task_id = Some(task_id);
+        if let Some(store) = &store {
+            scan::check_other_runs(store.address(), &self.key).await;
+        }
         Ok(())
     }
 

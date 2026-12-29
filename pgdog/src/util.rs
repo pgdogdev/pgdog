@@ -110,6 +110,10 @@ pub(crate) fn escape_identifier(s: &str) -> String {
     s.replace("\"", "\"\"")
 }
 
+pub(crate) fn docs_url(path: &str) -> String {
+    format!("https://docs.pgdog.dev/{path}")
+}
+
 /// Get PgDog's version string.
 pub(crate) fn pgdog_version() -> String {
     format!(

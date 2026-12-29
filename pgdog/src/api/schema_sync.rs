@@ -73,7 +73,7 @@ pub(crate) type SchemaSyncBuilder = SchemaSyncTaskBuilder<
 impl SchemaSyncTask {
     /// Returns the cancellation tokens suitable for the specific run.
     /// In some cases we ignore the parent cancellation token to
-    /// execute the finish steps of the run (like for --tables_only)
+    /// execute the finish steps of the run (like for --tables-only)
     fn cancellation_token(&self, ctx: &TaskContext<Self>) -> CancellationToken {
         let token = ctx.cancellation_token();
         if self.phase == SchemaSyncPhase::Cutover && token.is_cancelled() {

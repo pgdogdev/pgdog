@@ -261,11 +261,18 @@ impl ReshardingRecord {
         config: &ConfigSnapshot,
     ) -> Result<(), Error> {
         if let Some(reason) = self.resume_refusal(cluster) {
+            let task = self
+                .owner
+                .task_id
+                .map_or_else(|| "none".to_owned(), |id| id.to_string());
             warn!(
-                "resharding {} cannot resume at stage {}: {reason}; {}",
+                "resharding {} cannot resume at stage {}: {reason}; {} (run {}, instance {}, task {task}, slot {})",
                 self.key,
                 self.stage,
-                reason.help(&self.key.databases)
+                reason.help(&self.key.databases),
+                self.id,
+                self.owner.instance_id,
+                self.slot_name,
             );
             return Err(Error::ReshardingNotResumable {
                 key: self.key.clone(),

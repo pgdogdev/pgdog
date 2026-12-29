@@ -2,7 +2,7 @@ use pgdog_stats::{CommandKind, Databases, TaskId};
 use std::sync::Arc;
 use tracing::{info, warn};
 
-use super::publisher::reverse_slot_name;
+use super::publisher::{check_slot_name, reverse_slot_name};
 use super::replication_objects::ReplicationObjects;
 use super::resharding_state::ReshardingState;
 use super::resharding_target::ReshardingTarget;
@@ -83,13 +83,12 @@ impl ReshardingController<Raw> {
         } else {
             Box::pin(self.start_new_run(command)).await?
         };
-        let key = store.key().clone();
         info!(
-            "resharding {key}: {} (stage {})",
+            "resharding {}: {} (stage {})",
+            store.key(),
             if resume { "resumed" } else { "started" },
             record.stage,
         );
-        run::scan::check_other_runs(store.address(), &key).await;
 
         let slot_name = record.slot_name.clone();
         let run = ReshardingRunState::new(
@@ -120,6 +119,12 @@ impl ReshardingController<Raw> {
             .replication_slot
             .clone()
             .unwrap_or_else(|| format!("__pgdog_repl_{}", random_string(19).to_lowercase()));
+        let shards = clusters
+            .source
+            .shards()
+            .len()
+            .max(clusters.destination.shards().len());
+        check_slot_name(&slot_name, shards)?;
         let store = ReshardingStore::open(
             &run::state_address(&clusters.destination).await?,
             self.target.run_key(),
@@ -316,7 +321,8 @@ impl ReshardingController<Locked> {
         &self.inner.state
     }
 
-    /// Record the task as the owner of the run, and keep its lock alive.
+    /// Record the task as the owner of the run, keep its lock alive, and log
+    /// the other unfinished runs.
     pub(crate) async fn claim(&self, task_id: TaskId) -> Result<(), Error> {
         self.inner.state.run.claim(task_id).await
     }
