@@ -30,6 +30,15 @@ fn schema_name(relation: &nodes::RangeVar) -> &str {
     relation.schemaname().unwrap_or("public")
 }
 
+/// Drop the index only if an interrupted concurrent build left it INVALID.
+fn drop_invalid_index(schema: &str, name: &str) -> Statement {
+    let index = table_pattern(schema, name);
+    let literal = crate::util::sql::quote_literal(&index);
+    Statement::new(format!(
+        "DO $pgdog$ BEGIN PERFORM pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_progress_create_index WHERE index_relid = to_regclass({literal}); IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass({literal}) AND NOT indisvalid) THEN DROP INDEX {index}; END IF; END $pgdog$",
+    ))
+}
+
 fn validate_constraint(
     relation: &nodes::RangeVar,
     constraint: &str,
@@ -955,23 +964,23 @@ impl PgDumpOutput {
 
                 Node::IndexStmt(stmt) => {
                     if state == SyncState::PostData {
+                        // pg_dump writes `ON ONLY` (inh = false) only for the index of a partitioned
+                        // parent. Such an index is INVALID until every child index is attached, and
+                        // a drop also drops its attached children, so it is never dropped here.
+                        let is_partitioned = !stmt.relation().is_some_and(|relation| relation.inh);
                         let changed_stmt = make::owned(|mem| {
                             let mut stmt = mem.make_unique(&*stmt);
-                            let concurrent = stmt.relation().is_some_and(|relation| relation.inh);
-                            stmt.as_mut().set_concurrent(concurrent); // ONLY used for partitioned tables, which can't be created concurrently.
+                            stmt.as_mut().set_concurrent(!is_partitioned); // ONLY used for partitioned tables, which can't be created concurrently.
                             stmt.as_mut().set_if_not_exists(true);
                             stmt
                         });
 
-                        let index_schema = stmt.relation().map(schema_name).unwrap_or("public");
-                        result.push(
-                            Statement::new(format!(
-                                "DROP INDEX IF EXISTS \"{}\".\"{}\"",
-                                index_schema,
+                        if !is_partitioned {
+                            result.push(drop_invalid_index(
+                                stmt.relation().map(schema_name).unwrap_or("public"),
                                 stmt.idxname().expect("name always present"),
-                            ))
-                            .set_ignore_errors(),
-                        );
+                            ));
+                        }
 
                         result.push(deparsed(&*changed_stmt)?);
                     }
@@ -1354,7 +1363,7 @@ COMMENT ON EVENT TRIGGER et IS 'probe';"#,
         assert_eq!(
             sql,
             [
-                "DROP INDEX IF EXISTS \"public\".\"t_id_idx\"",
+                r#"DO $pgdog$ BEGIN PERFORM pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_progress_create_index WHERE index_relid = to_regclass('"public"."t_id_idx"'); IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass('"public"."t_id_idx"') AND NOT indisvalid) THEN DROP INDEX "public"."t_id_idx"; END IF; END $pgdog$"#,
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS t_id_idx ON public.t USING btree (id)",
                 "CREATE EVENT TRIGGER et ON ddl_command_end\n   EXECUTE FUNCTION public.evt()",
                 "ALTER EVENT TRIGGER et DISABLE",
@@ -1406,15 +1415,62 @@ COMMENT ON CONSTRAINT orders_fk ON zz.orders IS 'fk';"#,
         assert_eq!(
             post_data,
             [
-                "DROP INDEX IF EXISTS \"zz\".\"orders_expr_idx\"",
+                r#"DO $pgdog$ BEGIN PERFORM pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_progress_create_index WHERE index_relid = to_regclass('"zz"."orders_expr_idx"'); IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass('"zz"."orders_expr_idx"') AND NOT indisvalid) THEN DROP INDEX "zz"."orders_expr_idx"; END IF; END $pgdog$"#,
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_expr_idx ON zz.orders USING btree ((n + 1))",
                 "ALTER INDEX zz.orders_expr_idx ALTER COLUMN 1 SET STATISTICS 500",
-                "DROP INDEX IF EXISTS \"zz\".\"orders_n_idx\"",
+                r#"DO $pgdog$ BEGIN PERFORM pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_progress_create_index WHERE index_relid = to_regclass('"zz"."orders_n_idx"'); IF EXISTS (SELECT 1 FROM pg_catalog.pg_index WHERE indexrelid = to_regclass('"zz"."orders_n_idx"') AND NOT indisvalid) THEN DROP INDEX "zz"."orders_n_idx"; END IF; END $pgdog$"#,
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_n_idx ON zz.orders USING btree (n)",
                 "ALTER TABLE zz.orders CLUSTER ON orders_n_idx",
                 "COMMENT ON INDEX zz.orders_n_idx IS 'by n'",
                 "COMMENT ON CONSTRAINT orders_fk ON zz.orders IS 'fk'",
             ]
+        );
+    }
+
+    #[test]
+    fn test_partitioned_parent_index_is_never_dropped() {
+        let output = parse(
+            r#"
+CREATE TABLE s.items (id bigint NOT NULL, val text) PARTITION BY RANGE (id);
+CREATE TABLE s.items_a (id bigint NOT NULL, val text);
+ALTER TABLE ONLY s.items ATTACH PARTITION s.items_a FOR VALUES FROM (0) TO (100);
+CREATE INDEX items_val_idx ON ONLY s.items USING btree (val);
+CREATE INDEX items_a_val_idx ON s.items_a USING btree (val);
+ALTER INDEX s.items_val_idx ATTACH PARTITION s.items_a_val_idx;"#,
+        );
+
+        let post_data: Vec<_> = output
+            .statements(SyncState::PostData)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.sql)
+            .collect();
+
+        let drops: Vec<_> = post_data
+            .iter()
+            .enumerate()
+            .filter(|(_, sql)| sql.starts_with("DO $pgdog$"))
+            .collect();
+        assert_eq!(drops.len(), 1, "{post_data:#?}");
+        let (position, drop) = drops[0];
+        assert!(drop.contains(r#""s"."items_a_val_idx""#), "{drop}");
+        assert!(!drop.contains(r#""items_val_idx""#), "{drop}");
+        assert!(
+            post_data[position + 1]
+                .starts_with("CREATE INDEX CONCURRENTLY IF NOT EXISTS items_a_val_idx"),
+            "{post_data:#?}"
+        );
+        assert!(
+            post_data
+                .iter()
+                .any(|sql| sql.starts_with("CREATE INDEX IF NOT EXISTS items_val_idx ON ONLY")),
+            "{post_data:#?}"
+        );
+        assert!(
+            post_data
+                .iter()
+                .any(|sql| sql == "ALTER INDEX s.items_val_idx ATTACH PARTITION s.items_a_val_idx"),
+            "{post_data:#?}"
         );
     }
 

@@ -17,7 +17,6 @@ pub struct ReplicationSlot {
     pub lsn: Lsn,
     pub lag: i64,
     pub temporary: bool,
-    pub existing: bool,
     pub address: Address,
     pub last_transaction: Option<SystemTime>,
     pub task_id: Option<TaskId>,

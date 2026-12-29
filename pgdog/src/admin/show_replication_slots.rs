@@ -32,7 +32,6 @@ impl Command for ShowReplicationSlots {
             Field::text("lag"),
             Field::bigint("lag_bytes"),
             Field::bool("temporary"),
-            Field::bool("existing"),
             Field::text("last_transaction"),
             Field::bigint("last_transaction_ms"),
             Field::bigint("task_id"),
@@ -59,7 +58,6 @@ impl Command for ShowReplicationSlots {
                 .add(format_bytes(slot.lag as u64).as_str())
                 .add(slot.lag)
                 .add(slot.temporary)
-                .add(slot.existing)
                 .add(if let Some(s) = &last_transaction_str {
                     s.as_str().to_data_row_column()
                 } else {
