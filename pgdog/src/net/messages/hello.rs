@@ -45,7 +45,7 @@ impl Startup {
     pub(crate) async fn from_stream(stream: &mut (impl AsyncRead + Unpin)) -> Result<Self, Error> {
         let len = stream.read_i32().await?;
 
-        if !(STARTUP_MIN_PACKET_LEN..=STARTUP_SIZE_LIMIT + 4).contains(&len) {
+        if !(STARTUP_MIN_PACKET_LEN..=STARTUP_SIZE_LIMIT).contains(&len) {
             return Err(Error::InvalidStartupLength(len));
         }
 
@@ -524,8 +524,7 @@ mod test {
         let (mut write, mut read) = tokio::io::duplex(64);
         tokio::spawn(async move {
             let mut buf = BytesMut::new();
-            // One byte over the maximum total packet length (payload limit + 4-byte prefix).
-            buf.put_i32(STARTUP_SIZE_LIMIT + 4 + 1);
+            buf.put_i32(STARTUP_SIZE_LIMIT + 1);
             buf.put_i32(ProtocolVersion::V3_0.as_i32());
             write.write_all(&buf).await.unwrap();
         });
