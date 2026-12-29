@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-use pgdog_postgres_types::{DataType, Datum, Double, Float, FromDataType, Oid, Timestamp};
+use pgdog_postgres_types::{DataType, Date, Datum, Double, Float, FromDataType, Oid, Timestamp};
 
 use crate::util::RowHasher;
 
@@ -327,8 +327,14 @@ impl RowOrder {
                 Float::decode(bytes, format).map(|value| SortKey::Double(Double(value.0.into())))
             }
             DataType::DoublePrecision => Double::decode(bytes, format).map(SortKey::Double),
+            // Days since 2000-01-01, as Postgres stores dates.
+            DataType::Date => {
+                Date::decode_days(bytes, format).map(|days| SortKey::Int(days.into()))
+            }
             // Text, and types PgDog doesn't decode, are ordered by their bytes.
-            DataType::Text | DataType::Other(_) => Ok(SortKey::Bytes),
+            // So is uuid: Postgres compares its 16 bytes, and its text form is
+            // fixed-width lowercase hex, which orders the same way.
+            DataType::Text | DataType::Uuid | DataType::Other(_) => Ok(SortKey::Bytes),
             _ => Ok(SortKey::Decode),
         };
         key.unwrap_or(SortKey::Decode)
@@ -637,7 +643,7 @@ mod test {
             ..Field::text("value")
         };
         // Each type's values, out of order, with a NULL and ties.
-        let cases: [(Field, &[&str]); 11] = [
+        let cases: [(Field, &[&str]); 13] = [
             (
                 Field::bigint("value"),
                 &["3", "-9223372036854775808", "", "3", "42"],
@@ -670,6 +676,28 @@ mod test {
                     "2024-01-02 03:04:05+02",
                     "",
                     "2024-01-02 03:04:05.000001+00",
+                ],
+            ),
+            (
+                typed(1082),
+                &[
+                    "2024-01-31",
+                    "infinity",
+                    "",
+                    "0044-03-15 BC",
+                    "-infinity",
+                    "1999-12-31",
+                ],
+            ),
+            (
+                typed(2950),
+                &[
+                    "f0000000-0000-0000-0000-000000000000",
+                    "",
+                    "00000000-0000-0000-0000-00000000000a",
+                    "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+                    "00000000-0000-0000-0000-000000000009",
+                    "f0000000-0000-0000-0000-000000000000",
                 ],
             ),
             (Field::text("value"), &["b", "ab", "", "a", "é", "B"]),

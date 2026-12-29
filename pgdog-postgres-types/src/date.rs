@@ -112,21 +112,26 @@ impl Hash for Date {
     }
 }
 
-impl FromDataType for Date {
-    fn decode(bytes: &[u8], encoding: Format) -> Result<Self, Error> {
-        let days = match encoding {
-            Format::Text => Self::parse_text(from_utf8(bytes)?)?,
+impl Date {
+    /// The day number alone, without keeping a copy of the wire bytes.
+    pub fn decode_days(bytes: &[u8], encoding: Format) -> Result<i32, Error> {
+        match encoding {
+            Format::Text => Self::parse_text(from_utf8(bytes)?),
             Format::Binary => {
                 if bytes.len() != 4 {
                     return Err(Error::WrongSizeBinary(bytes.len()));
                 }
                 let mut buf = bytes;
-                buf.get_i32()
+                Ok(buf.get_i32())
             }
-        };
+        }
+    }
+}
 
+impl FromDataType for Date {
+    fn decode(bytes: &[u8], encoding: Format) -> Result<Self, Error> {
         Ok(Self {
-            days,
+            days: Self::decode_days(bytes, encoding)?,
             original: Original::new(bytes, encoding),
         })
     }
