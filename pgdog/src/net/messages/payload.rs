@@ -38,7 +38,13 @@ impl Payload {
 
     /// Create new named payload.
     pub(crate) fn named(name: char) -> Self {
-        let mut bytes = BytesMut::with_capacity(5);
+        Self::named_with_capacity(name, 0)
+    }
+
+    /// Create new named payload with room for `capacity` bytes after the header,
+    /// so a message of known size is written without growing the buffer.
+    pub(crate) fn named_with_capacity(name: char, capacity: usize) -> Self {
+        let mut bytes = BytesMut::with_capacity(5 + capacity);
         bytes.put_u8(name as u8);
         bytes.put_i32(0); // Length placeholder, patched in on freeze().
 
