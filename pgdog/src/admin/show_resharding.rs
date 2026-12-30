@@ -68,7 +68,12 @@ fn found_row(report: &ReshardingReport) -> DataRow {
         .add(record.stage.to_string())
         .add(report.state.to_string())
         .add(record.owner.instance_id.to_string())
-        .add(matches!(report.state, RunState::Running).then(|| record.owner.task_id.to_string()))
+        .add(
+            matches!(report.state, RunState::Running)
+                .then_some(record.owner.task_id)
+                .flatten()
+                .map(|id| id.to_string()),
+        )
         .add(record.slot_name.as_str())
         .add(local_time(record.started_at))
         .add(record.resumed_at.map(local_time));

@@ -4,13 +4,13 @@ use tracing::info;
 
 use crate::api::resharding::ReshardTask;
 use crate::api::run_task;
-use crate::backend::replication::logical::run::RunMode;
-use crate::backend::replication::resharding_state::ReshardingState;
+use crate::backend::replication::controller::ReshardingController;
+use crate::backend::replication::logical::run::{ReshardOptions, ReshardingCommand, RunMode};
 use pgdog_stats::CommandKind;
 
 use super::options::Options;
 use super::prelude::*;
-use super::reshard::check_abort;
+use super::reshard::abort_if_requested;
 
 pub(crate) struct CopyData {
     pub(crate) from_database: String,
@@ -72,32 +72,27 @@ impl Command for CopyData {
     }
 
     async fn execute(&self) -> Result<Vec<Message>, Error> {
-        let mut state = ReshardingState::builder()
+        let controller = ReshardingController::builder()
             .source(&self.from_database)
             .destination(&self.to_database)
             .publication(&self.publication)
             .maybe_replication_slot(self.replication_slot.clone())
             .mode(self.mode)
             .build()?;
-        check_abort!(self, state, CommandKind::Reshard);
-        let resumed = state
-            .check_resume(CommandKind::Reshard, self.replication_slot.as_deref())
-            .await?;
+        abort_if_requested!(self, controller, CommandKind::Reshard);
+        let options = ReshardOptions {
+            tables_only: self.tables_only,
+            ..Default::default()
+        };
+        let run = Box::pin(controller.lock(ReshardingCommand::Reshard(options))).await?;
+        let slot_name = run.state().replication_slot().to_owned();
+        let task = ReshardTask::builder().run(run).options(options).build();
         info!(
             r#"copy_data "{}" to "{}", publication="{}", tables_only={}"#,
             self.from_database, self.to_database, self.publication, self.tables_only
         );
 
-        let slot_name = state.replication_slot().to_owned();
-
-        let task_id = run_task(
-            ReshardTask::builder()
-                .state(state)
-                .tables_only(self.tables_only)
-                .maybe_resumed(resumed)
-                .build(),
-        )
-        .id();
+        let task_id = run_task(task).id();
 
         let mut dr = DataRow::new();
         dr.add(task_id.to_string()).add(slot_name);

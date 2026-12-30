@@ -60,8 +60,9 @@ impl Task for CopyDataTask {
     }
 
     async fn run(self, ctx: TaskContext<Self>) -> Result<(), Error> {
-        let source = &self.state.source;
-        let dest = &self.state.destination;
+        let clusters = self.state.clusters();
+        let source = &clusters.source;
+        let dest = &clusters.destination;
         let state = &self.state;
         let cancel = ctx.cancellation_token();
 
@@ -71,13 +72,15 @@ impl Task for CopyDataTask {
         ctx.set_status(CopyDataStage::ValidatingTables.into());
         validate_replica_identity(&state.tables())?;
         let mut copy = CopyState::load(state).await?;
-        let run = state.record()?.id;
+        let run = state.run().record().id;
 
         ctx.set_status(CopyDataStage::CreatingSlots.into());
         if !state.has_slots() {
             state.create_slots(&cancel).await?;
         }
-        state.set_stage(Stage::CopyTables).await?;
+        if state.run().record().stage < Stage::CopyTables {
+            state.run().set_stage(Stage::CopyTables).await?;
+        }
 
         ctx.set_status(CopyDataStatus {
             stage: CopyDataStage::CopyingTables,

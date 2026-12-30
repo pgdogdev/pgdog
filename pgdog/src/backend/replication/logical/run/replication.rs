@@ -3,7 +3,6 @@ use tokio_util::sync::CancellationToken;
 use super::super::Error;
 use super::super::publisher::Lsn;
 use super::super::resharding_state::ReshardingState;
-use super::Stage;
 
 pub(crate) async fn prepare_replication(
     state: &ReshardingState,
@@ -20,14 +19,13 @@ pub(crate) async fn prepare_replication(
         state.create_origins().await?;
     }
 
-    state.set_stage(Stage::Replication).await
+    state.run().set_stage(state.replication_stage()).await
 }
 
+/// Verifies that we have the tables data after CopyData before
+/// starting the replication.
 fn check_copied_tables(state: &ReshardingState) -> Result<(), Error> {
-    let Ok(record) = state.record() else {
-        return Ok(());
-    };
-    if !record.command.copies_data() {
+    if !state.run().record().command.copies_data() || state.has_cut_over() {
         return Ok(());
     }
 

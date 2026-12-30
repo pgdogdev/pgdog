@@ -224,7 +224,7 @@ Two behaviours are specific to the resharding context:
 
 **Phase 1 — `CutoverPolicy::wait_for_stop_threshold()`**: polls lag every
 `[resharding] cutover_traffic_stop_check_interval` ms (default 1000). It returns
-when `lag ≤ cutover_traffic_stop_threshold`. `Migration::prepare_cutover` then:
+when `lag ≤ cutover_traffic_stop_threshold`. `Replication::prepare_cutover` then:
 1. Calls `MaintenanceMode::stop_traffic()`, which calls `maintenance_mode::start(None)` — new
    queries queue behind a barrier.
 2. Calls `cancel_all(source_db)` — cancels any queries already in flight.
@@ -276,18 +276,26 @@ The streams get `stream_drain_timeout()` (120 s), plus `DRAIN_TIMEOUT` for a dra
 A stream that does not stop in time is aborted, and its `SlotGuard` drops the replication slot
 on a detached task. A failed stop returns `Error::DrainTimeout`.
 
-**Point of no return** — `Migration::cutover()` runs these steps in order:
+**Point of no return** — `Replication::cutover()` runs these steps in order:
 
-1. `Publisher::create_slots(destination)` — creates the reverse replication slots.
+1. `ReshardingState::create_opposite_objects()` — drops the reverse slots that an earlier cutover of the run left,
+   then creates the reverse slots on the destination and their origins on the source.
 2. `cutover(source_db, dest_db)` in [`pgdog/src/backend/databases.rs`](../pgdog/src/backend/databases.rs) —
    atomically swaps the two clusters' logical identity in the routing table (and config refs via
-   `Config::cutover`/`Users::cutover`); no data moves. Persisted to disk when
-   `cutover_save_config = true`.
-3. `Orchestrator::refresh()` — re-fetches both clusters from `databases()`.
-4. `MaintenanceMode::resume_traffic()` — releases the barrier; queued and new queries flow to the
+   `Config::cutover`/`Users::cutover`); no data moves. The swap is in memory only. The config files
+   do not change, so the operator must update them before the next restart or `RELOAD`. A `RELOAD` with old
+   files sends traffic back to the old source. See "Config after the cutover" in
+   [RESUMABLE_RESHARDING.md](./RESUMABLE_RESHARDING.md) for the entries to change.
+3. `ReshardingState::reload()` — re-fetches both clusters from `databases()`.
+4. `ReshardingState::commit_cutover()` — writes the stage `reverse_replication`. This is the commit point.
+5. `MaintenanceMode::resume_traffic()` — releases the barrier; queued and new queries flow to the
    new cluster.
+6. Logs the config change, then drops the forward slots and origins.
 
-`Migration::run` then flips direction and streams in reverse, from the new cluster to the old one.
+A failure before step 4 completes swaps the config back and resumes traffic on the old cluster.
+If the swap back fails, traffic stays stopped until pgdog restarts.
+
+The replication loop then streams in reverse, from the new cluster to the old one.
 The reverse phase runs in the same task, not in a separate one. A `STOP_TASK` during the reverse
 phase ends the rollback window, and the task reports the migration as finished.
 
@@ -347,7 +355,7 @@ completion or abort via their own `AbortSignal`, but their results are ignored o
 is dropped.
 
 On a failed or stopped migration, `ReshardTask::run` ([`api/resharding.rs`](../pgdog/src/api/resharding.rs))
-calls `ReshardingState::cancel_run()`. With `cleanup_on_cancel true`, it drops the permanent slots that
+calls `ReshardingController::stop()`. With `cleanup_on_cancel true`, it drops the permanent slots that
 the run created via `DROP_REPLICATION_SLOT "name" WAIT` and all origins of the run, then deletes the
 row. Slots that existed before the run stay. With `cleanup_on_cancel false`, the run pauses and keeps
 them. At cutover the forward slots are dropped and reverse slots are created, so reverse replication
@@ -357,9 +365,9 @@ one source share the slots.
 Each run also writes a row to `pgdog.resharding` on destination shard 0 when it starts, with stage
 `initializing`. A stop or an error follows `cleanup_on_cancel` at every stage, also in `initializing`.
 A resumed run always keeps its slots, origins and row; only the run end and abort drop them.
-The cutover deletes the row and releases the lock, so the reverse phase is not resumable: a stop or
-an error during reverse replication drops the reverse slots and origins. If the process crashes
-before the cutover, the slot survives and keeps accumulating WAL on the source, and the row stays. A new run with the
+The row stays through the cutover, and the run keeps its lock. The reverse phase is not resumable: a stop or
+an error during reverse replication drops the reverse slots and origins, then deletes the row. If the process crashes,
+the slots survive and keep accumulating WAL, and the row stays. A new run with the
 same source, destination and publication then fails with `ReshardingExists`. Run the same command
 `WITH (abort)`, or `data-sync --abort`, to drop the slots and origins of the run and its row, then
 retry. A run with `cleanup_on_cancel false` keeps its slots, origins and row on failure too. See
@@ -373,18 +381,21 @@ task leaves no orphaned per-table slot.
 
 ### `MaintenanceMode` — guaranteed traffic resumption
 
-`Migration` owns a `MaintenanceMode` guard ([`api/replication.rs`](../pgdog/src/api/replication.rs)).
+`Replication` owns a `MaintenanceMode` guard ([`api/replication.rs`](../pgdog/src/api/replication.rs)).
 `stop_traffic()` calls `maintenance_mode::start(None)` and records that it did.
 `resume_traffic()` calls `maintenance_mode::stop(None)` only when the barrier is on, so every
 caller can call it safely. Three paths release the barrier:
 
-1. `Migration::cutover()` releases it after the swap.
+1. `Replication::cutover()` releases it after the commit, or after a failed cutover swapped the config back.
 2. `prepare_cutover()` releases it when the catch-up wait fails.
 3. `replicate_until_cutover()` releases it when the phase ends with an error, including a
    `STOP_TASK`, so the barrier does not survive the drain.
 
-`ReplicationTask::run` calls `resume_traffic()` again after `Migration::run` returns. The `Drop`
+`Replication::run` calls `resume_traffic()` again after the replication loop returns. The `Drop`
 impl is the last backstop, for a panic or for an aborted task future.
+
+There is one exception. If a cutover fails and the config swap back also fails, `cutover()` calls
+`keep_traffic_stopped()`. The barrier then stays until pgdog restarts, because the live config can be wrong.
 
 ### AbortTimeout
 

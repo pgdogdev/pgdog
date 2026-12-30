@@ -120,8 +120,21 @@ impl<K> Deref for ReplicationSlot<K> {
     }
 }
 
-pub(crate) fn permanent_slot_name(base: &str, shard: usize) -> String {
-    format!("{base}_{shard}")
+const MAX_SLOT_NAME_LEN: usize = 63;
+
+pub(crate) fn reverse_slot_name(base: &str) -> String {
+    format!("{base}_rev")
+}
+
+pub(crate) fn check_slot_name(base: &str, shards: usize) -> Result<(), Error> {
+    let longest = format!("{}_{}", reverse_slot_name(base), shards.saturating_sub(1));
+    if longest.len() > MAX_SLOT_NAME_LEN {
+        return Err(Error::SlotNameTooLong {
+            name: base.to_owned(),
+            max: MAX_SLOT_NAME_LEN - (longest.len() - base.len()),
+        });
+    }
+    Ok(())
 }
 
 impl ReplicationSlot<Permanent> {
@@ -133,7 +146,7 @@ impl ReplicationSlot<Permanent> {
         shard: usize,
     ) -> Self {
         let name = name.unwrap_or(format!("__pgdog_repl_{}", random_string(18).to_lowercase()));
-        let name = permanent_slot_name(&name, shard);
+        let name = format!("{name}_{shard}");
 
         Self::wrap(ReplicationSlotInner {
             address: address.clone(),
@@ -174,15 +187,13 @@ impl ReplicationSlot<Permanent> {
 
     pub(crate) async fn reuse_or_create(&self) -> Result<(), Error> {
         match self.verify_exists().await {
-            Err(Error::MissingReplicationSlot(_)) => {
-                self.existing.store(false, Ordering::Release);
-                self.create().await
-            }
+            Err(Error::MissingReplicationSlot(_)) => self.create().await,
             result => result,
         }
     }
 
     pub(crate) async fn create(&self) -> Result<(), Error> {
+        self.existing.store(false, Ordering::Release);
         let _permit = self.acquire()?;
         let mut server = self.connect_for_creation().await?;
 
@@ -814,6 +825,19 @@ mod test {
         assert_eq!(lsn.high, 1);
         let lsn = lsn.to_string();
         assert_eq!(lsn, original);
+    }
+
+    #[test]
+    fn slot_name_leaves_room_for_the_reverse_postfix_and_the_shard() {
+        for (shards, longest) in [(1, 57), (10, 57), (11, 56)] {
+            check_slot_name(&"a".repeat(longest), shards).unwrap();
+
+            let refused = check_slot_name(&"a".repeat(longest + 1), shards);
+            assert!(
+                matches!(refused, Err(Error::SlotNameTooLong { max, .. }) if max == longest),
+                "{refused:?}"
+            );
+        }
     }
 
     #[tokio::test]

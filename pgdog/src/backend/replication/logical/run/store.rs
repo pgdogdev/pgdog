@@ -1,5 +1,5 @@
 use indexmap::IndexMap;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use pgdog_postgres_types::Timestamp;
@@ -14,8 +14,8 @@ use uuid::Uuid;
 use super::super::{Error, subscriber::connect_address};
 use super::queries::{
     APPLICATION_NAME_PREFIX, CREATE_TABLE, DeleteRow, Heartbeat, InsertRow, ListRows, Lock,
-    LockHolder, Query, ResumeRow, ResumeUpdate, SelectRow, SetupSession, StageUpdate, TableExists,
-    Unlock, UpdateStage, columns, record_columns,
+    LockHolder, Query, ResumeRow, ResumeUpdate, SelectRow, SetTask, SetupSession, StageUpdate,
+    TableExists, TaskUpdate, Unlock, UpdateStage, columns, record_columns,
 };
 use super::{FORMAT_VERSION, ReshardingKey, ReshardingRecord, Stage, TaskOwner};
 use crate::api::tasks_storage;
@@ -34,7 +34,7 @@ pub(crate) struct ReshardingStore {
     server: Mutex<Option<Server>>,
     addr: Address,
     key: ReshardingKey,
-    heartbeat: OnceLock<AbortOnDropHandle<()>>,
+    heartbeat: parking_lot::Mutex<Option<AbortOnDropHandle<()>>>,
 }
 
 impl ReshardingStore {
@@ -45,13 +45,14 @@ impl ReshardingStore {
             server: Mutex::new(Some(server)),
             addr: addr.clone(),
             key,
-            heartbeat: OnceLock::new(),
+            heartbeat: parking_lot::Mutex::new(None),
         })
     }
 
     /// Run a query on the state connection every `state_heartbeat_interval`, so a
     /// lost lock is taken back even when the run writes nothing. Stop `owner`
-    /// only when another session holds the lock. Ends when the store drops.
+    /// only when another session holds the lock. Ends when the store drops or a
+    /// later call starts the heartbeat for another owner.
     pub(in super::super) fn start_heartbeat(self: &Arc<Self>, owner: TaskId) {
         let store = Arc::downgrade(self);
         let task = tasks::spawn("resharding lock heartbeat", async move {
@@ -78,7 +79,7 @@ impl ReshardingStore {
                 }
             }
         });
-        let _ = self.heartbeat.set(AbortOnDropHandle::new(task));
+        *self.heartbeat.lock() = Some(AbortOnDropHandle::new(task));
     }
 
     /// Drop the state connection and take the lock again on a new one.
@@ -133,6 +134,16 @@ impl ReshardingStore {
         Ok(())
     }
 
+    pub(in super::super) async fn set_task(
+        &self,
+        id: ReshardingId,
+        task_id: TaskId,
+    ) -> Result<(), Error> {
+        self.execute(SetTask::request(TaskUpdate { id, task_id }))
+            .await?;
+        Ok(())
+    }
+
     pub(in super::super) async fn delete(&self, id: ReshardingId) -> Result<(), Error> {
         self.execute(DeleteRow::request(id)).await?;
         Ok(())
@@ -160,6 +171,13 @@ impl ReshardingStore {
             .execute(Unlock::request(&self.key))
             .await?;
         Ok(())
+    }
+
+    pub(in super::super) async fn release(&self) {
+        self.heartbeat.lock().take();
+        if let Err(err) = self.unlock().await {
+            warn!("resharding {}: failed to release the lock: {err}", self.key);
+        }
     }
 
     /// Run `request` on the state connection. When the connection is lost,
@@ -214,6 +232,7 @@ impl ReshardingStore {
         key: &ReshardingKey,
     ) -> Result<Option<ReshardingRecord>, Error> {
         let exists = server.fetch_one::<i32>(TableExists::request(())).await?;
+
         if exists != Some(1) {
             return Ok(None);
         }
@@ -359,7 +378,7 @@ fn parse_record(row: &DataRow, key: ReshardingKey) -> Result<ReshardingRecord, E
         owner: TaskOwner {
             instance_id: column::<String>(row, "instance_id")?.into(),
             run_id: column::<Uuid>(row, "run_id")?.into(),
-            task_id: TaskId::new(column(row, "task_id")?),
+            task_id: nullable(row, "task_id")?.map(TaskId::new),
         },
         format_version,
         started_at: utc(column(row, "started_at")?),
@@ -375,7 +394,7 @@ fn utc(timestamp: Timestamp) -> SystemTime {
 #[cfg(test)]
 pub(super) mod test {
     use super::super::snapshot::ClusterSnapshot;
-    use super::super::{ConfigSnapshot, ReshardingCommand};
+    use super::super::{ConfigSnapshot, ReshardOptions, ReshardingCommand};
     use super::*;
     use crate::backend::server::test::test_server;
     use crate::util::instance_id;
@@ -433,17 +452,14 @@ pub(super) mod test {
         ReshardingRecord {
             id: ReshardingId::generate(),
             key,
-            command: ReshardingCommand::Reshard {
-                skip_schema_sync: false,
-                replicate_only: false,
-                sync_only: false,
+            command: ReshardingCommand::Reshard(ReshardOptions {
                 auto_cutover: true,
-                tables_only: false,
-            },
+                ..Default::default()
+            }),
             slot_name: "slot".into(),
             stage: Stage::CopyTables,
             config,
-            owner: TaskOwner::current(pgdog_stats::TaskId::new(7)),
+            owner: TaskOwner::current(),
             format_version: FORMAT_VERSION,
             started_at: now_millis() - Duration::from_secs(3600),
             resumed_at: None,
@@ -552,6 +568,26 @@ pub(super) mod test {
     }
 
     #[tokio::test]
+    async fn opens_while_another_session_reads_the_table() {
+        let addr = Address::new_test();
+        drop(
+            ReshardingStore::open(&addr, key("store_reader"))
+                .await
+                .unwrap(),
+        );
+
+        let mut reader = test_server().await;
+        reader.execute("BEGIN").await.unwrap();
+        reader
+            .execute("LOCK TABLE pgdog.resharding IN ACCESS SHARE MODE")
+            .await
+            .unwrap();
+
+        drop(open_after_drop(&addr, key("store_reader")).await);
+        reader.execute("ROLLBACK").await.unwrap();
+    }
+
+    #[tokio::test]
     async fn row_round_trips_and_lists() {
         let addr = Address::new_test();
         let key = key("store_rows");
@@ -603,11 +639,7 @@ pub(super) mod test {
 
         store.set_stage(old.id, Stage::Replication).await.unwrap();
         store
-            .resume(
-                old.id,
-                &TaskOwner::current(pgdog_stats::TaskId::new(9)),
-                now_millis(),
-            )
+            .resume(old.id, &TaskOwner::current(), now_millis())
             .await
             .unwrap();
         store.delete(old.id).await.unwrap();
@@ -720,7 +752,10 @@ pub(super) mod test {
         let row = row(key.clone());
         store.insert(&row).await.unwrap();
 
-        let owner = TaskOwner::current(pgdog_stats::TaskId::new(8));
+        let owner = TaskOwner {
+            task_id: Some(TaskId::new(8)),
+            ..TaskOwner::current()
+        };
         let resumed_at = now_millis();
         store.resume(row.id, &owner, resumed_at).await.unwrap();
         assert_eq!(
@@ -746,20 +781,19 @@ pub(super) mod test {
         ReshardingRecord {
             id: ReshardingId::generate(),
             key,
-            command: ReshardingCommand::Reshard {
+            command: ReshardingCommand::Reshard(ReshardOptions {
                 skip_schema_sync: true,
-                replicate_only: false,
                 sync_only: true,
-                auto_cutover: false,
                 tables_only: true,
-            },
+                ..Default::default()
+            }),
             slot_name: "pgdog_full_slot".into(),
             stage: Stage::Replication,
             config: ConfigSnapshot::new_test(ClusterSnapshot::new_test(2), destination),
             owner: TaskOwner {
                 instance_id: "pgdog-full-1".to_owned().into(),
                 run_id: pgdog_stats::RunId::generate(),
-                task_id: TaskId::new(4242),
+                task_id: Some(TaskId::new(4242)),
             },
             format_version: FORMAT_VERSION,
             started_at: time("2026-11-18T11:06:40.123456Z"),

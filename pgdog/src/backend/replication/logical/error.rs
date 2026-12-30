@@ -3,10 +3,12 @@ use std::num::ParseIntError;
 
 use derive_more::{Display, Error};
 
-use crate::util::sync::worker_pool;
+use crate::util::{docs_url, sync::worker_pool};
 use crate::{backend::replication::publisher::PublicationTable, net::ErrorResponse};
 
 use super::run::snapshot::ConfigMismatch;
+use super::run::{ReshardingKey, Stage};
+use pgdog_stats::Databases;
 
 #[derive(Debug, Display, Error)]
 pub(crate) enum RecordMismatch {
@@ -20,6 +22,39 @@ pub(crate) enum RecordMismatch {
     )]
     Config(#[error(ignore)] Vec<ConfigMismatch>),
 }
+
+/// Why a resume is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
+pub(crate) enum ResumeRefusal {
+    #[display("the config is not swapped")]
+    ConfigNotSwapped,
+    #[display("the reverse phase cannot resume")]
+    ReversePhase,
+    #[display("the record is on the source before the cutover")]
+    RecordOnSource,
+}
+
+impl ResumeRefusal {
+    /// What the operator must do to continue the run.
+    pub(crate) fn help(&self, databases: &Databases) -> String {
+        let Databases {
+            source,
+            destination,
+        } = databases;
+        match self {
+            Self::ConfigNotSwapped => format!(
+                "the saved state says the cutover is complete, but the config does not match it; for troubleshooting, see {}",
+                docs_url(CUTOVER_DOCS)
+            ),
+            Self::ReversePhase => "abort it with WITH (abort)".to_owned(),
+            Self::RecordOnSource => format!(
+                "check that \"{source}\" and \"{destination}\" in pgdog.toml point to the clusters of the run"
+            ),
+        }
+    }
+}
+
+pub(crate) const CUTOVER_DOCS: &str = "features/sharding/resharding/cutover/";
 
 /// The kind of validation failure, decoupled from which table it occurred on.
 #[derive(Debug, Display)]
@@ -182,6 +217,9 @@ pub(crate) enum Error {
     #[error("replication slot \"{0}\" is in use")]
     SlotInUse(String),
 
+    #[error("replication slot name \"{name}\" is too long, it can have at most {max} bytes")]
+    SlotNameTooLong { name: String, max: usize },
+
     #[error("replication slot \"{slot}\" confirmed {confirmed}, expected at least {expected}")]
     SlotLsnNotConfirmed {
         slot: String,
@@ -243,6 +281,9 @@ pub(crate) enum Error {
     #[error("replication did not apply the source WAL written before the traffic stop in time")]
     CatchUpTimeout,
 
+    #[error("the cutover did not finish in time")]
+    CutoverTimeout,
+
     #[error("task is not a replication task")]
     NotReplication,
 
@@ -295,6 +336,16 @@ pub(crate) enum Error {
 
     #[error("no unfinished resharding {0}")]
     NoResharding(String),
+
+    #[error("resharding {key} cannot resume at stage {stage}: {reason}")]
+    ReshardingNotResumable {
+        key: ReshardingKey,
+        stage: Stage,
+        reason: ResumeRefusal,
+    },
+
+    #[error("resharding {0} has a record on both clusters; delete the stale record by hand")]
+    ReshardingRecordOnBothClusters(ReshardingKey),
 
     #[error(
         "destination shard {shard} has max_prepared_transactions = {max}; the table copy needs at least {required}"

@@ -440,7 +440,8 @@ mod test {
                 sync_only: false,
                 auto_cutover: true,
                 cleanup_on_cancel: false,
-                resumed: Some(ReshardingId::generate()),
+                run: Some(ReshardingId::generate()),
+                resume: true,
             }
             .into(),
             CopyDataDefinition {
@@ -465,7 +466,8 @@ mod test {
                 databases: databases(),
                 auto_cutover: false,
                 cleanup_on_cancel: true,
-                resumed: Some(ReshardingId::generate()),
+                run: Some(ReshardingId::generate()),
+                resume: true,
             }
             .into(),
             ReplicationClusterDefinition {
@@ -541,7 +543,8 @@ mod test {
                 sync_only: false,
                 auto_cutover: true,
                 cleanup_on_cancel: true,
-                resumed: None,
+                run: Some(ReshardingId::generate()),
+                resume: false,
             })
             .to_string(),
             "reshard prod -> prod_sharded"
@@ -871,7 +874,8 @@ mod test {
                 sync_only: false,
                 auto_cutover: true,
                 cleanup_on_cancel: true,
-                resumed: None,
+                run: None,
+                resume: false,
             })
         );
         assert_eq!(
@@ -883,7 +887,8 @@ mod test {
                 databases: databases(),
                 auto_cutover: true,
                 cleanup_on_cancel: true,
-                resumed: None,
+                run: None,
+                resume: false,
             })
         );
     }
@@ -892,7 +897,7 @@ mod test {
     fn test_unknown_field_in_known_kind_is_ignored() {
         assert_eq!(
             serde_json::from_str::<TaskDefinition>(
-                r#"{"name":"reshard","kind":"reshard","databases":{"source":"prod","destination":"prod_sharded"},"skip_schema_sync":false,"replicate_only":false,"sync_only":false,"auto_cutover":true,"cleanup_on_cancel":false,"resume":true}"#
+                r#"{"name":"reshard","kind":"reshard","databases":{"source":"prod","destination":"prod_sharded"},"skip_schema_sync":false,"replicate_only":false,"sync_only":false,"auto_cutover":true,"cleanup_on_cancel":false,"future_option":true}"#
             )
             .unwrap(),
             TaskDefinition::from(ReshardDefinition {
@@ -902,7 +907,8 @@ mod test {
                 sync_only: false,
                 auto_cutover: true,
                 cleanup_on_cancel: false,
-                resumed: None,
+                run: None,
+                resume: false,
             })
         );
     }

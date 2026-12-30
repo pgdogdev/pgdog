@@ -9,31 +9,44 @@ use pgdog_stats::{
 
 use super::*;
 use crate::api::{
-    replication::{CutoverMode, ReplicationTask},
+    replication::{CutoverMode, ReplicationOptions, ReplicationTask},
     schema_sync::SchemaSyncBuilder,
 };
 use crate::backend::maintenance_mode;
+use crate::backend::replication::logical::publisher::ShardTables;
+use crate::backend::replication::logical::run::ReplicateOptions;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 struct FkValidation {
     schema: String,
     destination: String,
-    state: ReshardingState,
+    tables: ShardTables,
     schema_sync: SchemaSyncBuilder,
     dest: Cluster,
 }
 
 impl FkValidation {
-    fn start(&self, cutover: CutoverMode) -> TaskWaiter<(), Error> {
-        run_task(
+    async fn start(&self, cutover: CutoverMode) -> Result<TaskWaiter<(), Error>, Error> {
+        let options = ReplicateOptions {
+            auto_cutover: cutover == CutoverMode::Auto,
+        };
+        let run = reshard_controller(&self.schema, &self.destination, RunMode::default())?
+            .lock(ReshardingCommand::Replicate(options))
+            .await?;
+        run.state().set_tables(self.tables.clone());
+        Ok(run_task(
             ReplicationTask::builder()
-                .state(self.state.clone())
-                .schema_sync(self.schema_sync.clone())
-                .validate(true)
-                .cutover(cutover)
+                .run(run)
+                .options(
+                    ReplicationOptions::builder()
+                        .cutover(options.cutover_mode())
+                        .schema_sync(self.schema_sync.clone())
+                        .validate(true)
+                        .build(),
+                )
                 .build(),
-        )
+        ))
     }
 }
 
@@ -99,12 +112,10 @@ async fn fk_validation_setup(
         .publication(schema.to_owned());
     run_task(schema_sync.clone().phase(SchemaSyncPhase::Pre).build()).await?;
     let cancel = CancellationToken::new();
-    let state = ReshardingState::builder()
-        .source(schema)
-        .destination(destination)
-        .publication(schema)
-        .maybe_replication_slot(Some(schema.into()))
-        .build()?;
+    let run = reshard_controller(schema, destination, RunMode::default())?
+        .lock(ReshardingCommand::Replicate(ReplicateOptions::default()))
+        .await?;
+    let state = run.state();
     let dest = databases::databases().schema_owner(destination)?;
     state.sync_tables().await?;
     state.create_slots(&cancel).await?;
@@ -127,7 +138,8 @@ async fn fk_validation_setup(
             .await?;
     }
     let parent = copy_table(&source, &dest, &parent, server.addr()).await?;
-    state.set_tables([(0, vec![child, parent])].into());
+    let tables: ShardTables = [(0, vec![child, parent])].into();
+    state.set_tables(tables.clone());
 
     server
         .execute(format!(
@@ -139,13 +151,13 @@ async fn fk_validation_setup(
         .await?;
     drop(server);
 
-    replicate_until_caught_up(&state, schema).await?;
+    replicate_until_caught_up(run, schema).await?;
     run_task(schema_sync.clone().phase(SchemaSyncPhase::Post).build()).await?;
 
     Ok(FkValidation {
         schema: schema.into(),
         destination: destination.into(),
-        state,
+        tables,
         schema_sync,
         dest,
     })
@@ -249,7 +261,7 @@ async fn test_replication_fk_inconsistent_validation() -> TestResult {
         PostDataValidationStage::DuringReplication,
         true,
         async |fixture| {
-            let outcome = fixture.start(CutoverMode::Manual).await;
+            let outcome = fixture.start(CutoverMode::Manual).await?.await;
             assert!(
                 is_fk_violation(&outcome),
                 "validation did not reject the orphan with a foreign key error: {outcome:?}"
@@ -280,7 +292,7 @@ async fn post_data_validation_off_does_not_validate() -> TestResult {
         PostDataValidationStage::Off,
         true,
         async |fixture| {
-            let task = fixture.start(CutoverMode::Manual);
+            let task = fixture.start(CutoverMode::Manual).await?;
             let id = task.id();
             wait_for_replication_status(id, ReplicationStatus::Replicating).await?;
             assert_eq!(validation_tasks(id), Vec::<TaskProgress>::new());
@@ -307,7 +319,7 @@ async fn post_data_validation_before_cutover_stops_migration() -> TestResult {
         PostDataValidationStage::BeforeCutover,
         true,
         async |fixture| {
-            let task = fixture.start(CutoverMode::Auto);
+            let task = fixture.start(CutoverMode::Auto).await?;
             let id = task.id();
             let outcome = tokio::time::timeout(Duration::from_secs(120), task).await?;
             assert!(
@@ -332,7 +344,7 @@ async fn post_data_validation_after_cutover_keeps_replicating() -> TestResult {
         PostDataValidationStage::AfterCutover,
         true,
         async |fixture| {
-            let task = fixture.start(CutoverMode::Auto);
+            let task = fixture.start(CutoverMode::Auto).await?;
             let id = task.id();
             wait_for_replication_status(id, ReplicationStatus::ReverseReplicating).await?;
             let failed = wait_for_validation(id, |validations| {
@@ -391,7 +403,7 @@ async fn post_data_validation_during_replication_gates_cutover() -> TestResult {
             ))
             .await?;
 
-            let task = fixture.start(CutoverMode::Auto);
+            let task = fixture.start(CutoverMode::Auto).await?;
             let id = task.id();
             wait_for_replication_lag(id).await?;
             tokio::time::sleep(Duration::from_millis(

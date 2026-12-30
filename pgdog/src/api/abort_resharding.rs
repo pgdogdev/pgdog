@@ -1,29 +1,28 @@
+#![allow(clippy::large_futures)]
+
 use pgdog_stats::{AbortReshardingDefinition, CommandKind, TaskDefinition, TaskStatus};
 use tracing::info;
 
 use crate::api::Task;
 use crate::api::task::TaskContext;
 use crate::backend::replication::logical::Error;
-use crate::backend::replication::logical::resharding_state::ReshardingState;
+use crate::backend::replication::logical::controller::{Raw, ReshardingController};
 
 #[derive(Debug)]
 pub(crate) struct AbortReshardingTask {
-    state: ReshardingState,
+    controller: ReshardingController<Raw>,
     command: CommandKind,
-    slot: Option<String>,
 }
 
 impl AbortReshardingTask {
-    pub(crate) async fn checked(
-        state: ReshardingState,
+    pub(crate) async fn with_stopped_run(
+        controller: ReshardingController<Raw>,
         command: CommandKind,
-        slot: Option<String>,
     ) -> Result<Self, Error> {
-        state.check_record(command, slot.as_deref()).await?;
+        controller.stopped_run_record(command).await?;
         Ok(Self {
-            state,
+            controller,
             command,
-            slot,
         })
     }
 }
@@ -35,16 +34,13 @@ impl Task for AbortReshardingTask {
 
     fn definition(&self) -> impl Into<TaskDefinition> {
         AbortReshardingDefinition {
-            databases: self.state.databases(),
+            databases: self.controller.databases(),
             command: self.command,
         }
     }
 
     async fn run(self, _ctx: TaskContext<Self>) -> Result<(), Error> {
-        let record = self
-            .state
-            .abort_run(self.command, self.slot.as_deref())
-            .await?;
+        let record = self.controller.abort_run(self.command).await?;
         info!("resharding {} aborted", record.key);
         Ok(())
     }

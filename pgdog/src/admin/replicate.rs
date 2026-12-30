@@ -2,16 +2,16 @@
 
 use tracing::info;
 
-use crate::api::replication::ReplicationTask;
+use crate::api::replication::{ReplicationOptions, ReplicationTask};
 use crate::api::run_task;
 use crate::api::schema_sync::SchemaSyncTask;
-use crate::backend::replication::logical::run::RunMode;
-use crate::backend::replication::resharding_state::ReshardingState;
+use crate::backend::replication::controller::ReshardingController;
+use crate::backend::replication::logical::run::{ReplicateOptions, ReshardingCommand, RunMode};
 use pgdog_stats::CommandKind;
 
 use super::options::Options;
 use super::prelude::*;
-use super::reshard::check_abort;
+use super::reshard::abort_if_requested;
 
 pub(crate) struct Replicate {
     pub(crate) from_database: String,
@@ -61,17 +61,16 @@ impl Command for Replicate {
     }
 
     async fn execute(&self) -> Result<Vec<Message>, Error> {
-        let mut state = ReshardingState::builder()
+        let controller = ReshardingController::builder()
             .source(&self.from_database)
             .destination(&self.to_database)
             .publication(&self.publication)
             .maybe_replication_slot(self.replication_slot.clone())
             .mode(self.mode)
             .build()?;
-        check_abort!(self, state, CommandKind::Replicate);
-        let resumed = state
-            .check_resume(CommandKind::Replicate, self.replication_slot.as_deref())
-            .await?;
+        abort_if_requested!(self, controller, CommandKind::Replicate);
+        let options = ReplicateOptions::default();
+        let run = Box::pin(controller.lock(ReshardingCommand::Replicate(options))).await?;
         info!(
             r#"replicate "{}" to "{}", publication="{}""#,
             self.from_database, self.to_database, self.publication
@@ -79,15 +78,19 @@ impl Command for Replicate {
 
         let schema_sync = SchemaSyncTask::builder()
             .publication_tables_only(false)
-            .databases(state.databases())
+            .databases(run.state().databases())
             .publication(self.publication.clone());
 
         let task_id = run_task(
             ReplicationTask::builder()
-                .state(state)
-                .schema_sync(schema_sync)
-                .validate(false)
-                .maybe_resumed(resumed)
+                .run(run)
+                .options(
+                    ReplicationOptions::builder()
+                        .cutover(options.cutover_mode())
+                        .schema_sync(schema_sync)
+                        .validate(false)
+                        .build(),
+                )
                 .build(),
         )
         .id();

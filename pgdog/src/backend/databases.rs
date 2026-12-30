@@ -201,7 +201,7 @@ pub(crate) fn reload(force: bool) -> Result<(), Error> {
 /// Swap database configs between source and destination.
 /// Both databases keep their names, but their configs (host, port, etc.) are exchanged.
 /// User database references are also swapped.
-/// Persists changes to disk (best effort).
+/// The swap is in memory only: the config files on disk do not change.
 pub(crate) async fn cutover(source: &str, destination: &str) -> Result<ConfigAndUsers, Error> {
     let config = {
         let _lock = lock();
