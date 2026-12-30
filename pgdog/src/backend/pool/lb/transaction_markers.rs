@@ -160,3 +160,16 @@ fn start_maintenance() {
         }
     });
 }
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TransactionMarkerStats {
+    pub(crate) markers: usize,
+    pub(crate) watermarks: usize,
+}
+
+pub(crate) fn stats() -> TransactionMarkerStats {
+    TransactionMarkerStats {
+        markers: TRANSACTION_MARKERS.markers.len(),
+        watermarks: TRANSACTION_MARKERS.watermarks.len(),
+    }
+}

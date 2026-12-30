@@ -12,7 +12,7 @@ use tracing::{info, warn};
 
 use super::{
     Clients, ClientsLocked, Listeners, LookupMetrics, MirrorStatsMetrics, Pools, QueryCache,
-    TokenCache, TwoPc,
+    TokenCache, TransactionMarkers, TwoPc,
 };
 use crate::tasks;
 use crate::util::server::accept;
@@ -48,6 +48,12 @@ async fn metrics(_: Request<hyper::body::Incoming>) -> Result<Response<Full<Byte
         .map(|m| m.to_string())
         .collect();
     let token_cache = token_cache.join("\n");
+    let transaction_markers: Vec<_> = TransactionMarkers::load()
+        .metrics()
+        .into_iter()
+        .map(|m| m.to_string())
+        .collect();
+    let transaction_markers = transaction_markers.join("\n");
     let two_pc = TwoPc::load();
     let metrics_data = clients.to_string()
         + "\n"
@@ -64,6 +70,8 @@ async fn metrics(_: Request<hyper::body::Incoming>) -> Result<Response<Full<Byte
         + &query_cache
         + "\n"
         + &token_cache
+        + "\n"
+        + &transaction_markers
         + "\n"
         + &two_pc.to_string();
     let response = Response::builder()
