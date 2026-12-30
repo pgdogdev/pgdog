@@ -124,8 +124,11 @@ fn names_key_column(node: Option<Node<'_>>, tables: &ShardedTables) -> bool {
 /// key can't be `NULL`.
 ///
 /// Otherwise each shard computes the window over its own rows only, e.g.
-/// `row_number() OVER ()` starts at 1 on every shard. Subqueries are planned
-/// on their own and aren't looked at.
+/// `row_number() OVER ()` starts at 1 on every shard.
+///
+/// Postgres only allows window functions in the SELECT list and `ORDER BY`,
+/// so the rest of the statement isn't looked at. Subqueries are planned on
+/// their own.
 pub(crate) fn windows_stay_on_one_shard(
     select: &nodes::SelectStmt,
     schema: &Schema,
@@ -133,23 +136,58 @@ pub(crate) fn windows_stay_on_one_shard(
 ) -> bool {
     // Resolved on the first window; most queries have none.
     let mut key = None;
+    let mut spans_shards = |window: &nodes::WindowDef| {
+        !key.get_or_insert_with(|| ShardingKey::new(select, tables))
+            .as_ref()
+            .is_some_and(|key| key.partitions_window(select, window, schema))
+    };
 
-    walk::walk_manual(Node::SelectStmt(select), |node| match node {
-        Node::SelectStmt(_) => Recurse::no(),
-        Node::FuncCall(call) => match call.over() {
-            Some(window)
-                if !key
-                    .get_or_insert_with(|| ShardingKey::new(select, tables))
-                    .as_ref()
-                    .is_some_and(|key| key.partitions_window(select, window, schema)) =>
-            {
-                ControlFlow::Break(())
-            }
-            _ => Recurse::yes(),
-        },
-        _ => Recurse::yes(),
-    })
-    .is_none()
+    let targets = select.target_list().iter().map(|target| target.val());
+    let sort_keys = select.sort_clause().iter().map(|sort_by| sort_by.node());
+    !targets
+        .chain(sort_keys)
+        .any(|node| has_window_spanning_shards(node, &mut spans_shards))
+}
+
+/// Whether `node`, a SELECT list entry or `ORDER BY` key, calls a window
+/// function for which `spans_shards` is true.
+///
+/// Columns, constants and calls over them, the most common entries, are
+/// checked without walking the expression tree, which goes through Postgres'
+/// C walker for every node.
+fn has_window_spanning_shards(
+    node: Node<'_>,
+    spans_shards: &mut impl FnMut(&nodes::WindowDef) -> bool,
+) -> bool {
+    match node {
+        node if is_leaf(node) => false,
+        Node::TypeCast(cast) => has_window_spanning_shards(cast.arg(), spans_shards),
+        // Postgres doesn't allow window functions in an aggregate's FILTER or
+        // ORDER BY, so only the arguments can hold one.
+        Node::FuncCall(call) if call.args().iter().all(is_leaf) => {
+            call.over().is_some_and(&mut *spans_shards)
+        }
+        node => {
+            let mut check = |node: Node<'_>| match node {
+                Node::SelectStmt(_) => Recurse::no(),
+                Node::FuncCall(call) if call.over().is_some_and(&mut *spans_shards) => {
+                    ControlFlow::Break(())
+                }
+                _ => Recurse::yes(),
+            };
+            // The walk only visits the children of `node`.
+            matches!(check(node), ControlFlow::Break(()))
+                || walk::walk_manual(node, check).is_some()
+        }
+    }
+}
+
+/// Columns, constants, parameters and `*`: nodes without an expression in them.
+fn is_leaf(node: Node<'_>) -> bool {
+    matches!(
+        node,
+        Node::ColumnRef(_) | Node::A_Const(_) | Node::ParamRef(_) | Node::A_Star(_)
+    )
 }
 
 /// Answers whether an expression is the sharding key of the queried table.
@@ -534,6 +572,16 @@ mod tests {
                 &not_null,
                 true,
             ),
+            (
+                "SELECT CASE WHEN rank() OVER (PARTITION BY user_id) > 1 THEN 1 END FROM orders",
+                &not_null,
+                true,
+            ),
+            (
+                "SELECT count(*)::int, min(product_id), sum($1) FROM orders",
+                &not_null,
+                true,
+            ),
             // Subqueries are planned on their own.
             (
                 "SELECT user_id FROM orders WHERE product_id IN \
@@ -541,8 +589,34 @@ mod tests {
                 &not_null,
                 true,
             ),
+            (
+                "SELECT (SELECT row_number() OVER () FROM orders LIMIT 1) FROM orders",
+                &not_null,
+                true,
+            ),
             // Partitions span shards.
             ("SELECT row_number() OVER () FROM orders", &not_null, false),
+            // Inside expressions and casts.
+            (
+                "SELECT (row_number() OVER ())::text FROM orders",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT row_number() OVER () + 1 FROM orders",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT coalesce(lag(product_id) OVER (ORDER BY user_id), 0) FROM orders",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT user_id FROM orders ORDER BY -rank() OVER (ORDER BY product_id)",
+                &not_null,
+                false,
+            ),
             (
                 "SELECT user_id FROM orders ORDER BY row_number() OVER (ORDER BY user_id)",
                 &not_null,
