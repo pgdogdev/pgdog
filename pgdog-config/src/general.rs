@@ -373,6 +373,19 @@ pub struct General {
     /// <https://docs.pgdog.dev/configuration/pgdog.toml/general/#openmetrics_namespace>
     pub openmetrics_namespace: Option<String>,
 
+    /// Upper bounds, in milliseconds, of the `query_time_seconds` histogram buckets.
+    /// Each bound adds one series per pool. At most 20, each greater than zero.
+    ///
+    /// **Note:** This setting cannot be changed at runtime.
+    ///
+    /// _Default:_ `[0.1, 0.3, 1, 3, 10, 30, 100, 300, 1000, 3000, 10000, 30000]`
+    ///
+    /// Env: `PGDOG_QUERY_TIME_BUCKETS` (comma-separated milliseconds)
+    ///
+    /// <https://docs.pgdog.dev/configuration/pgdog.toml/general/#query_time_buckets>
+    #[serde(default = "General::query_time_buckets")]
+    pub query_time_buckets: Vec<f64>,
+
     /// Enables support for prepared statements.
     ///
     /// _Default:_ `extended`
@@ -957,6 +970,7 @@ impl Default for General {
             openmetrics_host: Self::openmetrics_host(),
             openmetrics_port: Self::openmetrics_port(),
             openmetrics_namespace: Self::openmetrics_namespace(),
+            query_time_buckets: Self::query_time_buckets(),
             prepared_statements: Self::prepared_statements(),
             query_parser_enabled: Self::query_parser_enabled(),
             query_parser: QueryParserLevel::default(),
@@ -1048,6 +1062,11 @@ impl General {
 }
 
 impl General {
+    /// Default upper bounds of the `query_time_seconds` histogram, in milliseconds.
+    pub const DEFAULT_QUERY_TIME_BUCKETS: [f64; 12] = [
+        0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1_000.0, 3_000.0, 10_000.0, 30_000.0,
+    ];
+
     fn env_or_default<T: std::str::FromStr>(env_var: &str, default: T) -> T {
         env::var(env_var)
             .ok()
@@ -1453,6 +1472,19 @@ impl General {
 
     pub fn openmetrics_namespace() -> Option<String> {
         Self::env_option_string("PGDOG_OPENMETRICS_NAMESPACE")
+    }
+
+    /// `PGDOG_QUERY_TIME_BUCKETS`, or the defaults if unset or malformed.
+    pub fn query_time_buckets() -> Vec<f64> {
+        env::var("PGDOG_QUERY_TIME_BUCKETS")
+            .ok()
+            .and_then(|raw| {
+                raw.split(',')
+                    .map(|value| value.trim().parse::<f64>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
+            })
+            .unwrap_or_else(|| Self::DEFAULT_QUERY_TIME_BUCKETS.to_vec())
     }
 
     fn default_dns_ttl() -> Option<u64> {
@@ -2178,6 +2210,19 @@ mod tests {
         let _guard = remove_env_var("PGDOG_OPENMETRICS_NAMESPACE");
 
         assert_eq!(General::openmetrics_namespace(), None);
+    }
+
+    #[test]
+    fn test_env_query_time_buckets() {
+        let _guard = set_env_var("PGDOG_QUERY_TIME_BUCKETS", "1, 5,25");
+        assert_eq!(General::query_time_buckets(), vec![1.0, 5.0, 25.0]);
+
+        // One bad value discards the whole list.
+        let _guard = set_env_var("PGDOG_QUERY_TIME_BUCKETS", "1,abc,3");
+        assert_eq!(
+            General::query_time_buckets(),
+            General::DEFAULT_QUERY_TIME_BUCKETS.to_vec()
+        );
     }
 
     #[test]

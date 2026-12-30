@@ -26,3 +26,20 @@ pub async fn get_stat(name: &str) -> std::result::Result<i64, Box<dyn std::error
 
     Err(MetricNotFound.into())
 }
+
+/// Sum every series of `name` whose labels contain all of `labels`, e.g. `user="pgdog"`.
+pub async fn sum_stat(name: &str, labels: &[&str]) -> u64 {
+    let metrics = reqwest::get("http://127.0.0.1:9090/metrics")
+        .await
+        .expect("metrics endpoint is up")
+        .text()
+        .await
+        .expect("metrics body is text");
+
+    metrics
+        .lines()
+        .filter(|line| line.starts_with(&format!("{name}{{")))
+        .filter(|line| labels.iter().all(|label| line.contains(label)))
+        .filter_map(|line| line.split(' ').next_back()?.parse::<u64>().ok())
+        .sum()
+}

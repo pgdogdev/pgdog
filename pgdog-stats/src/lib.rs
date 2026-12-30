@@ -1,4 +1,5 @@
 pub mod client;
+pub mod histogram;
 pub mod identity;
 pub mod memory;
 pub mod pool;
@@ -10,6 +11,7 @@ pub mod state;
 pub mod task;
 pub mod user;
 
+pub use histogram::Histogram;
 pub use identity::*;
 pub use memory::*;
 pub use pool::*;
