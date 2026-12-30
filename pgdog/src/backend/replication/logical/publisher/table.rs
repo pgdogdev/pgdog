@@ -431,7 +431,7 @@ impl Table {
                 schema: Some(&self.table.schema),
             };
 
-            if tables.get_table(c).is_some() {
+            if tables.sharding_key(c).is_some() {
                 return true;
             }
         }
