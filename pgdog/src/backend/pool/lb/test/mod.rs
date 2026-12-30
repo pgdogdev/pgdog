@@ -83,16 +83,16 @@ fn test_lb<'a>(
     #[builder(default)] config: LoadBalancerConfig,
     #[builder(default)] bans: &'a [usize],
 ) -> LoadBalancer {
-    let lb = LoadBalancer::new(
-        &"test".into(),
-        0,
-        &primary,
-        configs,
-        config,
-        strategy,
+    let lb = LoadBalancer::new(LbArgs {
+        name: &"test".into(),
+        shard: 0,
+        primary: &primary,
+        addrs: configs,
+        lb_config: config,
+        lb_strategy: strategy,
         rw_split,
-        Default::default(),
-    );
+        oids: Default::default(),
+    });
     for &idx in bans {
         lb.targets[idx].ban.ban(Error::ManualBan, Duration::MAX);
     }

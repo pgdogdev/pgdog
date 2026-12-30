@@ -29,12 +29,14 @@ use crate::{
 use super::{Error, Guard, Oids, Pool, PoolConfig, PoolRole};
 use crate::util::safe_timeout;
 
+mod args;
 pub(crate) mod ban;
 pub(crate) mod monitor;
 pub(crate) mod request;
 pub(crate) mod target_health;
 pub(crate) mod transaction_markers;
 
+pub(crate) use args::LbArgs;
 use ban::Ban;
 pub(crate) use ban::UnbanReason;
 use monitor::*;
@@ -223,15 +225,16 @@ pub(crate) struct LoadBalancer {
 impl LoadBalancer {
     /// Create new replicas pools.
     pub(crate) fn new(
-        name: &SharedStr,
-        shard: usize,
-        primary: &Option<Pool>,
-        addrs: &[PoolConfig],
-        lb_config: LoadBalancerConfig,
-        // TODO: migrate parameters below to the lb_config
-        lb_strategy: LoadBalancingStrategy,
-        rw_split: ReadWriteSplit,
-        oids: Arc<Oids>,
+        LbArgs {
+            name,
+            shard,
+            primary,
+            addrs,
+            lb_config,
+            lb_strategy,
+            rw_split,
+            oids,
+        }: LbArgs<'_>,
     ) -> LoadBalancer {
         let mut targets: Vec<_> = addrs
             .iter()

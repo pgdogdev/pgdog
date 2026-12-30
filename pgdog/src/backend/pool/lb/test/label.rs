@@ -8,16 +8,16 @@ fn labeled_replicas() -> LoadBalancer {
     let mut backup = create_test_pool_config("127.0.0.1", 5432);
     backup.address.labels = vec!["backup".into()];
 
-    let replicas = LoadBalancer::new(
-        &"test".into(),
-        0,
-        &None,
-        &[reporting, analytics, backup],
-        Default::default(),
-        LoadBalancingStrategy::RoundRobin,
-        ReadWriteSplit::ExcludePrimary,
-        Default::default(),
-    );
+    let replicas = LoadBalancer::new(LbArgs {
+        name: &"test".into(),
+        shard: 0,
+        primary: &None,
+        addrs: &[reporting, analytics, backup],
+        lb_config: Default::default(),
+        lb_strategy: LoadBalancingStrategy::RoundRobin,
+        rw_split: ReadWriteSplit::ExcludePrimary,
+        oids: Default::default(),
+    });
     // Keep bans under test control instead of running the monitor that clears them.
     for target in &replicas.targets {
         target.pool.launch();
@@ -39,16 +39,16 @@ async fn test_label_required() {
     analytics.address.labels = vec!["analytics".into()];
     analytics.address.label_required = true;
 
-    let replicas = LoadBalancer::new(
-        &"test".into(),
-        0,
-        &None,
-        &[reporting, analytics],
-        Default::default(),
-        LoadBalancingStrategy::RoundRobin,
-        ReadWriteSplit::ExcludePrimary,
-        Default::default(),
-    );
+    let replicas = LoadBalancer::new(LbArgs {
+        name: &"test".into(),
+        shard: 0,
+        primary: &None,
+        addrs: &[reporting, analytics],
+        lb_config: Default::default(),
+        lb_strategy: LoadBalancingStrategy::RoundRobin,
+        rw_split: ReadWriteSplit::ExcludePrimary,
+        oids: Default::default(),
+    });
     replicas.launch();
 
     for (label, target) in [(None, 0), (Some("analytics"), 1)] {
