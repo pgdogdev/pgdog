@@ -463,7 +463,7 @@ impl ReplicationSlotInner {
             address: pgdog_stats::Address {
                 host: self.address.host.to_string(),
                 port: self.address.port,
-                database_name: self.address.database_name.clone(),
+                database_name: self.address.postgres_database_name.clone(),
             },
             last_transaction: status.last_transaction,
             task_id: status.task_id,

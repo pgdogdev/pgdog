@@ -443,7 +443,7 @@ impl Pool {
         debug!(
             host = %self.addr().host,
             port = self.addr().port,
-            database = %self.addr().database_name,
+            database = %self.addr().postgres_database_name,
             user = %self.addr().user,
             "pool offline"
         );

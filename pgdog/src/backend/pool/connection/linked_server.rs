@@ -2,7 +2,7 @@ use crate::frontend::router::parser::TransactionMarkers;
 use crate::parameters::ParameterStore;
 use crate::{frontend::ClientRequest, net::FrontendPid};
 
-use super::{Error, Guard, TransactionEnd, TransactionEndServer};
+use super::{super::lb::TRANSACTION_MARKERS, Error, Guard, TransactionEnd, TransactionEndServer};
 use std::ops::{Deref, DerefMut};
 
 /// Postgres connection with link state,
@@ -51,10 +51,20 @@ impl LinkedServer {
         &mut self,
         rollback: bool,
     ) -> Result<TransactionEnd, Error> {
-        let end = TransactionEndServer::send(self, rollback, !self.transaction_markers.is_empty())
-            .await?;
-        // Session mode and pinned connections don't drop LinkedServer.
-        self.transaction_markers.clear();
+        let mut end =
+            TransactionEndServer::send(self, rollback, !self.transaction_markers.is_empty())
+                .await?;
+
+        if let Some(lsn) = end.lsn.take() {
+            let database_name = &self.server.pool.addr().name;
+
+            for marker in self.transaction_markers.drain() {
+                TRANSACTION_MARKERS
+                    .record_marker(marker, database_name.clone(), self.shard, lsn)
+                    .await?;
+            }
+        }
+
         Ok(end.into())
     }
 }

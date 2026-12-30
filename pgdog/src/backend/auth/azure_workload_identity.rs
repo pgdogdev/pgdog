@@ -61,7 +61,7 @@ mod tests {
         let addr = Address {
             host: "my-awesome-db.postgres.database.azure.com".into(),
             port: 5432,
-            database_name: "postgres".into(),
+            postgres_database_name: "postgres".into(),
             user: "db_user".into(),
             passwords: vec![],
             database_number: 0,

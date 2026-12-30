@@ -59,7 +59,7 @@ mod test {
                 port,
                 user: "pgdog".into(),
                 passwords: vec!["pgdog".into()],
-                database_name: "pgdog".into(),
+                postgres_database_name: "pgdog".into(),
                 configured_role: if role_detection {
                     Role::Auto
                 } else {

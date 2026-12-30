@@ -374,6 +374,7 @@ impl ShardInner {
         let oids = schema_cache.oids(&identifier.database, number);
         let primary = primary.map(|config| Pool::with_oid_mapping(config, Arc::clone(&oids)));
         let lb = LoadBalancer::new(
+            number,
             &primary,
             replicas,
             load_balancer,

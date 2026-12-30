@@ -75,7 +75,7 @@ mod tests {
         let addr = Address {
             host: "10.0.0.1".into(),
             port: 5432,
-            database_name: "postgres".into(),
+            postgres_database_name: "postgres".into(),
             user: "my-sa@my-project.iam".into(),
             server_auth: ServerAuth::GcpIam,
             ..Default::default()

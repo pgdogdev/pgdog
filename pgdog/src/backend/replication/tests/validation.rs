@@ -211,7 +211,7 @@ async fn wait_for_replication_lag(root: TaskId) -> Result<(), Box<dyn std::error
 async fn fk_validated(database: &str) -> Result<bool, Box<dyn std::error::Error>> {
     let mut server = Server::connect(
         &Address {
-            database_name: database.into(),
+            postgres_database_name: database.into(),
             ..Address::new_test()
         },
         ServerOptions::default(),

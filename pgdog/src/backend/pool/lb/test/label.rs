@@ -9,6 +9,7 @@ fn labeled_replicas() -> LoadBalancer {
     backup.address.labels = vec!["backup".into()];
 
     let replicas = LoadBalancer::new(
+        0,
         &None,
         &[reporting, analytics, backup],
         Default::default(),
@@ -38,6 +39,7 @@ async fn test_label_required() {
     analytics.address.label_required = true;
 
     let replicas = LoadBalancer::new(
+        0,
         &None,
         &[reporting, analytics],
         Default::default(),

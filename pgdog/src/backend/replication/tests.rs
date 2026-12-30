@@ -259,7 +259,7 @@ async fn reset_test_database(
 
     let mut server = Server::connect(
         &Address {
-            database_name: database.into(),
+            postgres_database_name: database.into(),
             ..Address::new_test()
         },
         ServerOptions::default(),
@@ -296,7 +296,7 @@ async fn rollback_test_prepared_transactions(
     }
     let mut server = Server::connect(
         &Address {
-            database_name: database.into(),
+            postgres_database_name: database.into(),
             ..Address::new_test()
         },
         ServerOptions::default(),
@@ -326,7 +326,7 @@ async fn drop_test_slots(
     }
     let mut server = Server::connect(
         &Address {
-            database_name: database.into(),
+            postgres_database_name: database.into(),
             ..Address::new_test()
         },
         ServerOptions::new_replication(),

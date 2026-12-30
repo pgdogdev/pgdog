@@ -561,7 +561,7 @@ async fn omnisharded_table_keeps_oid_of_its_copy_shard() -> Result<(), Box<dyn s
             });
             let mut server = Server::connect(
                 &Address {
-                    database_name: (*name).into(),
+                    postgres_database_name: (*name).into(),
                     ..Address::new_test()
                 },
                 ServerOptions::default(),

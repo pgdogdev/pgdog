@@ -41,7 +41,7 @@ fn test_addr(host: &str, port: u16, database_number: usize) -> Address {
         port,
         user: "pgdog".into(),
         passwords: vec!["pgdog".into()],
-        database_name: "pgdog".into(),
+        postgres_database_name: "pgdog".into(),
         configured_role: Role::Replica,
         database_number,
         ..Default::default()
@@ -83,6 +83,7 @@ fn test_lb<'a>(
     #[builder(default)] bans: &'a [usize],
 ) -> LoadBalancer {
     let lb = LoadBalancer::new(
+        0,
         &primary,
         configs,
         config,
@@ -1251,7 +1252,7 @@ async fn test_monitor_does_not_ban_with_zero_ban_timeout() {
             port: 5432,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             ..Default::default()
         },
         config: Config {
@@ -1268,7 +1269,7 @@ async fn test_monitor_does_not_ban_with_zero_ban_timeout() {
             port: 5432,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             ..Default::default()
         },
         config: Config {
@@ -1828,7 +1829,7 @@ fn create_test_pool_config_weighted(host: &str, port: u16, lb_weight: u8) -> Poo
             port,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             configured_role: Role::Replica,
             ..Default::default()
         },
@@ -2248,7 +2249,7 @@ fn test_ban_check_does_not_ban_with_zero_ban_timeout() {
             port: 5432,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             ..Default::default()
         },
         config: Config {
@@ -2265,7 +2266,7 @@ fn test_ban_check_does_not_ban_with_zero_ban_timeout() {
             port: 5432,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             ..Default::default()
         },
         config: Config {
