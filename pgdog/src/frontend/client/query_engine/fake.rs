@@ -49,8 +49,15 @@ impl FakeResponse {
         let mut messages = Vec::new();
         let mut commands = self.commands.iter().peekable();
         let mut send_ready = false;
+        // Postgres reports the error in place of the failing statement's
+        // result and skips everything else until Sync.
+        let mut failed = false;
 
         for message in client_messages {
+            if failed && !matches!(message, ProtocolMessage::Sync(_)) {
+                continue;
+            }
+
             match message {
                 ProtocolMessage::Parse(_) => messages.push(ParseComplete.message()),
                 ProtocolMessage::Bind(_) => messages.push(BindComplete.message()),
@@ -69,11 +76,18 @@ impl FakeResponse {
                 ProtocolMessage::Execute(_) => {
                     if let Some(command) = commands.next() {
                         command.append_messages(&mut messages, false);
+                    } else if let Some(error) = &self.error {
+                        messages.push(error.message());
+                        failed = true;
                     }
                 }
                 ProtocolMessage::Query(_) => {
                     for command in commands.by_ref() {
                         command.append_messages(&mut messages, true);
+                    }
+                    if let Some(error) = &self.error {
+                        messages.push(error.message());
+                        failed = true;
                     }
                     send_ready = true;
                 }
@@ -84,7 +98,10 @@ impl FakeResponse {
         }
 
         if let Some(error) = &self.error {
-            messages.push(error.message());
+            // Nothing in the request ran the failing statement.
+            if !failed {
+                messages.push(error.message());
+            }
         } else {
             let completed = self.commands.len() - commands.len();
             let mut statuses = ParameterStatusBuffer::default();
@@ -326,6 +343,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn extended_error_replaces_execute_result() {
+        let response = FakeResponse::new([]).with_error(ErrorResponse::default());
+        let messages = response.messages(
+            &[
+                Bind::new_statement("").into(),
+                Execute::new().into(),
+                Close::named("").into(),
+                Sync.into(),
+            ],
+            Some(ReadyForQuery::idle()),
+        );
+        assert_eq!(
+            messages.iter().map(|message| message.code()).collect_vec(),
+            ['2', 'E', 'Z']
+        );
+    }
+
+    #[test]
+    fn simple_error_after_completed_commands() {
+        let response =
+            FakeResponse::new([FakeCommand::new("SET")]).with_error(ErrorResponse::default());
+        let messages = response.messages(
+            &[Query::new("SET a = 1; SET b = 2").into()],
+            Some(ReadyForQuery::idle()),
+        );
+        assert_eq!(
+            messages.iter().map(|message| message.code()).collect_vec(),
+            ['C', 'E', 'Z']
+        );
     }
 
     #[test]

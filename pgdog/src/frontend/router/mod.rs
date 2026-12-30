@@ -15,7 +15,7 @@ pub(in crate::frontend) use comment::RoutingComment;
 pub(crate) use copy::CopyRow;
 pub(crate) use error::Error;
 pub(crate) use parser::{
-    Ast, Command, DiscardTarget, QueryParser, Route, SetParam, UnlistenTarget,
+    Ast, Command, DeallocateTarget, DiscardTarget, QueryParser, Route, SetParam, UnlistenTarget,
 };
 
 use crate::backend::Cluster;

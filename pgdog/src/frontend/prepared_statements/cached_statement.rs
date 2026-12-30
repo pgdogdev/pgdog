@@ -2,8 +2,11 @@ use crate::stats::memory::MemoryUsage;
 
 pub(crate) type Counter = usize;
 
+/// Prefix of the statement names PgDog prepares on server connections.
+pub(crate) const GLOBAL_NAME_PREFIX: &str = "__pgdog_";
+
 pub(crate) fn global_name(counter: Counter) -> String {
-    format!("__pgdog_{}", counter)
+    format!("{GLOBAL_NAME_PREFIX}{counter}")
 }
 
 #[derive(Debug, Copy, Clone)]

@@ -220,15 +220,27 @@ describe 'pg' do
     end
   end
 
-  it 'deallocate ignored' do
+  it 'deallocate releases the statement' do
     %w[pgdog pgdog_sharded].each do |db|
       conn = connect db
-      conn.prepare 'deallocate_ignored', 'SELECT $1 AS one'
-      res = conn.exec_prepared 'deallocate_ignored', [1]
+      conn.prepare 'deallocate_stmt', 'SELECT $1 AS one'
+      res = conn.exec_prepared 'deallocate_stmt', [1]
       expect(res[0]['one']).to eq('1')
-      conn.exec 'DEALLOCATE deallocate_ignored' # Ignored
-      res = conn.exec_prepared 'deallocate_ignored', [2]
-      expect(res[0]['one']).to eq('2')
+      conn.exec 'DEALLOCATE deallocate_stmt'
+      expect { conn.exec_prepared 'deallocate_stmt', [2] }
+        .to raise_error(PG::InvalidSqlStatementName)
+      expect { conn.exec 'DEALLOCATE deallocate_stmt' }
+        .to raise_error(PG::InvalidSqlStatementName)
+
+      # The name can be reused.
+      conn.prepare 'deallocate_stmt', 'SELECT $1 AS one'
+      res = conn.exec_prepared 'deallocate_stmt', [3]
+      expect(res[0]['one']).to eq('3')
+      conn.exec 'DEALLOCATE ALL'
+      expect { conn.exec_prepared 'deallocate_stmt', [4] }
+        .to raise_error(PG::InvalidSqlStatementName)
+    ensure
+      conn&.close
     end
   end
 end
