@@ -181,7 +181,7 @@ mod tests {
         Address {
             host: "127.0.0.1".into(),
             port: 5432,
-            database_name: "testdb".into(),
+            postgres_database_name: "testdb".into(),
             user: "testuser".into(),
             passwords: vec![],
             server_auth: Default::default(),

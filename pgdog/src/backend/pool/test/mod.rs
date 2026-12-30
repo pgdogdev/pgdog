@@ -28,7 +28,7 @@ fn pool_with_config(config: Config) -> Pool {
         address: Address {
             host: "127.0.0.1".into(),
             port: 5432,
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
             ..Default::default()
@@ -278,7 +278,7 @@ async fn test_server_force_close_discards_connection() {
         address: Address {
             host: "127.0.0.1".into(),
             port: 5432,
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
             ..Default::default()
@@ -447,7 +447,7 @@ async fn test_idle_healthcheck_loop() {
         address: Address {
             host: "127.0.0.1".into(),
             port: 5432,
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
             ..Default::default()
@@ -493,7 +493,7 @@ async fn test_idle_healthcheck_loop_disabled_with_zero_interval() {
         address: Address {
             host: "127.0.0.1".into(),
             port: 1,
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
             ..Default::default()
@@ -554,7 +554,7 @@ async fn test_move_conns_to() {
         address: Address {
             host: "127.0.0.1".into(),
             port: 5432,
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
             ..Default::default()
@@ -567,7 +567,7 @@ async fn test_move_conns_to() {
         address: Address {
             host: "127.0.0.1".into(),
             port: 5432,
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
             ..Default::default()
@@ -759,7 +759,7 @@ fn auth_pool(passwords: Vec<Password>) -> Pool {
         address: Address {
             host: "127.0.0.1".into(),
             port: 5432,
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             user: "pgdog".into(),
             passwords,
             ..Default::default()

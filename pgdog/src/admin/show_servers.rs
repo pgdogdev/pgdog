@@ -88,7 +88,7 @@ impl Command for ShowServers {
                 .row
                 .clone()
                 .add("pool_id", server.stats.pool_id)
-                .add("database", server.addr.database_name)
+                .add("database", server.addr.postgres_database_name)
                 .add("user", server.addr.user)
                 .add("addr", server.addr.host.as_str())
                 .add("port", server.addr.port.to_string())

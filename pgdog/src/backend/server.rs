@@ -148,7 +148,7 @@ impl Server {
 
         Err(Error::ConnectionError(Box::new(ErrorResponse::auth(
             &addr.user,
-            &addr.database_name,
+            &addr.postgres_database_name,
         ))))
     }
 
@@ -248,7 +248,10 @@ impl Server {
         }
 
         stream
-            .write_all(&Startup::new(user, &addr.database_name, options.params.clone()).to_bytes())
+            .write_all(
+                &Startup::new(user, &addr.postgres_database_name, options.params.clone())
+                    .to_bytes(),
+            )
             .await?;
         stream.flush().await?;
 

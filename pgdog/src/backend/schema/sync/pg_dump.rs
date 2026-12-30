@@ -134,7 +134,7 @@ fn build_pg_dump_command(
         .arg(&addr.user)
         .env("PGPASSWORD", auth_secret)
         .arg("-d")
-        .arg(&addr.database_name);
+        .arg(&addr.postgres_database_name);
 
     if addr.server_auth.is_external_identity() {
         command.env("PGSSLMODE", "require");

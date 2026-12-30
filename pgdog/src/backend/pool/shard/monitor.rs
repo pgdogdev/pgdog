@@ -1,5 +1,8 @@
 use crate::{
-    backend::pool::lsn_monitor::{LsnStats, ReplicaLag},
+    backend::pool::{
+        lb::TRANSACTION_MARKERS,
+        lsn_monitor::{LsnStats, ReplicaLag},
+    },
     tasks,
 };
 
@@ -7,6 +10,7 @@ use super::*;
 
 use crate::util::safe_interval;
 use futures::stream::{FuturesUnordered, StreamExt};
+use pgdog_util::SharedStr;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -98,7 +102,9 @@ impl ShardMonitor {
                 self.shard.signal_failover();
             }
 
-            update_replica_lag(&self.shard.pools());
+            let pools = self.shard.pools();
+            update_replica_lag(&pools);
+            update_transaction_markers_watermark(&self.shard.lb.name, self.shard.number(), &pools);
         }
 
         debug!(
@@ -129,6 +135,19 @@ fn update_replica_lag(pools: &[Pool]) {
             replica_pool.lock().replica_lag = lag;
         }
         primary_pool.lock().replica_lag = ReplicaLag::default();
+    }
+}
+
+fn update_transaction_markers_watermark(name: &SharedStr, shard: usize, pools: &[Pool]) {
+    let lowest_lsn = pools
+        .iter()
+        .map(|pool| pool.lsn_stats())
+        .filter(|stats| stats.replica && stats.valid())
+        .map(|stats| stats.lsn)
+        .min();
+
+    if let Some(lowest_lsn) = lowest_lsn {
+        TRANSACTION_MARKERS.update_watermark(name, shard, lowest_lsn);
     }
 }
 

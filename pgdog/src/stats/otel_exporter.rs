@@ -9,7 +9,10 @@ use once_cell::sync::Lazy;
 use tracing::{info, warn};
 
 use super::otel;
-use super::{Clients, ClientsLocked, Listeners, MirrorStatsMetrics, Pools, QueryCache, TwoPc};
+use super::{
+    Clients, ClientsLocked, Listeners, MirrorStatsMetrics, Pools, QueryCache, TransactionMarkers,
+    TwoPc,
+};
 use crate::util::safe_sleep;
 use crate::{config::config, tasks};
 
@@ -51,6 +54,7 @@ pub(crate) async fn run() {
         let mirror = MirrorStatsMetrics::load();
         let listeners = Listeners::load();
         let query_cache = QueryCache::load().metrics();
+        let transaction_markers = TransactionMarkers::load().metrics();
         let two_pc = TwoPc::load();
 
         let mut all: Vec<&super::Metric> = vec![&clients, &clients_locked, &two_pc];
@@ -58,6 +62,7 @@ pub(crate) async fn run() {
         all.extend(mirror.iter());
         all.extend(listeners.iter());
         all.extend(query_cache.iter());
+        all.extend(transaction_markers.iter());
 
         let now = otel::now_nanos();
 

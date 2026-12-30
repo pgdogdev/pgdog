@@ -20,7 +20,7 @@ use crate::config::{LoadBalancerConfig, LoadBalancingStrategy, ReadWriteSplit, R
 use crate::net::Parameters;
 use crate::net::messages::FrontendPid;
 
-use super::{Error, Guard, LbRequest, LoadBalancer, Pool, PoolConfig};
+use super::{Error, Guard, LbArgs, LbRequest, LoadBalancer, Pool, PoolConfig};
 
 pub(crate) mod failover_signal;
 pub(crate) mod monitor;
@@ -373,14 +373,16 @@ impl ShardInner {
         } = shard;
         let oids = schema_cache.oids(&identifier.database, number);
         let primary = primary.map(|config| Pool::with_oid_mapping(config, Arc::clone(&oids)));
-        let lb = LoadBalancer::new(
-            &primary,
-            replicas,
-            load_balancer,
+        let lb = LoadBalancer::new(LbArgs {
+            name: &identifier.database,
+            shard: number,
+            primary: &primary,
+            addrs: replicas,
+            lb_config: load_balancer,
             lb_strategy,
             rw_split,
-            Arc::clone(&oids),
-        );
+            oids: Arc::clone(&oids),
+        });
         let comms = Arc::new(ShardComms {
             shutdown: CancellationToken::new(),
             lsn_check_interval,

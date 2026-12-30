@@ -2,7 +2,7 @@ use crate::frontend::router::parser::TransactionMarkers;
 use crate::parameters::ParameterStore;
 use crate::{frontend::ClientRequest, net::FrontendPid};
 
-use super::{Error, Guard, TransactionEnd, TransactionEndServer};
+use super::{super::lb::TRANSACTION_MARKERS, Error, Guard, TransactionEnd, TransactionEndServer};
 use std::ops::{Deref, DerefMut};
 
 /// Postgres connection with link state,
@@ -51,10 +51,23 @@ impl LinkedServer {
         &mut self,
         rollback: bool,
     ) -> Result<TransactionEnd, Error> {
-        let end = TransactionEndServer::send(self, rollback, !self.transaction_markers.is_empty())
-            .await?;
-        // Session mode and pinned connections don't drop LinkedServer.
-        self.transaction_markers.clear();
+        let mut end =
+            TransactionEndServer::send(self, rollback, !self.transaction_markers.is_empty())
+                .await?;
+
+        if let Some(lsn) = end.lsn.take() {
+            let database_name = &self.server.pool.addr().name;
+
+            for marker in self.transaction_markers.drain() {
+                TRANSACTION_MARKERS
+                    .record_marker(marker, database_name.clone(), self.shard, lsn)
+                    .await?;
+            }
+        } else {
+            // Transaction has been rolled back.
+            self.transaction_markers.clear();
+        }
+
         Ok(end.into())
     }
 }
@@ -76,6 +89,7 @@ impl DerefMut for LinkedServer {
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
+    use crate::frontend::router::parser::TransactionMarker;
     use crate::{backend::Pool, net::Parameter, parameters::Parameters};
 
     pub(crate) struct TestLinkedServer {
@@ -122,6 +136,59 @@ pub(crate) mod test {
                 server: Some(server),
             }
         }
+    }
+
+    async fn begin_with_markers(markers: &[TransactionMarker]) -> Result<TestLinkedServer, Error> {
+        let mut link = TestLinkedServer::new(1).await;
+        link.execute("BEGIN; SELECT 1").await?;
+        for marker in markers {
+            assert!(
+                TRANSACTION_MARKERS
+                    .marked(marker, &link.pool.addr().name, link.shard)
+                    .is_none()
+            );
+            link.transaction_markers.insert(marker.clone());
+        }
+        Ok(link)
+    }
+
+    #[tokio::test]
+    async fn test_commit_registers_and_clears_markers() -> Result<(), Error> {
+        let markers = ["commit-user".into(), "commit-order".into()];
+        let mut link = begin_with_markers(&markers).await?;
+
+        let end = link.end_transaction(false).await?;
+        assert!(end.error.is_none(), "{:?}", end.error);
+        assert!(link.transaction_markers.is_empty());
+
+        let db = &link.pool.addr().name;
+
+        for marker in markers {
+            let lsn = TRANSACTION_MARKERS
+                .marked(&marker, db, link.shard)
+                .expect("commit should register the first marker");
+            assert!(lsn.lsn > 0);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rollback_clears_markers_without_registering_them() -> Result<(), Error> {
+        let markers = ["rollback-user".into(), "rollback-order".into()];
+        let mut link = begin_with_markers(&markers).await?;
+
+        let end = link.end_transaction(true).await?;
+        assert!(end.error.is_none(), "{:?}", end.error);
+        assert!(link.transaction_markers.is_empty());
+
+        for marker in &markers {
+            assert_eq!(
+                TRANSACTION_MARKERS.marked(marker, &link.pool.addr().name, link.shard),
+                None
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

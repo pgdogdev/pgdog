@@ -262,7 +262,7 @@ impl ReplicationOrigin {
             BackendError::ExecutionError(response) if response.code == "42501" => {
                 Error::ReplicationOriginPermissionDenied {
                     user: self.address.user.clone(),
-                    database: self.address.database_name.clone(),
+                    database: self.address.postgres_database_name.clone(),
                     source: Box::new(error),
                 }
             }

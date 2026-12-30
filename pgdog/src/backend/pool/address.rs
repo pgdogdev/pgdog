@@ -17,12 +17,14 @@ use crate::config::{Database, ServerAuth, ServerTls, User, config};
 /// Server address.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, Eq, Hash)]
 pub(crate) struct Address {
+    /// Name of the database in pgdog.toml.
+    pub(crate) name: SharedStr,
     /// Server host.
     pub(crate) host: SharedStr,
     /// Server port.
     pub(crate) port: u16,
     /// PostgreSQL database name.
-    pub(crate) database_name: String,
+    pub(crate) postgres_database_name: String,
     /// Username.
     pub(crate) user: String,
     /// Password.
@@ -63,9 +65,10 @@ impl Address {
         let server_auth = user.server_auth;
 
         Address {
+            name: database.name.as_str().into(),
             host: database.host.as_str().into(),
             port: database.port,
-            database_name: if let Some(database_name) = database.database_name.clone() {
+            postgres_database_name: if let Some(database_name) = database.database_name.clone() {
                 database_name
             } else {
                 database.name.clone()
@@ -227,11 +230,12 @@ impl Address {
     #[cfg(test)]
     pub(crate) fn new_test() -> Self {
         Self {
+            name: "pgdog".into(),
             host: "127.0.0.1".into(),
             port: 5432,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             server_auth: ServerAuth::Password,
             server_iam_region: None,
             server_iam_assume_role: None,
@@ -251,7 +255,7 @@ impl std::fmt::Display for Address {
         write!(
             f,
             "{}@{}:{}/{}",
-            self.user, self.host, self.port, self.database_name
+            self.user, self.host, self.port, self.postgres_database_name
         )
     }
 }
@@ -276,7 +280,7 @@ impl TryFrom<Url> for Address {
             port,
             passwords: vec![password.into()],
             user,
-            database_name,
+            postgres_database_name: database_name,
             server_auth: ServerAuth::Password,
             ..Default::default()
         })
@@ -314,7 +318,7 @@ mod test {
 
         assert_eq!(address.host, "127.0.0.1");
         assert_eq!(address.port, 6432);
-        assert_eq!(address.database_name, "pgdog");
+        assert_eq!(address.postgres_database_name, "pgdog");
         assert_eq!(address.user, "pgdog");
         assert_eq!(address.passwords.first().unwrap(), "hunter2");
 
@@ -324,7 +328,7 @@ mod test {
 
         let address = Address::new(&database, &user, 0);
 
-        assert_eq!(address.database_name, "not_pgdog");
+        assert_eq!(address.postgres_database_name, "not_pgdog");
         assert_eq!(address.user, "alice");
         assert_eq!(address.passwords.first().unwrap(), "hunter3");
     }
@@ -452,7 +456,7 @@ mod test {
                 .unwrap();
         assert_eq!(addr.host, "127.0.0.1");
         assert_eq!(addr.port, 6432);
-        assert_eq!(addr.database_name, "pgdb");
+        assert_eq!(addr.postgres_database_name, "pgdb");
         assert_eq!(addr.user, "user");
         assert_eq!(addr.passwords.first().unwrap(), "password");
         assert_eq!(addr.server_auth, ServerAuth::Password);

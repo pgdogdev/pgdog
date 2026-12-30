@@ -11,6 +11,7 @@ use std::{
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use pgdog_config::MAX_DURATION;
+use pgdog_util::SharedStr;
 use rand::seq::SliceRandom;
 use smallvec::SmallVec;
 use tokio::sync::watch;
@@ -28,16 +29,20 @@ use crate::{
 use super::{Error, Guard, Oids, Pool, PoolConfig, PoolRole};
 use crate::util::safe_timeout;
 
+mod args;
 pub(crate) mod ban;
 pub(crate) mod monitor;
 pub(crate) mod request;
 pub(crate) mod target_health;
+pub(crate) mod transaction_markers;
 
+pub(crate) use args::LbArgs;
 use ban::Ban;
 pub(crate) use ban::UnbanReason;
 use monitor::*;
 pub(crate) use request::LbRequest;
 pub(crate) use target_health::*;
+pub(in crate::backend) use transaction_markers::TRANSACTION_MARKERS;
 
 #[cfg(test)]
 mod test;
@@ -185,9 +190,20 @@ struct LbRequestState<'a> {
     label_matched: bool,
 }
 
+impl LbRequestState<'_> {
+    fn filter_by_reached_lsn(&mut self, request_lsn: u64) {
+        self.candidates
+            .retain(|target| target.role() == Role::Primary || target.reached_lsn(request_lsn));
+    }
+}
+
 /// Load balancer.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct LoadBalancer {
+    /// Database name in pgdog.toml.
+    pub(super) name: SharedStr,
+    /// Shard number.
+    shard: usize,
     /// Read/write targets.
     pub(super) targets: Vec<Target>,
     /// Connection checkout timeout.
@@ -209,24 +225,17 @@ pub(crate) struct LoadBalancer {
 impl LoadBalancer {
     /// Create new replicas pools.
     pub(crate) fn new(
-        primary: &Option<Pool>,
-        addrs: &[PoolConfig],
-        lb_config: LoadBalancerConfig,
-        // TODO: migrate parameters below to the lb_config
-        lb_strategy: LoadBalancingStrategy,
-        rw_split: ReadWriteSplit,
-        oids: Arc<Oids>,
+        LbArgs {
+            name,
+            shard,
+            primary,
+            addrs,
+            lb_config,
+            lb_strategy,
+            rw_split,
+            oids,
+        }: LbArgs<'_>,
     ) -> LoadBalancer {
-        let first_config = primary
-            .as_ref()
-            .map(|pool| *pool.config())
-            .or_else(|| addrs.first().map(|addr| addr.config));
-        let checkout_timeout = first_config
-            .map(|config| config.checkout_timeout)
-            .unwrap_or(Duration::from_millis(
-                config().config.general.checkout_timeout,
-            ));
-
         let mut targets: Vec<_> = addrs
             .iter()
             .map(|config| {
@@ -246,7 +255,19 @@ impl LoadBalancer {
             targets.push(primary);
         }
 
+        let first_config = primary
+            .as_ref()
+            .map(|pool| *pool.config())
+            .or_else(|| addrs.first().map(|addr| addr.config));
+        let checkout_timeout = first_config
+            .map(|config| config.checkout_timeout)
+            .unwrap_or(Duration::from_millis(
+                config().config.general.checkout_timeout, // FIXME: This is a dumb workaround for tests that don't provide any targets.
+            ));
+
         Self {
+            name: name.clone(),
+            shard,
             targets,
             checkout_timeout,
             round_robin: Arc::new(AtomicUsize::new(0)),
@@ -501,6 +522,18 @@ impl LoadBalancer {
         Ok(())
     }
 
+    fn select_by_transaction_marker(
+        &self,
+        request: &LbRequest<'_>,
+        state: &mut LbRequestState<'_>,
+    ) {
+        if let Some(ref marker) = request.transaction_marker
+            && let Some(lsn) = TRANSACTION_MARKERS.marked(marker, &self.name, self.shard)
+        {
+            state.filter_by_reached_lsn(lsn.lsn);
+        }
+    }
+
     async fn select_by_lsn(
         &self,
         request: &LbRequest<'_>,
@@ -525,9 +558,7 @@ impl LoadBalancer {
             Box::pin(self.wait_lsn(&state.candidates, request_lsn)).await?;
         }
 
-        state
-            .candidates
-            .retain(|target| target.role() == Role::Primary || target.reached_lsn(request_lsn));
+        state.filter_by_reached_lsn(request_lsn);
 
         if state.candidates.is_empty() {
             return Err(Error::NoReplicaAtLsn);
@@ -570,6 +601,7 @@ impl LoadBalancer {
 
         self.select_by_label(request, &mut state)?;
         self.select_by_lsn(request, &mut state).await?;
+        self.select_by_transaction_marker(request, &mut state);
 
         let primary_reads = primary_reads(self.rw_split, request.read_only, &state);
 

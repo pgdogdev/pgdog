@@ -496,7 +496,7 @@ mod test {
             address: Address {
                 host: "127.0.0.1".into(),
                 port: 1,
-                database_name: "pgdog".into(),
+                postgres_database_name: "pgdog".into(),
                 user: "pgdog".into(),
                 passwords: vec!["pgdog".into()],
                 ..Default::default()
@@ -540,7 +540,7 @@ mod test {
             address: Address {
                 host: "127.0.0.1".into(),
                 port: 5432,
-                database_name: "pgdog".into(),
+                postgres_database_name: "pgdog".into(),
                 user: "pgdog".into(),
                 passwords: vec!["pgdog".into()],
                 ..Default::default()

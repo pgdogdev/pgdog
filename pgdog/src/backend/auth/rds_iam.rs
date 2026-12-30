@@ -198,7 +198,7 @@ mod tests {
         Address {
             host: "db.cluster-abc123.us-east-1.rds.amazonaws.com".into(),
             port: 5432,
-            database_name: "postgres".into(),
+            postgres_database_name: "postgres".into(),
             user: "db_user".into(),
             passwords: vec![],
             database_number: 0,

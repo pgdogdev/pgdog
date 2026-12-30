@@ -76,7 +76,7 @@ pub(super) async fn connect_primary(shard: &Shard) -> Result<Server, Error> {
         Err(BackendError::ExecutionError(response)) if response.code == "42501" => {
             Err(Error::ReshardingPermissionDenied {
                 user: primary.addr().user.clone(),
-                database: primary.addr().database_name.clone(),
+                database: primary.addr().postgres_database_name.clone(),
                 source: Box::new(BackendError::ExecutionError(response)),
             })
         }

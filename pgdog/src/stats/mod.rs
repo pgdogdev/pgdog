@@ -14,6 +14,7 @@ pub(crate) mod logger;
 pub(crate) mod memory;
 pub(crate) mod query_cache;
 pub(crate) mod token_cache;
+pub(crate) mod transaction_markers;
 pub(crate) mod two_pc;
 
 pub(crate) use clients::Clients;
@@ -25,4 +26,5 @@ pub(crate) use mirror_stats::MirrorStatsMetrics;
 pub(crate) use pools::Pools;
 pub(crate) use query_cache::QueryCache;
 pub(crate) use token_cache::TokenCache;
+pub(crate) use transaction_markers::TransactionMarkers;
 pub(crate) use two_pc::TwoPc;

@@ -19,6 +19,7 @@ mod label;
 mod least_active_connections;
 mod role_detection;
 mod select;
+mod transaction_markers;
 
 fn create_test_pool_config(host: &str, port: u16) -> PoolConfig {
     create_test_pool_config_with_db_num(host, port, Default::default())
@@ -41,7 +42,7 @@ fn test_addr(host: &str, port: u16, database_number: usize) -> Address {
         port,
         user: "pgdog".into(),
         passwords: vec!["pgdog".into()],
-        database_name: "pgdog".into(),
+        postgres_database_name: "pgdog".into(),
         configured_role: Role::Replica,
         database_number,
         ..Default::default()
@@ -82,14 +83,16 @@ fn test_lb<'a>(
     #[builder(default)] config: LoadBalancerConfig,
     #[builder(default)] bans: &'a [usize],
 ) -> LoadBalancer {
-    let lb = LoadBalancer::new(
-        &primary,
-        configs,
-        config,
-        strategy,
+    let lb = LoadBalancer::new(LbArgs {
+        name: &"test".into(),
+        shard: 0,
+        primary: &primary,
+        addrs: configs,
+        lb_config: config,
+        lb_strategy: strategy,
         rw_split,
-        Default::default(),
-    );
+        oids: Default::default(),
+    });
     for &idx in bans {
         lb.targets[idx].ban.ban(Error::ManualBan, Duration::MAX);
     }
@@ -1251,7 +1254,7 @@ async fn test_monitor_does_not_ban_with_zero_ban_timeout() {
             port: 5432,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             ..Default::default()
         },
         config: Config {
@@ -1268,7 +1271,7 @@ async fn test_monitor_does_not_ban_with_zero_ban_timeout() {
             port: 5432,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             ..Default::default()
         },
         config: Config {
@@ -1828,7 +1831,7 @@ fn create_test_pool_config_weighted(host: &str, port: u16, lb_weight: u8) -> Poo
             port,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             configured_role: Role::Replica,
             ..Default::default()
         },
@@ -2248,7 +2251,7 @@ fn test_ban_check_does_not_ban_with_zero_ban_timeout() {
             port: 5432,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             ..Default::default()
         },
         config: Config {
@@ -2265,7 +2268,7 @@ fn test_ban_check_does_not_ban_with_zero_ban_timeout() {
             port: 5432,
             user: "pgdog".into(),
             passwords: vec!["pgdog".into()],
-            database_name: "pgdog".into(),
+            postgres_database_name: "pgdog".into(),
             ..Default::default()
         },
         config: Config {
