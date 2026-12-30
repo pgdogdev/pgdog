@@ -32,6 +32,7 @@ use crate::net::messages::{
 use crate::net::{MessageBuffer, ParameterStatus, ProtocolMessage, Stream};
 use crate::parameters::{ParameterStore, Parameters};
 use crate::state::State;
+use crate::stats::logins::LoginTimer;
 use crate::stats::memory::MemoryUsage;
 use crate::util::{random_string, safe_timeout, user_database_from_params};
 
@@ -139,6 +140,7 @@ impl Client {
     /// - `config`: Currently loaded `pgdog.toml` and `users.toml`.
     /// - `protocol_version`: The version of the PostgreSQL protocol used by the client. This is typically 3.0, but can be 3.2
     ///   for more modern clients.
+    /// - `login_timer`: Tracks this connection's login from accept.
     ///
     pub(crate) async fn spawn(
         stream: Stream,
@@ -146,6 +148,7 @@ impl Client {
         addr: SocketAddr,
         config: Arc<ConfigAndUsers>,
         protocol_version: ProtocolVersion,
+        login_timer: LoginTimer,
     ) -> Result<(), Error> {
         let login_timeout = Duration::from_millis(config.config.general.client_login_timeout);
 
@@ -156,6 +159,7 @@ impl Client {
         .await
         {
             Ok(Ok(Some(mut client))) => {
+                login_timer.success();
                 if client.admin {
                     // Admin clients are not waited on during shutdown.
                     spawn(async move {
@@ -168,10 +172,16 @@ impl Client {
                 Ok(())
             }
             Err(_) => {
+                // Login timeouts are logged; the drop still counts the
+                // connection as an abandoned login.
                 error!("client login timeout [{}]", addr);
                 Ok(())
             }
-            Ok(Ok(None)) => Ok(()),
+            Ok(Ok(None)) => {
+                // Login was rejected with an explicit response.
+                login_timer.disarm();
+                Ok(())
+            }
             Ok(Err(err)) => Err(err),
         }
     }
