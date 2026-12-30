@@ -44,14 +44,14 @@ impl TransactionMarkers {
         shard: usize,
         lsn: Lsn,
     ) -> Result<(), Error> {
-        self.markers.insert(
-            Key {
+        self.markers
+            .entry(Key {
                 marker,
                 database_name,
                 shard,
-            },
-            lsn,
-        );
+            })
+            .and_modify(|current| *current = (*current).max(lsn))
+            .or_insert(lsn);
 
         Ok(())
     }
@@ -115,7 +115,7 @@ impl TransactionMarkers {
     /// It would be great if someone comes up with a better algorithm. Best suggestion we got from Astra 6.3 so far has been
     /// to create a reverse mapping from LSN to markers in a BTree (which makes it sorted), but under load, this would flatten
     /// into a single entry, making it linear.
-    fn run_maintenance(&self) {
+    pub(super) fn run_maintenance(&self) {
         self.markers.retain(|key, lsn| {
             let watermark = self
                 .watermarks
@@ -123,7 +123,7 @@ impl TransactionMarkers {
                 .map(|entry| *entry.value());
 
             if let Some(watermark) = watermark {
-                *lsn < watermark
+                *lsn > watermark
             } else {
                 true
             }

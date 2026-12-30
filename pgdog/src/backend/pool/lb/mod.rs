@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::net::messages::FrontendPid;
+use crate::{config::config, net::messages::FrontendPid};
 use crate::{
     config::{
         LabelFallback, LoadBalancerConfig, LoadBalancingStrategy, LsnFallback, ReadWriteSplit, Role,
@@ -223,6 +223,7 @@ pub(crate) struct LoadBalancer {
 impl LoadBalancer {
     /// Create new replicas pools.
     pub(crate) fn new(
+        name: &SharedStr,
         shard: usize,
         primary: &Option<Pool>,
         addrs: &[PoolConfig],
@@ -257,17 +258,12 @@ impl LoadBalancer {
             .or_else(|| addrs.first().map(|addr| addr.config));
         let checkout_timeout = first_config
             .map(|config| config.checkout_timeout)
-            .expect("load balancer with 0 targets");
-        let name = targets
-            .first()
-            .expect("load balancer with 0 targets")
-            .pool
-            .addr()
-            .name
-            .clone();
+            .unwrap_or(Duration::from_millis(
+                config().config.general.checkout_timeout, // FIXME: This is a dumb workaround for tests that don't provide any targets.
+            ));
 
         Self {
-            name,
+            name: name.clone(),
             shard,
             targets,
             checkout_timeout,

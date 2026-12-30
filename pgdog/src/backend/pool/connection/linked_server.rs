@@ -89,6 +89,7 @@ impl DerefMut for LinkedServer {
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
+    use crate::frontend::router::parser::TransactionMarker;
     use crate::{backend::Pool, net::Parameter, parameters::Parameters};
 
     pub(crate) struct TestLinkedServer {
@@ -135,6 +136,59 @@ pub(crate) mod test {
                 server: Some(server),
             }
         }
+    }
+
+    async fn begin_with_markers(markers: &[TransactionMarker]) -> Result<TestLinkedServer, Error> {
+        let mut link = TestLinkedServer::new(1).await;
+        link.execute("BEGIN; SELECT 1").await?;
+        for marker in markers {
+            assert!(
+                TRANSACTION_MARKERS
+                    .marked(marker, &link.pool.addr().name, link.shard)
+                    .is_none()
+            );
+            link.transaction_markers.insert(marker.clone());
+        }
+        Ok(link)
+    }
+
+    #[tokio::test]
+    async fn test_commit_registers_and_clears_markers() -> Result<(), Error> {
+        let markers = ["commit-user".into(), "commit-order".into()];
+        let mut link = begin_with_markers(&markers).await?;
+
+        let end = link.end_transaction(false).await?;
+        assert!(end.error.is_none(), "{:?}", end.error);
+        assert!(link.transaction_markers.is_empty());
+
+        let db = &link.pool.addr().name;
+
+        for marker in markers {
+            let lsn = TRANSACTION_MARKERS
+                .marked(&marker, db, link.shard)
+                .expect("commit should register the first marker");
+            assert!(lsn.lsn > 0);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rollback_clears_markers_without_registering_them() -> Result<(), Error> {
+        let markers = ["rollback-user".into(), "rollback-order".into()];
+        let mut link = begin_with_markers(&markers).await?;
+
+        let end = link.end_transaction(true).await?;
+        assert!(end.error.is_none(), "{:?}", end.error);
+        assert!(link.transaction_markers.is_empty());
+
+        for marker in &markers {
+            assert_eq!(
+                TRANSACTION_MARKERS.marked(marker, &link.pool.addr().name, link.shard),
+                None
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ mod label;
 mod least_active_connections;
 mod role_detection;
 mod select;
+mod transaction_markers;
 
 fn create_test_pool_config(host: &str, port: u16) -> PoolConfig {
     create_test_pool_config_with_db_num(host, port, Default::default())
@@ -83,6 +84,7 @@ fn test_lb<'a>(
     #[builder(default)] bans: &'a [usize],
 ) -> LoadBalancer {
     let lb = LoadBalancer::new(
+        &"test".into(),
         0,
         &primary,
         configs,
