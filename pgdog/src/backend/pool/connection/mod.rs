@@ -91,7 +91,6 @@ impl Connection {
         let transaction_stmt = client_request
             .query()
             .expect("start_transaction received empty query");
-        let transaction_marker = client_request.route().transaction_marker.clone();
 
         match self.binding {
             Binding::NotConnected => {
@@ -112,7 +111,7 @@ impl Connection {
                         None
                     },
                     transaction_stmt: Some(transaction_stmt),
-                    transaction_marker,
+                    transaction_marker: client_request.route().transaction_marker.clone(),
                 });
             }
 
@@ -124,15 +123,17 @@ impl Connection {
             // The query engine will start the transaction on any currently connected shards.
             Binding::Direct(ref mut direct) => {
                 direct.transaction_stmt = Some(transaction_stmt);
-                if let Some(marker) = transaction_marker {
-                    direct.transaction_markers.insert(marker.clone());
-                }
+                direct
+                    .transaction_markers
+                    .check_and_save(client_request.route());
             }
 
             Binding::MultiShard(ref mut multi) => {
                 multi.transaction_stmt = Some(transaction_stmt);
-                if let Some(marker) = transaction_marker {
-                    multi.add_transaction_marker(marker.clone());
+                for server in multi.iter_mut() {
+                    server
+                        .transaction_markers
+                        .check_and_save(client_request.route());
                 }
             }
 

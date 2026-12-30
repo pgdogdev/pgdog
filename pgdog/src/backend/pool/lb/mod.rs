@@ -527,8 +527,11 @@ impl LoadBalancer {
         request: &LbRequest<'_>,
         state: &mut LbRequestState<'_>,
     ) {
-        if let Some(ref marker) = request.transaction_marker
-            && let Some(lsn) = TRANSACTION_MARKERS.marked(marker, &self.name, self.shard)
+        if let Some(lsn) = request
+            .transaction_markers
+            .iter()
+            .filter_map(|marker| TRANSACTION_MARKERS.marked(marker, &self.name, self.shard))
+            .max()
         {
             state.filter_by_reached_lsn(lsn.lsn);
         }

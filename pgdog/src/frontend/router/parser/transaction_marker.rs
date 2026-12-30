@@ -1,21 +1,23 @@
 use std::{
     collections::HashSet,
     ops::{Deref, DerefMut},
+    sync::Arc,
 };
 
 use pgdog_util::SharedStr;
 
 use super::Route;
 
-pub(crate) type TransactionMarker = SharedStr;
+/// Identifiers supplied by one transaction marker directive.
+pub(crate) type TransactionMarker = Arc<Vec<SharedStr>>;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct TransactionMarkers {
-    markers: HashSet<TransactionMarker>,
+    markers: HashSet<SharedStr>,
 }
 
 impl Deref for TransactionMarkers {
-    type Target = HashSet<TransactionMarker>;
+    type Target = HashSet<SharedStr>;
 
     fn deref(&self) -> &Self::Target {
         &self.markers
@@ -30,16 +32,16 @@ impl DerefMut for TransactionMarkers {
 
 impl TransactionMarkers {
     pub(crate) fn check_and_save(&mut self, route: &Route) {
-        if let Some(marker) = route.transaction_marker.clone() {
-            self.markers.insert(marker);
+        if let Some(markers) = &route.transaction_marker {
+            self.markers.extend(markers.iter().cloned());
         }
     }
 
-    pub(crate) fn new(marker: Option<TransactionMarker>) -> Self {
-        let mut markers = HashSet::new();
-        if let Some(marker) = marker {
-            markers.insert(marker);
+    pub(crate) fn new(markers: Option<TransactionMarker>) -> Self {
+        let mut result = Self::default();
+        if let Some(markers) = markers {
+            result.markers.extend(markers.iter().cloned());
         }
-        Self { markers }
+        result
     }
 }

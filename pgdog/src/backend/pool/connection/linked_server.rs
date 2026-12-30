@@ -89,8 +89,9 @@ impl DerefMut for LinkedServer {
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
-    use crate::frontend::router::parser::TransactionMarker;
+    use crate::frontend::router::Route;
     use crate::{backend::Pool, net::Parameter, parameters::Parameters};
+    use pgdog_util::SharedStr;
 
     pub(crate) struct TestLinkedServer {
         pub(crate) server: Option<LinkedServer>,
@@ -138,7 +139,7 @@ pub(crate) mod test {
         }
     }
 
-    async fn begin_with_markers(markers: &[TransactionMarker]) -> Result<TestLinkedServer, Error> {
+    async fn begin_with_markers(markers: &[SharedStr]) -> Result<TestLinkedServer, Error> {
         let mut link = TestLinkedServer::new(1).await;
         link.execute("BEGIN; SELECT 1").await?;
         for marker in markers {
@@ -147,8 +148,10 @@ pub(crate) mod test {
                     .marked(marker, &link.pool.addr().name, link.shard)
                     .is_none()
             );
-            link.transaction_markers.insert(marker.clone());
         }
+        let mut route = Route::default();
+        route.transaction_marker = Some(markers.to_vec().into());
+        link.transaction_markers.check_and_save(&route);
         Ok(link)
     }
 
@@ -166,7 +169,7 @@ pub(crate) mod test {
         for marker in markers {
             let lsn = TRANSACTION_MARKERS
                 .marked(&marker, db, link.shard)
-                .expect("commit should register the first marker");
+                .expect("commit should register each marker");
             assert!(lsn.lsn > 0);
         }
 
