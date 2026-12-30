@@ -1,5 +1,28 @@
 use super::super::transaction_markers::TransactionMarkers;
-use super::{Error, Lsn, SharedStr};
+use super::{
+    Error, Instant, LbRequest, Lsn, Route, SharedStr, TRANSACTION_MARKERS, replica_pool_configs,
+    set_lsn_stats, test_lb,
+};
+
+#[tokio::test]
+async fn multiple_transaction_markers_require_the_highest_known_lsn() -> Result<(), Error> {
+    let lb = test_lb().configs(&replica_pool_configs(2)).build();
+    set_lsn_stats(&lb.targets[0], true, 100);
+    set_lsn_stats(&lb.targets[1], true, 200);
+    for (marker, lsn) in [("older", 100), ("newer", 200)] {
+        TRANSACTION_MARKERS
+            .record_marker(marker.into(), lb.name.clone(), lb.shard, Lsn::from_u64(lsn))
+            .await?;
+    }
+
+    let mut route = Route::default();
+    route.transaction_marker = Some(vec!["older".into(), "newer".into(), "unknown".into()].into());
+    let request = LbRequest::new(Default::default(), &route, false, Instant::now());
+    let state = lb.select(&request).await?;
+    assert_eq!(state.candidates.len(), 1);
+    assert_eq!(state.candidates[0].pool.id(), lb.targets[1].pool.id());
+    Ok(())
+}
 
 #[tokio::test]
 async fn out_of_order_commits_keep_the_highest_lsn() -> Result<(), Error> {

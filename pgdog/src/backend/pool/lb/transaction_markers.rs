@@ -7,7 +7,7 @@ use pgdog_util::SharedStr;
 use tokio::{select, time::sleep};
 
 use super::Error;
-use crate::{frontend::router::parser::TransactionMarker, tasks};
+use crate::tasks;
 
 pub(in crate::backend) static TRANSACTION_MARKERS: Lazy<TransactionMarkers> = Lazy::new(|| {
     // Lazy is synchronized, so even if this takes a while to return (it won't),
@@ -19,7 +19,7 @@ pub(in crate::backend) static TRANSACTION_MARKERS: Lazy<TransactionMarkers> = La
 
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
 struct Key {
-    marker: TransactionMarker,
+    marker: SharedStr,
     database_name: SharedStr,
     shard: usize,
 }
@@ -44,7 +44,7 @@ impl TransactionMarkers {
     ///
     pub(in crate::backend) async fn record_marker(
         &self,
-        marker: TransactionMarker,
+        marker: SharedStr,
         database_name: SharedStr,
         shard: usize,
         lsn: Lsn,
@@ -76,7 +76,7 @@ impl TransactionMarkers {
     ///
     pub(in crate::backend) fn marked(
         &self,
-        marker: &TransactionMarker,
+        marker: &SharedStr,
         name: &SharedStr,
         shard: usize,
     ) -> Option<Lsn> {

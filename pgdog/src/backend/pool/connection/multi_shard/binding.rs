@@ -90,6 +90,7 @@ impl MultiBinding {
         transaction_marker: Option<TransactionMarker>,
     ) -> Self {
         debug_assert_eq!(servers.len(), shard_indices.len());
+        let transaction_markers = TransactionMarkers::new(transaction_marker);
 
         Self {
             state: Box::new(MultiShard::new(servers.len(), route)),
@@ -100,7 +101,7 @@ impl MultiBinding {
                     server,
                     shard,
                     linked: false,
-                    transaction_markers: TransactionMarkers::new(transaction_marker.clone()),
+                    transaction_markers: transaction_markers.clone(),
                 })
                 .collect(),
             transaction_stmt,
@@ -462,12 +463,6 @@ impl MultiBinding {
         self.servers.iter_mut().for_each(|server| {
             server.transaction_markers = markers.clone();
         });
-    }
-
-    pub(in super::super) fn add_transaction_marker(&mut self, marker: TransactionMarker) {
-        self.servers.iter_mut().for_each(|server| {
-            server.transaction_markers.insert(marker.clone());
-        })
     }
 }
 

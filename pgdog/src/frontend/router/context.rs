@@ -111,7 +111,7 @@ impl<'a> RouterContext<'a> {
                     .pgdog_txn_marker
                     .and_then(|marker| marker.as_str())
                     .filter(|marker| !marker.is_empty())
-                    .map(TransactionMarker::from)
+                    .map(|marker| TransactionMarker::new(vec![marker.into()]))
             })
     }
 }

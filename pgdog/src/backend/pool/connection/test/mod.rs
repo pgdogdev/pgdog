@@ -126,7 +126,8 @@ async fn two_pc_recovery_subset() {
 async fn test_begin_transaction_marker_upgrade() -> Result<(), Error> {
     let mut connection = test_connection();
     let mut begin = ClientRequest::from(vec![Query::new("BEGIN").into()]);
-    begin.route.get_or_insert_default().transaction_marker = Some("req-42".into());
+    begin.route.get_or_insert_default().transaction_marker =
+        Some(Arc::new(vec!["req42".into(), "req43".into()]));
     connection.start_transaction(false, &begin)?;
 
     let request = LbRequest::default();
@@ -136,7 +137,8 @@ async fn test_begin_transaction_marker_upgrade() -> Result<(), Error> {
     let Binding::Direct(direct) = &connection.binding else {
         panic!("expected direct binding");
     };
-    assert!(direct.transaction_markers.contains("req-42"));
+    assert!(direct.transaction_markers.contains("req42"));
+    assert!(direct.transaction_markers.contains("req43"));
 
     connection
         .connect(&request, &route(Shard::Direct(1), false))
@@ -146,7 +148,8 @@ async fn test_begin_transaction_marker_upgrade() -> Result<(), Error> {
     };
     assert_eq!(servers.len(), 2);
     for server in servers.iter() {
-        assert!(server.transaction_markers.contains("req-42"));
+        assert!(server.transaction_markers.contains("req42"));
+        assert!(server.transaction_markers.contains("req43"));
     }
     Ok(())
 }

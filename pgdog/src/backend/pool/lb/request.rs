@@ -1,10 +1,7 @@
 use std::ops::Deref;
 
-use crate::{
-    backend::pool::Request as PoolRequest,
-    frontend::router::{Route, parser::TransactionMarker},
-    net::FrontendPid,
-};
+use crate::{backend::pool::Request as PoolRequest, frontend::router::Route, net::FrontendPid};
+use pgdog_util::SharedStr;
 use tokio::time::Instant;
 
 /// Pool checkout request with load balancing options.
@@ -16,7 +13,7 @@ pub(crate) struct LbRequest<'a> {
     pub(super) label: Option<&'a str>,
     /// Minimum LSN a replica must reach before serving this request.
     pub(crate) lsn: Option<u64>,
-    pub(crate) transaction_marker: Option<TransactionMarker>,
+    pub(crate) transaction_markers: &'a [SharedStr],
 }
 
 impl<'a> LbRequest<'a> {
@@ -32,7 +29,10 @@ impl<'a> LbRequest<'a> {
             label: route.label.as_deref(),
             lsn: route.lsn,
             read_only,
-            transaction_marker: route.transaction_marker.clone(),
+            transaction_markers: route
+                .transaction_marker
+                .as_deref()
+                .map_or(&[], Vec::as_slice),
         }
     }
 
@@ -43,7 +43,7 @@ impl<'a> LbRequest<'a> {
             read_only: false,
             label: None,
             lsn: None,
-            transaction_marker: None,
+            transaction_markers: &[],
         }
     }
 }

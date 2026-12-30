@@ -22,7 +22,7 @@ static DIRECTIVE: Lazy<Regex> = Lazy::new(|| {
           | txn_marker:\x20*   (?:
                 "(?<txn_marker_double_quoted>[^"]*)"
               | '(?<txn_marker_single_quoted>[^']*)'
-              | (?<txn_marker_bare>\S*?)(?:\s|\*/|$)
+              | (?<txn_marker_bare>[0-9a-zA-Z]+(?:\s*,\s*[0-9a-zA-Z]+)*)(?:\s|\*/|$)
             )
           | lsn:\x20*          (?<lsn>[0-9a-fA-F]{1,8}/[0-9a-fA-F]{1,8})(?:\s|\*/|$)
         )"#,
@@ -48,10 +48,13 @@ pub(super) fn directives(comment: &str, schema: &ShardingSchema) -> Result<Routi
         });
         role = role.or_else(|| value("role"));
         txn_marker = txn_marker.or_else(|| {
+            if let Some(bare) = value("txn_marker_bare") {
+                return Some(bare.split(',').map(|marker| marker.trim().into()).collect());
+            }
             value("txn_marker_double_quoted")
                 .or_else(|| value("txn_marker_single_quoted"))
-                .or_else(|| value("txn_marker_bare"))
                 .filter(|v| !v.is_empty())
+                .map(|marker| vec![marker.into()])
         });
         lsn = lsn.or_else(|| value("lsn"));
     }
@@ -80,6 +83,6 @@ pub(super) fn directives(comment: &str, schema: &ShardingSchema) -> Result<Routi
         label,
         sharding_key: sharding_key.map(str::to_owned),
         lsn: lsn.and_then(|value| value.parse().ok()),
-        txn_marker: txn_marker.map(TransactionMarker::from),
+        txn_marker: txn_marker.map(TransactionMarker::new),
     })
 }
