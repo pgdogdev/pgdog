@@ -610,6 +610,36 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_copy_omnisharded_table_with_sharding_key() -> Result<(), Error> {
+        use crate::backend::ShardedTables;
+        use pgdog_config::OmnishardedTable;
+
+        let mut cluster = Cluster::new_test(&config());
+        cluster.set_sharded_tables(ShardedTables::new(
+            vec![ShardedTable {
+                column: "tenant_id".into(),
+                ..Default::default()
+            }],
+            vec![OmnishardedTable {
+                name: "widgets".into(),
+                sticky_routing: true,
+            }],
+            false,
+            Default::default(),
+        ));
+
+        let stmt = parse("COPY widgets (id, tenant_id) FROM STDIN");
+        let mut copy = CopyParser::new(&stmt, &cluster)?;
+        let rows = copy.shard(&[CopyData::new(b"1\t1\n2\t2\n")]).await?;
+
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.shard(), &Shard::All);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_copy_text_null_sharding_key() {
         // pg_dump text format uses `\N` to represent NULL values.
         // When the sharding key is NULL, route to all shards.

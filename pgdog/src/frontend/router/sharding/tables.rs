@@ -103,35 +103,14 @@ impl<'a> Tables<'a> {
     }
 
     pub(crate) fn key(&'a self, table: Table, columns: &'a [Column]) -> Option<Key<'a>> {
-        let tables = self.schema.tables().tables();
+        columns.iter().enumerate().find_map(|(position, column)| {
+            let table = self.schema.tables().sharding_key(Column {
+                name: column.name,
+                table: Some(table.name),
+                schema: table.schema,
+            })?;
 
-        // Check tables with name first.
-        let sharded = tables.iter().find(|t| t.name_matches(table.name));
-
-        if let Some(sharded) = sharded
-            && let Some(position) = columns.iter().position(|col| col.name == sharded.column)
-        {
-            return Some(Key {
-                table: sharded,
-                position,
-            });
-        }
-
-        // Check tables without name.
-        let key: Option<(&'a ShardedTable, Option<usize>)> = tables
-            .iter()
-            .filter(|table| table.name.is_none())
-            .map(|t| (t, columns.iter().position(|col| col.name == t.column)))
-            .find(|t| t.1.is_some());
-        if let Some(key) = key
-            && let Some(position) = key.1
-        {
-            return Some(Key {
-                table: key.0,
-                position,
-            });
-        }
-
-        None
+            Some(Key { table, position })
+        })
     }
 }
