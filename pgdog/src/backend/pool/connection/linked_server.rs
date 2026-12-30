@@ -63,6 +63,9 @@ impl LinkedServer {
                     .record_marker(marker, database_name.clone(), self.shard, lsn)
                     .await?;
             }
+        } else {
+            // Transaction has been rolled back.
+            self.transaction_markers.clear();
         }
 
         Ok(end.into())
