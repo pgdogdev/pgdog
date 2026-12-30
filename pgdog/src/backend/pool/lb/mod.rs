@@ -232,14 +232,6 @@ impl LoadBalancer {
         rw_split: ReadWriteSplit,
         oids: Arc<Oids>,
     ) -> LoadBalancer {
-        let first_config = primary
-            .as_ref()
-            .map(|pool| *pool.config())
-            .or_else(|| addrs.first().map(|addr| addr.config));
-        let checkout_timeout = first_config
-            .map(|config| config.checkout_timeout)
-            .expect("load balancer cannot have 0 targets");
-
         let mut targets: Vec<_> = addrs
             .iter()
             .map(|config| {
@@ -251,14 +243,6 @@ impl LoadBalancer {
             })
             .collect();
 
-        let name = targets
-            .first()
-            .expect("load balancer cannot have 0 targets")
-            .pool
-            .addr()
-            .name
-            .clone();
-
         let primary_target = primary
             .as_ref()
             .map(|pool| Target::new(pool.clone(), Role::Primary));
@@ -266,6 +250,21 @@ impl LoadBalancer {
         if let Some(primary) = primary_target {
             targets.push(primary);
         }
+
+        let first_config = primary
+            .as_ref()
+            .map(|pool| *pool.config())
+            .or_else(|| addrs.first().map(|addr| addr.config));
+        let checkout_timeout = first_config
+            .map(|config| config.checkout_timeout)
+            .expect("load balancer with 0 targets");
+        let name = targets
+            .first()
+            .expect("load balancer with 0 targets")
+            .pool
+            .addr()
+            .name
+            .clone();
 
         Self {
             name,

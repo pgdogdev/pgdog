@@ -1,7 +1,4 @@
-use std::{
-    sync::{Arc, Once},
-    time::Duration,
-};
+use std::{sync::Once, time::Duration};
 
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
@@ -29,11 +26,17 @@ pub(crate) struct TransactionMarkers {
 }
 
 impl TransactionMarkers {
-    /// Record a transaction marker with given LSN on the database.
+    /// Record transaction as having made a write to the primary database of the given database and shard.
     ///
-    /// database_number is a unique number identifying a [[databases]] entry
-    /// in the config, which corresponds to the LSN retrieved from a connection
-    /// from that database.
+    /// This will force any read transactions with the same marker to use a database that has this transaction.
+    /// This will be the primary database for a short period of time, until the LSN is available on the cluster replicas.
+    ///
+    /// # Arguments
+    ///
+    /// - `marker`: Transaction identifier. This can be an arbitrary string.
+    /// - `name`: Database name in `pgdog.toml`
+    /// - `shard`: Shard number in `pgdog.toml`
+    ///
     pub(in crate::backend) async fn record_marker(
         &self,
         marker: TransactionMarker,
@@ -53,6 +56,19 @@ impl TransactionMarkers {
         Ok(())
     }
 
+    /// Check if the transaction for given database and shard number has been marked
+    /// as recently written.
+    ///
+    /// This method returns the latest approximate LSN of the transaction
+    /// that made the write, with a possible positive offset: the LSN is guaranteed to be equal or older
+    /// than the LSN of the actual transaction.
+    ///
+    /// # Arguments
+    ///
+    /// - `marker`: Transaction identifier. This can be an arbitrary string.
+    /// - `name`: Database name in `pgdog.toml`
+    /// - `shard`: Shard number in `pgdog.toml`
+    ///
     pub(in crate::backend) fn marked(
         &self,
         marker: &TransactionMarker,
@@ -68,7 +84,20 @@ impl TransactionMarkers {
             .map(|entry| *entry.value())
     }
 
-    /// Remove any entries that have been replicated to all replicas.
+    /// Record the lowest commonly replicated LSN across all replicas.
+    ///
+    /// # Arguments
+    ///
+    /// - `name`: Database name in `pgdog.toml`
+    /// - `shard`: Shard number in `pgdog.toml`
+    /// - `lsn`: The lowest LSN available on all replicas of the given database and shard.
+    ///
+    /// # Note
+    ///
+    /// LSNs are database-specific, so an LSN from different Postgres clusters (in our case, shards)
+    /// has no transferrable meaning. This is why we need the shard number: we assume that all databases
+    /// belong to the same PostgreSQL cluster.
+    ///
     pub(in crate::backend) fn update_watermark(&self, name: &SharedStr, shard: usize, lsn: Lsn) {
         if self.markers.is_empty() {
             return;
@@ -77,6 +106,15 @@ impl TransactionMarkers {
         self.watermarks.insert((name.clone(), shard), lsn);
     }
 
+    /// Remove any markers that have been replicated to all databases in the same cluster.
+    ///
+    /// # Performance
+    ///
+    /// This is O(n * k) where n is the number of markers and k is the number of shards. This is pretty inefficient.
+    ///
+    /// It would be great if someone comes up with a better algorithm. Best suggestion we got from Astra 6.3 so far has been
+    /// to create a reverse mapping from LSN to markers in a BTree (which makes it sorted), but under load, this would flatten
+    /// into a single entry, making it linear.
     fn run_maintenance(&self) {
         self.markers.retain(|key, lsn| {
             let watermark = self

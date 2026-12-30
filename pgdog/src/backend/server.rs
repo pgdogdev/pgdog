@@ -248,7 +248,10 @@ impl Server {
         }
 
         stream
-            .write_all(&Startup::new(user, &addr.postgres_database_name, options.params.clone()).to_bytes())
+            .write_all(
+                &Startup::new(user, &addr.postgres_database_name, options.params.clone())
+                    .to_bytes(),
+            )
             .await?;
         stream.flush().await?;
 
