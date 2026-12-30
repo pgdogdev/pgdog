@@ -9,8 +9,13 @@ use tokio::{select, time::sleep};
 use super::Error;
 use crate::{frontend::router::parser::TransactionMarker, tasks};
 
-pub(in crate::backend) static TRANSACTION_MARKERS: Lazy<TransactionMarkers> =
-    Lazy::new(Default::default);
+pub(in crate::backend) static TRANSACTION_MARKERS: Lazy<TransactionMarkers> = Lazy::new(|| {
+    // Lazy is synchronized, so even if this takes a while to return (it won't),
+    // maintenance won't start until Lazy is set.
+    start_maintenance();
+
+    Default::default()
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
 struct Key {
@@ -135,26 +140,23 @@ impl TransactionMarkers {
     }
 }
 
-pub(crate) fn start_maintenance() {
-    static ONCE: Once = Once::new();
+fn start_maintenance() {
     const MAINTENANCE: Duration = Duration::from_millis(333);
+    let shutdown = tasks::shutdown_signal();
 
-    ONCE.call_once(|| {
-        let shutdown = tasks::shutdown_signal();
-        tasks::spawn("transaction markers maintenance", async move {
-            loop {
-                select! {
-                    biased;
+    tasks::spawn("transaction markers maintenance", async move {
+        loop {
+            select! {
+                biased;
 
-                    _ = shutdown.cancelled() => {
-                        break;
-                    }
+                _ = shutdown.cancelled() => {
+                    break;
+                }
 
-                    _ = sleep(MAINTENANCE) => {
-                        TRANSACTION_MARKERS.run_maintenance();
-                    }
+                _ = sleep(MAINTENANCE) => {
+                    TRANSACTION_MARKERS.run_maintenance();
                 }
             }
-        });
+        }
     });
 }

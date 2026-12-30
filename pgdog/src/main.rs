@@ -194,7 +194,6 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
     }
 
     prepared_statements::start_maintenance();
-    backend::pool::lb::transaction_markers::start_maintenance();
 
     if general.dry_run {
         stats::StatsLogger::new().spawn();
