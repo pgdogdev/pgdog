@@ -18,7 +18,7 @@ pub(in crate::backend) static TRANSACTION_MARKERS: Lazy<TransactionMarkers> = La
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
-struct Key {
+pub(super) struct Key {
     marker: SharedStr,
     database_name: SharedStr,
     shard: usize,
@@ -31,34 +31,41 @@ pub(crate) struct TransactionMarkers {
 }
 
 impl TransactionMarkers {
-    /// Record transaction as having made a write to the primary database of the given database and shard.
+    /// Record transactions as having made a write to the primary database of the given database and shard.
     ///
-    /// This will force any read transactions with the same marker to use a database that has this transaction.
+    /// This will force any read transactions with the same markers to use a database that has this transaction.
     /// This will be the primary database for a short period of time, until the LSN is available on the cluster replicas.
     ///
     /// # Arguments
     ///
-    /// - `marker`: Transaction identifier. This can be an arbitrary string.
-    /// - `name`: Database name in `pgdog.toml`
+    /// - `markers`: Transaction identifiers. The iterator is cloned for the local update.
+    /// - `database_name`: Database name in `pgdog.toml`
     /// - `shard`: Shard number in `pgdog.toml`
+    /// - `lsn`: LSN of the committed transaction.
     ///
-    pub(in crate::backend) async fn record_marker(
+    pub(in crate::backend) async fn record_markers<M>(
         &self,
-        marker: SharedStr,
+        markers: impl IntoIterator<Item = M, IntoIter: Clone>,
         database_name: SharedStr,
         shard: usize,
         lsn: Lsn,
-    ) -> Result<(), Error> {
-        self.markers
-            .entry(Key {
-                marker,
-                database_name,
-                shard,
-            })
-            .and_modify(|current| *current = (*current).max(lsn))
-            .or_insert(lsn);
+    ) -> Result<(), Error>
+    where
+        M: Into<SharedStr>,
+    {
+        let markers = markers.into_iter().map(Into::into);
+        for marker in markers.clone() {
+            self.markers
+                .entry(Key {
+                    marker,
+                    database_name: database_name.clone(),
+                    shard,
+                })
+                .and_modify(|current| *current = (*current).max(lsn))
+                .or_insert(lsn);
+        }
 
-        Ok(())
+        super::ee::sync_markers(markers, &database_name, lsn).await
     }
 
     /// Check if the transaction for given database and shard number has been marked
@@ -138,6 +145,29 @@ impl TransactionMarkers {
             self.watermarks.clear();
         }
     }
+}
+
+#[allow(dead_code)]
+pub(in crate::backend) fn sync_markers<M>(
+    markers: impl IntoIterator<Item = M>,
+    database_name: SharedStr,
+    shard: usize,
+    lsn: Lsn,
+) -> Result<(), Error>
+where
+    M: AsRef<str>,
+{
+    for marker in markers {
+        TRANSACTION_MARKERS.markers.insert(
+            Key {
+                marker: marker.as_ref().into(),
+                database_name: database_name.clone(),
+                shard,
+            },
+            lsn,
+        );
+    }
+    Ok(())
 }
 
 fn start_maintenance() {

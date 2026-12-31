@@ -3,7 +3,10 @@ use crate::parameters::ParameterStore;
 use crate::{frontend::ClientRequest, net::FrontendPid};
 
 use super::{super::lb::TRANSACTION_MARKERS, Error, Guard, TransactionEnd, TransactionEndServer};
-use std::ops::{Deref, DerefMut};
+use std::{
+    mem,
+    ops::{Deref, DerefMut},
+};
 
 /// Postgres connection with link state,
 /// allowing the calls to [`Self::link_client`] to be idempotent.
@@ -54,18 +57,20 @@ impl LinkedServer {
         let mut end =
             TransactionEndServer::send(self, rollback, !self.transaction_markers.is_empty())
                 .await?;
+        let transaction_markers = mem::take(&mut self.transaction_markers);
 
         if let Some(lsn) = end.lsn.take() {
-            let database_name = &self.server.pool.addr().name;
+            let database_name = self.server.pool.addr().name.clone();
+            let shard = self.shard;
 
-            for marker in self.transaction_markers.drain() {
-                TRANSACTION_MARKERS
-                    .record_marker(marker, database_name.clone(), self.shard, lsn)
-                    .await?;
-            }
-        } else {
-            // Transaction has been rolled back.
-            self.transaction_markers.clear();
+            TRANSACTION_MARKERS
+                .record_markers(
+                    transaction_markers.iter().cloned(),
+                    database_name,
+                    shard,
+                    lsn,
+                )
+                .await?;
         }
 
         Ok(end.into())
