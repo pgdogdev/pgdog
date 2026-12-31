@@ -23,12 +23,12 @@ fn test_txn_marker_directive() {
     for (query, expected) in [
         ("/* pgdog_txn_marker: req42 */ SELECT 1", Some("req42")),
         ("SELECT 1 /*pgdog_txn_marker:A42*/", Some("A42")),
-        ("/* pgdog_txn_marker: req-42 */ SELECT 1", None),
-        ("/* pgdog_txn_marker: req_42 */ SELECT 1", None),
+        ("/* pgdog_txn_marker: req-42 */ SELECT 1", Some("req-42")),
+        ("/* pgdog_txn_marker: req_42 */ SELECT 1", Some("req_42")),
         ("/* pgdog_txn_marker: ,first */ SELECT 1", None),
         ("/* pgdog_txn_marker: first, */ SELECT 1", None),
         ("/* pgdog_txn_marker: first,,second */ SELECT 1", None),
-        ("/* pgdog_txn_marker: first,req-42 */ SELECT 1", None),
+        ("/* pgdog_txn_marker: first,req.42 */ SELECT 1", None),
         ("SELECT 1 /*pgdog_txn_marker:東京/a*b:c_1+=*/", None),
         (
             "SELECT 1 /*pgdog_txn_marker:'東京/a*b:c_1+=,req-42'*/",
@@ -69,12 +69,12 @@ fn test_txn_marker_directive() {
 #[test]
 fn test_bare_txn_marker_list() {
     let schema = test_schema();
-    for markers in ["a1,B2,3", "a1, B2, 3", "a1 , B2 , 3"] {
+    for markers in ["a1,B-2,c_3", "a1, B-2, c_3", "a1 , B-2 , c_3"] {
         let query = format!("SELECT 1 /*pgdog_txn_marker:{markers}*/");
         let result = parse_edge_comment(&query, &schema).expect("valid query");
         assert_eq!(
             result.comment.txn_marker.expect("markers").as_slice(),
-            ["a1", "B2", "3"]
+            ["a1", "B-2", "c_3"]
         );
     }
 }

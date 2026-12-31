@@ -22,7 +22,7 @@ static DIRECTIVE: Lazy<Regex> = Lazy::new(|| {
           | txn_marker:\x20*   (?:
                 "(?<txn_marker_double_quoted>[^"]*)"
               | '(?<txn_marker_single_quoted>[^']*)'
-              | (?<txn_marker_bare>[0-9a-zA-Z]+(?:\s*,\s*[0-9a-zA-Z]+)*)(?:\s|\*/|$)
+              | (?<txn_marker_bare>[0-9a-zA-Z_-]+(?:\s*,\s*[0-9a-zA-Z_-]+)*)(?:\s|\*/|$)
             )
           | lsn:\x20*          (?<lsn>[0-9a-fA-F]{1,8}/[0-9a-fA-F]{1,8})(?:\s|\*/|$)
         )"#,
