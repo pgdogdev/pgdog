@@ -11,7 +11,7 @@ async fn multiple_transaction_markers_require_the_highest_known_lsn() -> Result<
     set_lsn_stats(&lb.targets[1], true, 200);
     for (marker, lsn) in [("older", 100), ("newer", 200)] {
         TRANSACTION_MARKERS
-            .record_marker(marker.into(), lb.name.clone(), lb.shard, Lsn::from_u64(lsn))
+            .record_markers([marker], lb.name.clone(), lb.shard, Lsn::from_u64(lsn))
             .await?;
     }
 
@@ -33,7 +33,7 @@ async fn out_of_order_commits_keep_the_highest_lsn() -> Result<(), Error> {
     assert_eq!(markers.marked(&marker, &db, 0), None);
     for lsn in [100, 200, 150] {
         markers
-            .record_marker(marker.clone(), db.clone(), 0, Lsn::from_u64(lsn))
+            .record_markers([marker.clone()], db.clone(), 0, Lsn::from_u64(lsn))
             .await?;
     }
     assert_eq!(markers.marked(&marker, &db, 0), Some(Lsn::from_u64(200)));
@@ -47,7 +47,7 @@ async fn maintenance_removes_only_markers_at_or_below_the_watermark() -> Result<
 
     for (marker, lsn) in [("a", 99), ("b", 100), ("c", 101)] {
         markers
-            .record_marker(marker.into(), db.clone(), 0, Lsn::from_u64(lsn))
+            .record_markers([marker], db.clone(), 0, Lsn::from_u64(lsn))
             .await?;
     }
     markers.update_watermark(&db, 0, Lsn::from_u64(100));
@@ -66,9 +66,7 @@ async fn maintenance_removes_only_markers_at_or_below_the_watermark() -> Result<
 
     // Once all markers are gone, the old watermark must no longer apply.
     let lsn = Lsn::from_u64(50);
-    markers
-        .record_marker("d".into(), db.clone(), 0, lsn)
-        .await?;
+    markers.record_markers(["d"], db.clone(), 0, lsn).await?;
     markers.run_maintenance();
     assert_eq!(markers.marked(&"d".into(), &db, 0), Some(lsn));
     Ok(())
@@ -83,7 +81,7 @@ async fn markers_and_watermarks_are_scoped_to_database_and_shard() -> Result<(),
 
     for (db, shard, lsn) in [(&orders, 0, 300), (&orders, 1, 200), (&users, 0, 100)] {
         markers
-            .record_marker(marker.clone(), db.clone(), shard, Lsn::from_u64(lsn))
+            .record_markers([marker.clone()], db.clone(), shard, Lsn::from_u64(lsn))
             .await?;
     }
     markers.update_watermark(&orders, 0, Lsn::from_u64(300));
