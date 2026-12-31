@@ -1,3 +1,10 @@
+//!
+//! PgDog, modern PostgreSQL proxy, pooler and database sharder.
+//!
+//! (c) 2027 PgDog, Inc.
+//! License: AGPL-3.0
+//!
+//!
 #![allow(clippy::len_without_is_empty)]
 #![allow(clippy::result_unit_err)]
 #![deny(clippy::print_stdout)]
@@ -7,42 +14,28 @@
 #![warn(clippy::clone_on_ref_ptr)]
 #![warn(clippy::needless_pass_by_ref_mut)]
 
-//! pgDog, modern PostgreSQL proxy, pooler and query router.
-
-#[cfg(all(test, not(feature = "bench")))]
-use std::alloc::System;
-use std::fs::read_to_string;
-use std::io::IsTerminal;
-use std::path::Path;
 use std::process::exit;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use backend::databases;
 use clap::Parser;
 use cli::Commands;
-use config::config;
+use config::{config, load};
 use frontend::client::query_engine::two_pc::Manager;
 use frontend::listener::Listener;
 use frontend::prepared_statements;
+use logging::{bootstrap_logger, install_log_throttle};
 use tokio::runtime::Builder;
 use tracing::{error, info, warn};
-use util::pgdog_version;
+use util::{pgdog_version, system::raise_nofile_limit};
 
-use arc_swap::ArcSwapOption;
-use pgdog_config::{General, LogFormat, Memory};
-use tracing::level_filters::LevelFilter;
-use tracing::subscriber::Interest;
-use tracing::{Event, Metadata, Subscriber};
-use tracing_subscriber::layer::{Context, Filter};
-use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::{EnvFilter, fmt, prelude::*};
-use tracing_throttle::{Policy, SuppressionSummary, TracingRateLimitLayer};
+use pgdog_config::{General, Memory};
 
 #[macro_use]
 extern crate derive_more;
 
 mod admin;
+pub(crate) mod allocator;
 mod api;
 mod auth;
 mod backend;
@@ -50,12 +43,13 @@ mod cli;
 mod config;
 mod frontend;
 mod healthcheck;
+mod logging;
 mod net;
 mod parameters;
 mod plugin;
 mod state;
 mod stats;
-pub(crate) mod sync;
+mod sync;
 mod tasks;
 #[cfg(test)]
 mod test_utils;
@@ -65,11 +59,20 @@ mod util;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use logging::logger;
+
+#[cfg(all(test, not(feature = "bench")))]
+pub(crate) use allocator::GLOBAL;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    enable_jemalloc_background_thread();
+    allocator::enable_jemalloc_background_thread();
 
     let args = cli::Cli::parse();
     let command = args.command.clone();
+
+    // Overrides need to be applied before we launch
+    // but after the config is applied.
     let mut overrides = config::Overrides::default();
 
     match command.as_ref() {
@@ -79,15 +82,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Some(Commands::Run {
-            pool_size,
-            min_pool_size,
-            session_mode,
+            overrides: run_overrides,
         }) => {
-            overrides = config::Overrides {
-                min_pool_size: *min_pool_size,
-                session_mode: *session_mode,
-                default_pool_size: *pool_size,
-            };
+            overrides = run_overrides.clone();
         }
 
         _ => (),
@@ -95,9 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     bootstrap_logger(&args.config);
 
-    let nofile = util::system::raise_nofile_limit();
-
-    let config = match config::load(&args.config, &args.users) {
+    let config = match load(&args.config, &args.users) {
         Ok(config) => config,
         Err(err) => {
             if matches!(command.as_ref(), Some(Commands::Configcheck)) {
@@ -114,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     info!("🐕 PgDog {}", pgdog_version());
-    info!("open file descriptor limit is {}", nofile);
+    info!("open file descriptor limit is {}", raise_nofile_limit());
 
     // Get databases from environment or from --database-url args.
     let config = if let Some(database_urls) = args.database_url {
@@ -129,10 +124,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config
     };
 
+    // Apply config overrides passed via CLI.
     config::overrides(overrides);
-
+    // Load plugins. This is sync, and executes every plugin's init method.
     plugin::load_from_config();
 
+    // Build Tokio runtime.
     let runtime = build_runtime(&config.config.general, &config.config.memory)?;
 
     info!(
@@ -161,13 +158,15 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
     // are async, so doing this after Tokio launched seems prudent.
     net::tls::load()?;
 
-    // Load databases and connect if needed.
+    // Load databases and launch connection pools.
     databases::init();
 
     let general = &config().config.general;
 
+    // Install the log throttle only once we launched all the essentials.
     install_log_throttle(general);
 
+    // OpenMetrics server.
     if let Some(openmetrics_port) = general.openmetrics_port {
         let openmetrics_host = general.openmetrics_host.clone();
         tasks::spawn("openmetrics server", async move {
@@ -179,10 +178,12 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
         });
     }
 
+    // OTEL publisher.
     if config::config().config.otel.endpoint.is_some() {
         tasks::spawn("otel publisher", stats::otel_exporter::run());
     }
 
+    // HTTP healthcheck server.
     if let Some(healthcheck_port) = general.healthcheck_port {
         tasks::spawn("http healthcheck server", async move {
             healthcheck::server(healthcheck_port)
@@ -193,8 +194,13 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
         });
     }
 
+    // Prepared statements maintenance loop.
+    //
+    // TODO: Move initialization into the static Lazy like we
+    // do for other globals.
     prepared_statements::start_maintenance();
 
+    // In dry run mode, we log a bunch info to stderr.
     if general.dry_run {
         stats::StatsLogger::new().spawn();
     }
@@ -258,12 +264,14 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
 
         Ok(())
     };
+
     let shutting_down = frontend::comms::comms().shutting_down();
 
-    // run the main task and the tasks_storage cleanup in parallel,
-    // so the pg listener can still process admin requests during
-    // shutdown, while part of shutdown is in progress
-    let (outcome, ()) = tokio::join!(
+    // Run the main task and the tasks storage cleanup in parallel,
+    // so the Postgres listener can still process admin requests during
+    // shutdown, while the rest of the pooler is shutting down.
+    let (main_task, _) = tokio::join!(
+        // Main task.
         async {
             let outcome = run.await;
             // make sure to run the shutdown if task is called to stop the signal listener
@@ -273,6 +281,7 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
             }
             outcome
         },
+        // Tasks storage cleanup.
         async {
             tokio::select! {
                 signal = signals.recv() => {
@@ -289,17 +298,16 @@ async fn pgdog(command: Option<Commands>) -> Result<(), Box<dyn std::error::Erro
         },
     );
 
-    // the following shutdown should be run in sequence
-    // to not mess up with the inner shutdown execution
+    // The following shutdown handler should be run in sequence
+    // to not mess up with the inner shutdown execution.
     Manager::get().shutdown().await;
     databases::shutdown();
     tasks::shutdown().await;
-
     plugin::shutdown();
 
     info!("🐕 PgDog is shutting down");
 
-    outcome
+    main_task
 }
 
 fn build_runtime(general: &General, memory: &Memory) -> std::io::Result<tokio::runtime::Runtime> {
@@ -330,198 +338,4 @@ fn build_runtime(general: &General, memory: &Memory) -> std::io::Result<tokio::r
         .enable_all()
         .thread_stack_size(memory.stack_size)
         .build()
-}
-
-fn bootstrap_logger(config_path: &Path) {
-    let general = read_to_string(config_path)
-        .ok()
-        .and_then(|config| toml::from_str::<config::Config>(&config).ok())
-        .map(|config| config.general)
-        .unwrap_or_default();
-
-    logger_with_config(&general);
-}
-
-#[cfg(not(test))]
-#[cfg(not(target_env = "msvc"))]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-#[cfg(all(test, not(feature = "bench")))]
-#[global_allocator]
-static GLOBAL: &stats_alloc::StatsAlloc<System> = &stats_alloc::INSTRUMENTED_SYSTEM;
-
-/// Enable jemalloc's background purge threads so freed memory is returned to
-/// the OS after allocation bursts.
-#[cfg(all(not(test), not(target_env = "msvc")))]
-fn enable_jemalloc_background_thread() {
-    let _ = tikv_jemalloc_ctl::background_thread::write(true);
-}
-
-/// No-op fallback where jemalloc is not the active allocator.
-#[cfg(any(test, target_env = "msvc"))]
-fn enable_jemalloc_background_thread() {}
-
-/// Filter that dynamically installs or removes an inner
-/// [`TracingRateLimitLayer`] at runtime.
-///
-/// The tracing global dispatcher can only be set once, and
-/// [`TracingRateLimitLayer`] must be constructed inside a tokio runtime
-/// (its summary emitter uses `tokio::spawn`). The logger is bootstrapped
-/// before the runtime exists, so we install this filter up front and let
-/// the caller swap the real throttle in once the runtime is running.
-#[derive(Default, Clone)]
-struct DynamicThrottle {
-    inner: Arc<ArcSwapOption<TracingRateLimitLayer>>,
-}
-
-impl DynamicThrottle {
-    fn set(&self, layer: TracingRateLimitLayer) {
-        self.inner.store(Some(Arc::new(layer)));
-    }
-}
-
-impl<S> Filter<S> for DynamicThrottle
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn callsite_enabled(&self, _meta: &'static Metadata<'static>) -> Interest {
-        // Always reevaluate per event: the inner filter can appear or
-        // disappear between callsite cache and call time.
-        Interest::sometimes()
-    }
-
-    fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, S>) -> bool {
-        match self.inner.load().as_ref() {
-            Some(throttle) => Filter::<S>::enabled(throttle.as_ref(), meta, cx),
-            None => true,
-        }
-    }
-
-    fn event_enabled(&self, event: &Event<'_>, cx: &Context<'_, S>) -> bool {
-        match self.inner.load().as_ref() {
-            Some(throttle) => Filter::<S>::event_enabled(throttle.as_ref(), event, cx),
-            None => true,
-        }
-    }
-}
-
-/// Target for suppression summary events — matches the tracing-throttle
-/// crate's internal target so they remain exempt from further throttling.
-const SUMMARY_TARGET: &str = "tracing_throttle::summary";
-
-fn format_suppression_summary(summary: &SuppressionSummary) {
-    let count = summary.count;
-    let Some(meta) = summary.metadata.as_ref() else {
-        tracing::warn!(target: SUMMARY_TARGET, "event [repeated {} times]", count);
-        return;
-    };
-    match meta.level.as_str() {
-        "ERROR" => {
-            tracing::error!(target: SUMMARY_TARGET, "{} [repeated {} times]", meta.message, count)
-        }
-        "WARN" => {
-            tracing::warn!(target: SUMMARY_TARGET, "{} [repeated {} times]", meta.message, count)
-        }
-        "INFO" => {
-            tracing::info!(target: SUMMARY_TARGET, "{} [repeated {} times]", meta.message, count)
-        }
-        "DEBUG" => {
-            tracing::debug!(target: SUMMARY_TARGET, "{} [repeated {} times]", meta.message, count)
-        }
-        _ => tracing::trace!(target: SUMMARY_TARGET, "{} [repeated {} times]", meta.message, count),
-    }
-}
-
-static THROTTLE: OnceLock<DynamicThrottle> = OnceLock::new();
-
-fn throttle_handle() -> &'static DynamicThrottle {
-    THROTTLE.get_or_init(DynamicThrottle::default)
-}
-
-/// Setup the logger, so `info!`, `debug!`
-/// and other macros actually output something.
-///
-/// Using try_init and ignoring errors to allow
-/// for use in tests (setting up multiple times).
-#[cfg(test)]
-fn logger() {
-    init_logger(None);
-}
-
-/// Setup the logger using PgDog configuration.
-fn logger_with_config(general: &General) {
-    init_logger(Some(general));
-}
-
-/// Install the log-throttle filter using the configured dedup window and
-/// threshold. Must be called from within a tokio runtime — the throttle's
-/// summary emitter task is spawned with `tokio::spawn`.
-///
-/// No-op when throttling is disabled (window or threshold set to 0) or
-/// when the logger was not initialized.
-fn install_log_throttle(general: &General) {
-    if general.log_dedup_window == 0 || general.log_dedup_threshold == 0 {
-        return;
-    }
-    let window = Duration::from_millis(general.log_dedup_window);
-    let Ok(policy) = Policy::time_window(general.log_dedup_threshold as usize, window) else {
-        return;
-    };
-    let layer = TracingRateLimitLayer::builder()
-        .with_policy(policy)
-        .with_summary_interval(window)
-        .with_active_emission(true)
-        .with_summary_formatter(Arc::new(format_suppression_summary))
-        .build();
-    if let Ok(layer) = layer {
-        throttle_handle().set(layer);
-    }
-}
-
-fn init_logger(general: Option<&General>) {
-    let filter = match general {
-        Some(general) => EnvFilter::builder()
-            .with_default_directive(LevelFilter::INFO.into())
-            .parse_lossy(general.log_level.as_str()),
-        None => EnvFilter::builder()
-            .with_default_directive(LevelFilter::INFO.into())
-            .from_env_lossy(),
-    };
-
-    let throttle = throttle_handle().clone();
-
-    let log_format = general
-        .map(|general| general.log_format)
-        .unwrap_or_default();
-
-    let format = fmt::layer()
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_writer(std::io::stderr)
-        .with_file(false);
-    #[cfg(not(debug_assertions))]
-    let format = format.with_target(false);
-
-    match log_format {
-        LogFormat::Text => {
-            let format = format.with_filter(throttle);
-            let _ = tracing_subscriber::registry()
-                .with(format)
-                .with(filter)
-                .try_init();
-        }
-        LogFormat::Json | LogFormat::JsonFlattened => {
-            let format = format.json().with_current_span(false);
-            let format = match log_format {
-                LogFormat::JsonFlattened => format.flatten_event(true),
-                _ => format,
-            };
-            let format = format.with_filter(throttle);
-
-            let _ = tracing_subscriber::registry()
-                .with(format)
-                .with(filter)
-                .try_init();
-        }
-    }
 }

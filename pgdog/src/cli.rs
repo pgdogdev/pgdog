@@ -13,6 +13,7 @@ use crate::backend::replication::logical::Error::ReplicationAborted;
 use crate::backend::replication::logical::run::RunMode;
 use crate::backend::replication::resharding_state::ReshardingState;
 use crate::backend::schema::sync::config::ShardConfig;
+use crate::config::Overrides;
 use crate::frontend::comms::comms;
 use crate::frontend::router::cli::RouterCli;
 use pgdog_stats::{CommandKind, Databases};
@@ -39,17 +40,8 @@ pub(crate) struct Cli {
 pub(crate) enum Commands {
     /// Start PgDog.
     Run {
-        /// Size of the connection pool.
-        #[arg(short, long)]
-        pool_size: Option<usize>,
-
-        /// Minimum number of idle connections to maintain open.
-        #[arg(short, long)]
-        min_pool_size: Option<usize>,
-
-        /// Run the pooler in session mode.
-        #[arg(short, long)]
-        session_mode: Option<bool>,
+        #[command(flatten)]
+        overrides: Overrides,
     },
 
     /// Generate a SCRAM-SHA-256 hash from a plaintext password.

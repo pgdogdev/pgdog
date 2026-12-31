@@ -12,6 +12,7 @@ publish = false
 test-utils = []
 
 [dependencies]
+clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing = "0.1"

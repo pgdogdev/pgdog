@@ -22,6 +22,7 @@ use super::error::Error;
 use super::general::General;
 use super::networking::{MultiTenant, Tcp, TlsVerifyMode};
 use super::otel::Otel;
+use super::overrides::Overrides;
 use super::pooling::PoolerMode;
 use super::replication::{MirrorConfig, Mirroring, MirroringLevel, ReplicaLag, Replication};
 use super::resharding::Resharding;
@@ -432,6 +433,29 @@ pub struct Config {
 }
 
 impl Config {
+    /// Apply command-line overrides to the configuration.
+    pub fn apply_overrides(&mut self, overrides: &Overrides) {
+        if let Some(default_pool_size) = overrides.default_pool_size {
+            self.general.default_pool_size = default_pool_size;
+        }
+
+        if let Some(min_pool_size) = overrides.min_pool_size {
+            self.general.min_pool_size = min_pool_size;
+        }
+
+        if let Some(session_mode) = overrides.session_mode {
+            self.general.pooler_mode = if session_mode {
+                PoolerMode::Session
+            } else {
+                PoolerMode::Transaction
+            };
+        }
+
+        if let Some(port) = overrides.port {
+            self.general.port = port;
+        }
+    }
+
     /// Organize all databases by name for quicker retrieval.
     pub fn databases(&self) -> HashMap<String, Vec<Vec<EnumeratedDatabase>>> {
         let mut databases = HashMap::new();
