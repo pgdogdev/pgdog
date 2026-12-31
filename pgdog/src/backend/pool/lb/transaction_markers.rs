@@ -9,7 +9,7 @@ use tokio::{select, time::sleep};
 use super::Error;
 use crate::tasks;
 
-pub(in crate::backend) static TRANSACTION_MARKERS: Lazy<TransactionMarkers> = Lazy::new(|| {
+pub(crate) static TRANSACTION_MARKERS: Lazy<TransactionMarkers> = Lazy::new(|| {
     // Lazy is synchronized, so even if this takes a while to return (it won't),
     // maintenance won't start until Lazy is set.
     start_maintenance();
