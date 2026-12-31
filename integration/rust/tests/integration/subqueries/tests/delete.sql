@@ -9,7 +9,7 @@ DELETE FROM suborders WHERE state IN (SELECT state FROM suborders WHERE user_id 
 -- what: .. WHERE <col> IN (<sq> WHERE <x> = $1), <x> is <col>
 -- route select: 0,1
 -- route delete: 0,1
--- $1 = 'VIP'
+-- $1 = VIP
 -- verify: SELECT * FROM suborders ORDER BY id
 DELETE FROM suborders WHERE id IN (SELECT id FROM subusers WHERE status = $1)
 

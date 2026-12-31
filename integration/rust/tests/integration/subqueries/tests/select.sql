@@ -37,7 +37,7 @@ SELECT * FROM subusers WHERE status IN (
 -- what: .. WHERE <col> IN (<sq> WHERE <col> = $1)
 -- route select: 0,1
 -- route select: 0,1
--- $1 = 'VIP'
+-- $1 = VIP
 SELECT * FROM suborders WHERE id IN (
     SELECT id FROM subusers WHERE status = $1
 ) ORDER BY id;
