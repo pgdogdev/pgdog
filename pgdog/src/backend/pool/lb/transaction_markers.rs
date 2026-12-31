@@ -123,15 +123,15 @@ impl TransactionMarkers {
     ) where
         M: Into<SharedStr>,
     {
-        for marker in markers {
-            // Don't bother recording a transaction marker if the LSN for that database
-            // is higher than required. This transaction is already available on all replicas.
-            if let Some(watermark) = self.watermarks.get(&(database_name.clone(), shard)) {
-                if lsn < *watermark.value() {
-                    continue;
-                }
+        // Don't bother recording a transaction marker if the LSN for that database
+        // is higher than required. This transaction is already available on all replicas.
+        if let Some(watermark) = self.watermarks.get(&(database_name.clone(), shard)) {
+            if lsn <= *watermark.value() {
+                return;
             }
+        }
 
+        for marker in markers {
             self.markers
                 .entry(Key {
                     marker: marker.into(),
@@ -170,29 +170,6 @@ impl TransactionMarkers {
             self.watermarks.clear();
         }
     }
-}
-
-#[allow(dead_code)]
-pub(in crate::backend) fn sync_markers<M>(
-    markers: impl IntoIterator<Item = M>,
-    database_name: SharedStr,
-    shard: usize,
-    lsn: Lsn,
-) -> Result<(), Error>
-where
-    M: AsRef<str>,
-{
-    for marker in markers {
-        TRANSACTION_MARKERS.markers.insert(
-            Key {
-                marker: marker.as_ref().into(),
-                database_name: database_name.clone(),
-                shard,
-            },
-            lsn,
-        );
-    }
-    Ok(())
 }
 
 fn start_maintenance() {
