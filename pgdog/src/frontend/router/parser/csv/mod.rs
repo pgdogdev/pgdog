@@ -99,14 +99,14 @@ impl CsvStream {
             match result {
                 ReadRecordResult::OutputFull => {
                     self.record.resize(self.buffer.len() * 2 + 1, 0u8);
-                    self.reader = Self::reader(self.delimiter, self.format);
+                    self.reader.reset();
                 }
 
                 // Data incomplete.
                 ReadRecordResult::InputEmpty | ReadRecordResult::End => {
                     self.buffer = Vec::from(&self.buffer[self.read..]);
                     self.read = 0;
-                    self.reader = Self::reader(self.delimiter, self.format);
+                    self.reader.reset();
                     return Ok(None);
                 }
 
@@ -368,5 +368,34 @@ mod test {
             text_result, "\"United States\"",
             "TEXT format preserves quotes"
         );
+    }
+
+    #[test]
+    fn test_records_split_at_any_byte() {
+        // The second record doesn't fit in the record buffer.
+        let long = "x".repeat(RECORD_BUFFER + 1);
+        let csv = format!("1,\"a \"\"b\"\", c\"\r\n2,{long}\n3,\"d\ne\"\n");
+        let text = format!("1\t\"a\n2\t{long}\n3\tb\"\n");
+
+        for (delimiter, format, data) in
+            [(',', CopyFormat::Csv, csv), ('\t', CopyFormat::Text, text)]
+        {
+            let read = |chunks: &[&str]| {
+                let mut stream = CsvStream::new(delimiter, false, format, "\\N");
+                let mut records = vec![];
+                for chunk in chunks {
+                    stream.write(chunk.as_bytes());
+                    records.extend(stream.records().map(|record| record.unwrap().to_string()));
+                }
+                records
+            };
+
+            let whole = read(&[data.as_str()]);
+            assert_eq!(whole.len(), 3);
+            for at in 1..data.len() {
+                let (first, second) = data.split_at(at);
+                assert_eq!(read(&[first, second]), whole, "split at byte {at}");
+            }
+        }
     }
 }
