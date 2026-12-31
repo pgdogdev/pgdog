@@ -125,10 +125,10 @@ impl TransactionMarkers {
     {
         // Don't bother recording a transaction marker if the LSN for that database
         // is higher than required. This transaction is already available on all replicas.
-        if let Some(watermark) = self.watermarks.get(&(database_name.clone(), shard)) {
-            if lsn <= *watermark.value() {
-                return;
-            }
+        if let Some(watermark) = self.watermarks.get(&(database_name.clone(), shard))
+            && lsn <= *watermark.value()
+        {
+            return;
         }
 
         for marker in markers {
