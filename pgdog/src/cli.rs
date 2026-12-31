@@ -13,6 +13,7 @@ use crate::backend::replication::logical::Error::ReplicationAborted;
 use crate::backend::replication::logical::run::RunMode;
 use crate::backend::replication::resharding_state::ReshardingState;
 use crate::backend::schema::sync::config::ShardConfig;
+use crate::config::Overrides;
 use crate::frontend::comms::comms;
 use crate::frontend::router::cli::RouterCli;
 use pgdog_stats::{CommandKind, Databases};
@@ -39,17 +40,8 @@ pub(crate) struct Cli {
 pub(crate) enum Commands {
     /// Start PgDog.
     Run {
-        /// Size of the connection pool.
-        #[arg(short, long)]
-        pool_size: Option<usize>,
-
-        /// Minimum number of idle connections to maintain open.
-        #[arg(short, long)]
-        min_pool_size: Option<usize>,
-
-        /// Run the pooler in session mode.
-        #[arg(short, long)]
-        session_mode: Option<bool>,
+        #[command(flatten)]
+        overrides: Overrides,
     },
 
     /// Generate a SCRAM-SHA-256 hash from a plaintext password.
@@ -402,6 +394,28 @@ pub(crate) async fn route(commands: Commands) -> Result<(), Box<dyn std::error::
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn test_run_overrides() -> Result<(), clap::Error> {
+        use crate::cli::*;
+
+        for [pool, min, session] in [
+            ["-p", "-m", "-s"],
+            ["--pool-size", "--min-pool-size", "--session-mode"],
+        ] {
+            let cli = Cli::try_parse_from([
+                "pgdog", "run", pool, "10", min, "2", session, "true", "--port", "6433",
+            ])?;
+            let Some(Commands::Run { overrides }) = cli.command else {
+                panic!("expected run command");
+            };
+            assert_eq!(overrides.default_pool_size, Some(10));
+            assert_eq!(overrides.min_pool_size, Some(2));
+            assert_eq!(overrides.session_mode, Some(true));
+            assert_eq!(overrides.port, Some(6433));
+        }
+        Ok(())
+    }
+
     mod data_sync {
         use crate::cli::*;
 

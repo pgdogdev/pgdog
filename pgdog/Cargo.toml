@@ -26,7 +26,7 @@ parking_lot.workspace = true
 thiserror = "2"
 derive_more = { workspace = true, features = ["debug", "error", "from_str"] }
 bytes.workspace = true
-clap = { version = "4", features = ["derive"] }
+clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait = "0.1"

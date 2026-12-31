@@ -220,28 +220,7 @@ pub(crate) fn from_env() -> Result<ConfigAndUsers, Error> {
 /// Override some settings.
 pub(crate) fn overrides(overrides: Overrides) {
     let mut config = (*config()).clone();
-    let Overrides {
-        default_pool_size,
-        min_pool_size,
-        session_mode,
-    } = overrides;
-
-    if let Some(default_pool_size) = default_pool_size {
-        config.config.general.default_pool_size = default_pool_size;
-    }
-
-    if let Some(min_pool_size) = min_pool_size {
-        config.config.general.min_pool_size = min_pool_size;
-    }
-
-    if let Some(session_mode) = session_mode {
-        config.config.general.pooler_mode = if session_mode {
-            PoolerMode::Session
-        } else {
-            PoolerMode::Transaction
-        };
-    }
-
+    config.config.apply_overrides(&overrides);
     CONFIG.store(Arc::new(config));
 }
 
