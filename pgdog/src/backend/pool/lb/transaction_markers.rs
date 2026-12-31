@@ -53,19 +53,10 @@ impl TransactionMarkers {
     where
         M: Into<SharedStr>,
     {
-        let markers = markers.into_iter().map(Into::into);
-        for marker in markers.clone() {
-            self.markers
-                .entry(Key {
-                    marker,
-                    database_name: database_name.clone(),
-                    shard,
-                })
-                .and_modify(|current| *current = (*current).max(lsn))
-                .or_insert(lsn);
-        }
+        let markers = markers.into_iter();
+        self.sync_markers(markers.clone(), &database_name, shard, lsn);
 
-        super::ee::sync_markers(markers, &database_name, lsn).await
+        super::ee::sync_markers(markers.map(Into::into), &database_name, lsn).await
     }
 
     /// Check if the transaction for given database and shard number has been marked
@@ -116,6 +107,40 @@ impl TransactionMarkers {
         }
 
         self.watermarks.insert((name.clone(), shard), lsn);
+    }
+
+    /// Record transaction markers into the table.
+    ///
+    /// This doesn't sync them across all PgDog processes, so this should be used by callers that
+    /// know what they are doing only.
+    ///
+    pub(crate) fn sync_markers<M>(
+        &self,
+        markers: impl IntoIterator<Item = M>,
+        database_name: &SharedStr,
+        shard: usize,
+        lsn: Lsn,
+    ) where
+        M: Into<SharedStr>,
+    {
+        for marker in markers {
+            // Don't bother recording a transaction marker if the LSN for that database
+            // is higher than required. This transaction is already available on all replicas.
+            if let Some(watermark) = self.watermarks.get(&(database_name.clone(), shard)) {
+                if lsn < *watermark.value() {
+                    continue;
+                }
+            }
+
+            self.markers
+                .entry(Key {
+                    marker: marker.into(),
+                    database_name: database_name.clone(),
+                    shard,
+                })
+                .and_modify(|current| *current = (*current).max(lsn))
+                .or_insert(lsn);
+        }
     }
 
     /// Remove any markers that have been replicated to all databases in the same cluster.
