@@ -394,6 +394,28 @@ pub(crate) async fn route(commands: Commands) -> Result<(), Box<dyn std::error::
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn test_run_overrides() -> Result<(), clap::Error> {
+        use crate::cli::*;
+
+        for [pool, min, session] in [
+            ["-p", "-m", "-s"],
+            ["--pool-size", "--min-pool-size", "--session-mode"],
+        ] {
+            let cli = Cli::try_parse_from([
+                "pgdog", "run", pool, "10", min, "2", session, "true", "--port", "6433",
+            ])?;
+            let Some(Commands::Run { overrides }) = cli.command else {
+                panic!("expected run command");
+            };
+            assert_eq!(overrides.default_pool_size, Some(10));
+            assert_eq!(overrides.min_pool_size, Some(2));
+            assert_eq!(overrides.session_mode, Some(true));
+            assert_eq!(overrides.port, Some(6433));
+        }
+        Ok(())
+    }
+
     mod data_sync {
         use crate::cli::*;
 

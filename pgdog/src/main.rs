@@ -91,6 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     bootstrap_logger(&args.config);
+    let nofile = raise_nofile_limit();
 
     let config = match load(&args.config, &args.users) {
         Ok(config) => config,
@@ -109,7 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     info!("🐕 PgDog {}", pgdog_version());
-    info!("open file descriptor limit is {}", raise_nofile_limit());
+    info!("open file descriptor limit is {}", nofile);
 
     // Get databases from environment or from --database-url args.
     let config = if let Some(database_urls) = args.database_url {
