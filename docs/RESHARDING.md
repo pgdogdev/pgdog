@@ -40,8 +40,8 @@ Do not start another replication task while this task runs.
 The task still synchronizes tables before forward replication.
 The operator can then run `schema-sync --phase post` while replication runs.
 This manual post-data run ignores statement errors by default, as does admin `SCHEMA_SYNC post`.
-Do not run it again after a post-data restore while destination writes are active.
-A second run drops and rebuilds the existing indexes.
+A second run keeps every valid index and builds again only the INVALID ones.
+If a build of the same index from an earlier run still runs on the destination, the second run cancels it, then builds the index again.
 
 ---
 
@@ -316,10 +316,8 @@ The effect of a validation failure depends on `[resharding] post_data_validation
 The pre-data and cutover stages use `ignore_errors = true`.
 `ReshardTask` runs post-data schema sync after a copy with `ignore_errors = false`.
 A required index failure therefore stops the migration before table synchronization.
-Two kinds of post-data statement do not stop it. They record a failure in the shard status:
+One kind of post-data statement does not stop it. It records a failure in the shard status:
 
-- `DROP INDEX IF EXISTS` before each index. It fails when a foreign key depends on an existing index.
-  The next `CREATE INDEX IF NOT EXISTS` then keeps the existing index.
 - A foreign key on a partitioned table, when the destination runs PostgreSQL 17 or older.
   These versions do not accept `NOT VALID` for it, so the key is validated at once.
   Table copies use different snapshots, so the check can fail before synchronization repairs the rows.
@@ -357,8 +355,8 @@ can roll back. Each resharding needs its own slot name: two runs with the same e
 one source share the slots.
 
 Each run also writes a row to `pgdog.resharding` on destination shard 0 when it starts, with stage
-`initializing`. While the stage is `initializing`, a stop or an error drops the slots that the run
-created and deletes the row, also with `cleanup_on_cancel false`.
+`initializing`. A stop or an error follows `cleanup_on_cancel` at every stage, also in `initializing`.
+A resumed run always keeps its slots, origins and row; only the run end and abort drop them.
 The cutover deletes the row and releases the lock, so the reverse phase is not resumable: a stop or
 an error during reverse replication drops the reverse slots and origins. If the process crashes
 before the cutover, the slot survives and keeps accumulating WAL on the source, and the row stays. A new run with the

@@ -41,6 +41,7 @@ use pgdog_stats::{
 
 mod copy_data;
 mod replication;
+mod schema_sync;
 mod validation;
 
 async fn setup_replication_test(
