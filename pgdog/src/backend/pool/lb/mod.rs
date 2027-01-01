@@ -31,7 +31,7 @@ use crate::util::safe_timeout;
 
 mod args;
 pub(crate) mod ban;
-mod ee;
+pub(crate) mod ee;
 pub(crate) mod monitor;
 pub(crate) mod request;
 pub(crate) mod target_health;
