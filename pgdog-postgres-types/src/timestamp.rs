@@ -1,8 +1,8 @@
-use std::fmt::Display;
+use std::{fmt::Display, str::from_utf8};
 
 use super::*;
 
-use super::interval::{FractionalMicros, bigint, parse_fractional_micros};
+use super::interval::{FractionalMicros, parse_fractional_micros};
 use bytes::{Buf, Bytes};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use schemars::JsonSchema;
@@ -85,17 +85,70 @@ impl Display for Timestamp {
     }
 }
 
-macro_rules! assign {
-    ($result:expr, $value:tt, $parts:expr) => {
-        if let Some(val) = $parts.next() {
-            $result.$value = bigint(&val)?
-                .try_into()
-                .map_err(|_| Error::InvalidTimestamp)?;
-        }
-    };
+/// Take the digits at the start of `text`.
+fn digits<'a>(text: &mut &'a [u8]) -> &'a [u8] {
+    let count = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let (digits, rest) = text.split_at(count);
+    *text = rest;
+    digits
+}
+
+/// Take the number at the start of `text`.
+fn number<T: TryFrom<i64>>(text: &mut &[u8]) -> Option<T> {
+    let digits = digits(text);
+    // No part of a timestamp is longer, and this many digits can't overflow.
+    if digits.is_empty() || digits.len() > 9 {
+        return None;
+    }
+    let number = digits
+        .iter()
+        .fold(0, |number, digit| number * 10 + i64::from(digit - b'0'));
+    number.try_into().ok()
+}
+
+/// Take `separator` from the start of `text`, if it's there.
+fn separator(text: &mut &[u8], separator: u8) -> Option<()> {
+    *text = text.strip_prefix(&[separator])?;
+    Some(())
 }
 
 impl Timestamp {
+    /// Parse `YYYY-MM-DD[ HH:MM[:SS[.FFFFFF]][+HH]]` in one pass over the text.
+    /// Sorting rows by a timestamp does this for every row.
+    fn parse(mut text: &[u8]) -> Option<Self> {
+        let text = &mut text;
+        let mut result = Self {
+            year: number(text)?,
+            ..Default::default()
+        };
+        separator(text, b'-')?;
+        result.month = number(text)?;
+        separator(text, b'-')?;
+        result.day = number(text)?;
+
+        if separator(text, b' ').is_some() {
+            result.hour = number(text)?;
+            separator(text, b':')?;
+            result.minute = number(text)?;
+            if separator(text, b':').is_some() {
+                result.second = number(text)?;
+                if separator(text, b'.').is_some() {
+                    let fraction = from_utf8(digits(text)).ok()?;
+                    result.micros = parse_fractional_micros(fraction).ok()?;
+                }
+            }
+            // Offsets are whole hours; "+05:30" fails to parse here.
+            if separator(text, b'+').is_some() {
+                result.offset = Some(number(text)?);
+            } else if separator(text, b'-').is_some() {
+                result.offset = Some(-number::<i8>(text)?);
+            }
+        }
+
+        // " BC" can follow.
+        (text.is_empty() || text.starts_with(b" ")).then_some(result)
+    }
+
     /// Convert Postgres timestamp to timestamp without timezone.
     pub fn to_naive_datetime(&self) -> NaiveDateTime {
         NaiveDateTime::new(
@@ -195,56 +248,14 @@ impl FromDataType for Timestamp {
     fn decode(bytes: &[u8], encoding: Format) -> Result<Self, Error> {
         match encoding {
             Format::Text => {
-                let s = String::decode(bytes, Format::Text)?;
-                match s.as_str() {
-                    "infinity" => return Ok(Self::infinity()),
-                    "-infinity" => return Ok(Self::neg_infinity()),
+                match bytes {
+                    b"infinity" => return Ok(Self::infinity()),
+                    b"-infinity" => return Ok(Self::neg_infinity()),
                     _ => (),
                 }
-                let mut result = Timestamp {
-                    special: None,
-                    ..Default::default()
+                let Some(result) = Self::parse(bytes) else {
+                    return Err(Error::InvalidTimestamp);
                 };
-                let mut date_time = s.split(" ");
-                let date = date_time.next();
-                let time = date_time.next();
-
-                if let Some(date) = date {
-                    let mut parts = date.split("-");
-                    assign!(result, year, parts);
-                    assign!(result, month, parts);
-                    assign!(result, day, parts);
-                }
-
-                if let Some(time) = time {
-                    // Split the offset off first: it can follow the seconds
-                    // directly ("10:00:00+00") and can contain ':' ("+05:30").
-                    let (clock, offset) = match time.find(['+', '-']) {
-                        Some(at) => time.split_at(at),
-                        None => (time, ""),
-                    };
-
-                    let mut parts = clock.split(":");
-                    assign!(result, hour, parts);
-                    assign!(result, minute, parts);
-
-                    if let Some(seconds) = parts.next() {
-                        let mut parts = seconds.split(".");
-                        assign!(result, second, parts);
-                        if let Some(fraction) = parts.next() {
-                            result.micros = parse_fractional_micros(fraction)
-                                .map_err(|_| Error::InvalidTimestamp)?;
-                        }
-                    }
-
-                    // Offsets are whole hours; "+05:30" fails to parse here.
-                    if !offset.is_empty() {
-                        let offset: i8 = bigint(offset)?
-                            .try_into()
-                            .map_err(|_| Error::InvalidTimestamp)?;
-                        result.offset = Some(offset);
-                    }
-                }
 
                 // Validate ranges
                 if result.month < 1
@@ -347,6 +358,72 @@ mod test {
                 .expect("valid PostgreSQL timestamp");
             let encoded = timestamp.encode(Format::Text).expect("text encoding");
             assert_eq!(encoded, expected.as_bytes(), "{input}");
+        }
+    }
+
+    #[test]
+    fn test_timestamp_text_forms() {
+        let date = Timestamp {
+            year: 2026,
+            month: 1,
+            day: 19,
+            ..Default::default()
+        };
+        let time = Timestamp {
+            hour: 23,
+            minute: 59,
+            ..date
+        };
+        for (input, expected) in [
+            ("2026-01-19", date),
+            ("2026-01-19 23:59", time),
+            ("2026-01-19 23:59:07", Timestamp { second: 7, ..time }),
+            (
+                "2026-01-19 23:59:07.25-08",
+                Timestamp {
+                    second: 7,
+                    micros: 250_000,
+                    offset: Some(-8),
+                    ..time
+                },
+            ),
+            (
+                "12026-01-19 23:59:07+14",
+                Timestamp {
+                    year: 12026,
+                    second: 7,
+                    offset: Some(14),
+                    ..time
+                },
+            ),
+        ] {
+            let timestamp = Timestamp::decode(input.as_bytes(), Format::Text).expect(input);
+            assert_eq!(timestamp, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_timestamp_rejects_malformed_text() {
+        for input in [
+            "",
+            "2026",
+            "2026-01",
+            "2026-01-19 ",
+            "2026-01-19T23:59:07",
+            "2026-01-19 23",
+            "2026-01-19 23:",
+            "2026-01-19 23:59:07.",
+            "2026-01-19 23:59:07+",
+            "2026-01-19 23:59:07+00x",
+            "2026-01-19- 23:59:07",
+            "2026-01-300 23:59:07",
+            "99999999999999999999-01-19",
+            "\u{0661}-01-19",
+        ] {
+            assert!(
+                Timestamp::decode(input.as_bytes(), Format::Text).is_err(),
+                "{input}"
+            );
         }
     }
 
