@@ -26,6 +26,11 @@ pub(crate) enum Error {
     #[error("cross-shard DISTINCT ON is unsupported: {0}")]
     UnsupportedDistinctOn(&'static str),
 
+    #[error(
+        "cross-shard window functions are unsupported unless PARTITION BY includes the sharding key"
+    )]
+    UnsupportedWindowFunction,
+
     #[error("net: {0}")]
     Net(#[from] crate::net::Error),
 

@@ -4,7 +4,10 @@
 //! shard's `DISTINCT` aggregate over the key covers values no other shard
 //! has, and a group that includes the key is complete on its shard.
 
+use std::ops::ControlFlow;
+
 use itertools::Itertools;
+use pg_raw_parse::walk::{self, Recurse};
 use pg_raw_parse::{Node, nodes};
 use pgdog_stats::Relation;
 
@@ -116,6 +119,77 @@ fn names_key_column(node: Option<Node<'_>>, tables: &ShardedTables) -> bool {
     })
 }
 
+/// Whether every window function of the SELECT sees all rows of its
+/// partitions: each window's `PARTITION BY` includes the sharding key and the
+/// key can't be `NULL`.
+///
+/// Otherwise each shard computes the window over its own rows only, e.g.
+/// `row_number() OVER ()` starts at 1 on every shard.
+///
+/// Postgres only allows window functions in the SELECT list and `ORDER BY`,
+/// so the rest of the statement isn't looked at. Subqueries are planned on
+/// their own.
+pub(crate) fn windows_stay_on_one_shard(
+    select: &nodes::SelectStmt,
+    schema: &Schema,
+    tables: &ShardedTables,
+) -> bool {
+    // Resolved on the first window; most queries have none.
+    let mut key = None;
+    let mut spans_shards = |window: &nodes::WindowDef| {
+        !key.get_or_insert_with(|| ShardingKey::new(select, tables))
+            .as_ref()
+            .is_some_and(|key| key.partitions_window(select, window, schema))
+    };
+
+    let targets = select.target_list().iter().map(|target| target.val());
+    let sort_keys = select.sort_clause().iter().map(|sort_by| sort_by.node());
+    !targets
+        .chain(sort_keys)
+        .any(|node| has_window_spanning_shards(node, &mut spans_shards))
+}
+
+/// Whether `node`, a SELECT list entry or `ORDER BY` key, calls a window
+/// function for which `spans_shards` is true.
+///
+/// Columns, constants and calls over them, the most common entries, are
+/// checked without walking the expression tree, which goes through Postgres'
+/// C walker for every node.
+fn has_window_spanning_shards(
+    node: Node<'_>,
+    spans_shards: &mut impl FnMut(&nodes::WindowDef) -> bool,
+) -> bool {
+    match node {
+        node if is_leaf(node) => false,
+        Node::TypeCast(cast) => has_window_spanning_shards(cast.arg(), spans_shards),
+        // Postgres doesn't allow window functions in an aggregate's FILTER or
+        // ORDER BY, so only the arguments can hold one.
+        Node::FuncCall(call) if call.args().iter().all(is_leaf) => {
+            call.over().is_some_and(&mut *spans_shards)
+        }
+        node => {
+            let mut check = |node: Node<'_>| match node {
+                Node::SelectStmt(_) => Recurse::no(),
+                Node::FuncCall(call) if call.over().is_some_and(&mut *spans_shards) => {
+                    ControlFlow::Break(())
+                }
+                _ => Recurse::yes(),
+            };
+            // The walk only visits the children of `node`.
+            matches!(check(node), ControlFlow::Break(()))
+                || walk::walk_manual(node, check).is_some()
+        }
+    }
+}
+
+/// Columns, constants, parameters and `*`: nodes without an expression in them.
+fn is_leaf(node: Node<'_>) -> bool {
+    matches!(
+        node,
+        Node::ColumnRef(_) | Node::A_Const(_) | Node::ParamRef(_) | Node::A_Star(_)
+    )
+}
+
 /// Answers whether an expression is the sharding key of the queried table.
 struct ShardingKey<'a> {
     table: Table<'a>,
@@ -177,6 +251,43 @@ impl<'a> ShardingKey<'a> {
             .group_clause()
             .iter()
             .find_map(|item| self.key_column(group_by_expr(select, item)?))
+    }
+
+    /// Whether `window` partitions by the sharding key, which can't be `NULL`.
+    /// A named window, e.g. `OVER w` or `OVER (w ORDER BY id)`, partitions
+    /// like its definition in the `WINDOW` clause.
+    fn partitions_window(
+        &self,
+        select: &nodes::SelectStmt,
+        window: &nodes::WindowDef,
+        schema: &Schema,
+    ) -> bool {
+        let definitions = select.window_clause();
+        let mut window = window;
+        let mut reference = window.refname().or(window.name());
+        // Each step follows one reference; a cycle is cut off.
+        for _ in 0..=definitions.iter().count() {
+            if !window.partition_clause().is_empty() {
+                return window
+                    .partition_clause()
+                    .iter()
+                    .filter_map(|item| self.key_column(item))
+                    .any(|column| self.is_not_null(column, schema));
+            }
+            let Some(definition) = reference.and_then(|name| {
+                definitions.iter().find_map(|node| match node {
+                    Node::WindowDef(definition) if definition.name() == Some(name) => {
+                        Some(definition)
+                    }
+                    _ => None,
+                })
+            }) else {
+                return false;
+            };
+            window = definition;
+            reference = definition.refname();
+        }
+        false
     }
 
     /// Whether the table declares `column` as `NOT NULL`. A table missing
@@ -419,6 +530,150 @@ mod tests {
         ] {
             assert_eq!(
                 groups_stay_on_one_shard(&select(sql), schema, &tables),
+                expected,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_stay_on_one_shard_when_partitioned_by_not_null_key() {
+        let tables = orders_by_user();
+        let not_null = orders_schema(&[("public", false)]);
+        let nullable = orders_schema(&[("public", true)]);
+
+        for (sql, schema, expected) in [
+            ("SELECT user_id FROM orders", &not_null, true),
+            (
+                "SELECT user_id, row_number() OVER (PARTITION BY user_id ORDER BY product_id) \
+                 FROM orders",
+                &not_null,
+                true,
+            ),
+            (
+                "SELECT sum(product_id) OVER (PARTITION BY product_id, o.user_id) FROM orders o",
+                &not_null,
+                true,
+            ),
+            (
+                "SELECT rank() OVER w FROM orders WINDOW w AS (PARTITION BY user_id)",
+                &not_null,
+                true,
+            ),
+            (
+                "SELECT rank() OVER (w ORDER BY product_id) FROM orders \
+                 WINDOW w AS (PARTITION BY user_id)",
+                &not_null,
+                true,
+            ),
+            (
+                "SELECT rank() OVER w2 FROM orders \
+                 WINDOW w1 AS (PARTITION BY user_id), w2 AS (w1 ORDER BY product_id)",
+                &not_null,
+                true,
+            ),
+            (
+                "SELECT CASE WHEN rank() OVER (PARTITION BY user_id) > 1 THEN 1 END FROM orders",
+                &not_null,
+                true,
+            ),
+            (
+                "SELECT count(*)::int, min(product_id), sum($1) FROM orders",
+                &not_null,
+                true,
+            ),
+            // Subqueries are planned on their own.
+            (
+                "SELECT user_id FROM orders WHERE product_id IN \
+                 (SELECT row_number() OVER () FROM orders)",
+                &not_null,
+                true,
+            ),
+            (
+                "SELECT (SELECT row_number() OVER () FROM orders LIMIT 1) FROM orders",
+                &not_null,
+                true,
+            ),
+            // Partitions span shards.
+            ("SELECT row_number() OVER () FROM orders", &not_null, false),
+            // Inside expressions and casts.
+            (
+                "SELECT (row_number() OVER ())::text FROM orders",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT row_number() OVER () + 1 FROM orders",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT coalesce(lag(product_id) OVER (ORDER BY user_id), 0) FROM orders",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT user_id FROM orders ORDER BY -rank() OVER (ORDER BY product_id)",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT user_id FROM orders ORDER BY row_number() OVER (ORDER BY user_id)",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT count(*), sum(count(*)) OVER () FROM orders",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT row_number() OVER (PARTITION BY product_id) FROM orders",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT row_number() OVER (PARTITION BY user_id % 2) FROM orders",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT row_number() OVER (PARTITION BY user_id), rank() OVER () FROM orders",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT rank() OVER w FROM orders WINDOW w AS (ORDER BY user_id)",
+                &not_null,
+                false,
+            ),
+            ("SELECT rank() OVER w FROM orders", &not_null, false),
+            // Doesn't loop on a window defined by itself.
+            (
+                "SELECT rank() OVER w FROM orders WINDOW w AS (w)",
+                &not_null,
+                false,
+            ),
+            (
+                "SELECT row_number() OVER (PARTITION BY orders.user_id) FROM orders \
+                 JOIN users ON users.id = orders.user_id",
+                &not_null,
+                false,
+            ),
+            // Rows with a NULL key are on every shard, and so is their partition.
+            (
+                "SELECT row_number() OVER (PARTITION BY user_id) FROM orders",
+                &nullable,
+                false,
+            ),
+            (
+                "SELECT row_number() OVER (PARTITION BY user_id) FROM orders",
+                &Schema::default(),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                windows_stay_on_one_shard(&select(sql), schema, &tables),
                 expected,
                 "{sql}"
             );

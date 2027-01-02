@@ -7,6 +7,7 @@
 use super::Error;
 use super::aggregate::{
     AggregatesRewrite, HelperKind, disjoint_distinct, groups_stay_on_one_shard,
+    windows_stay_on_one_shard,
 };
 use super::distinct_on::{self, DistinctOnRewrite};
 use super::group_by::{self, GroupByRewrite};
@@ -339,6 +340,10 @@ fn build(
     let Some(Node::SelectStmt(select)) = ast.stmts().next() else {
         return Ok(None);
     };
+    // Each shard runs window functions over its own rows only.
+    if !windows_stay_on_one_shard(select, schema, tables) {
+        return Err(Error::UnsupportedWindowFunction);
+    }
     // Shards return complete groups: aggregates and HAVING are final as each
     // shard computed them, and PgDog only sorts and pages the rows.
     let groups_on_one_shard = groups_stay_on_one_shard(select, schema, tables);
@@ -1189,6 +1194,20 @@ mod tests {
             let error =
                 build(&ast, &Schema::default(), &ShardedTables::default(), false).unwrap_err();
             assert!(matches!(error, Error::UnsupportedLimit(_)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn window_function_across_shards_is_rejected() {
+        for sql in [
+            "SELECT id, row_number() OVER (ORDER BY id) FROM items",
+            "SELECT category, count(*), rank() OVER (ORDER BY count(*)) FROM items \
+             GROUP BY category",
+        ] {
+            let ast = pg_raw_parse::parse(sql).unwrap();
+            let error =
+                build(&ast, &Schema::default(), &ShardedTables::default(), false).unwrap_err();
+            assert!(matches!(error, Error::UnsupportedWindowFunction), "{sql}");
         }
     }
 
